@@ -144,6 +144,12 @@ pub struct AgentDefaults {
     /// the same command, a prefix that ends at a word, or `*` wildcards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_deny_rules: Vec<String>,
+    /// When `true`, `waylode-hook command-gate` and Mavi's approval gate fail
+    /// closed (deny/refuse) on unreadable payloads, missing command/cwd,
+    /// harness timeouts, and gate errors instead of failing open with a notice.
+    /// Defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_gate_fail_closed: Option<bool>,
     /// Unknown keys from newer builds, preserved across round-trips.
     #[serde(flatten, default)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -463,6 +469,8 @@ pub struct StoredAgentLaunch {
     /// are reported ([`command_deny_rules`]) and a later save does not drop them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command_deny_rules: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_gate_fail_closed: Option<bool>,
 }
 
 /// A model map (`agent_launch.models` or `agent_launch.commit_models`, named
@@ -547,6 +555,7 @@ impl<'de> Deserialize<'de> for StoredAgentLaunch {
                 Some(serde_json::Value::Array(rules)) => rules.clone(),
                 Some(other) => vec![other.clone()],
             },
+            command_gate_fail_closed: field(&fields, "command_gate_fail_closed"),
         })
     }
 }
@@ -2998,13 +3007,13 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub cursor_command_gate: bool,
-    /// Whether the agents of a race or campaign, and Codex threads, are checked
-    /// against other agents' work as a Claude thread is. Off by default, as it
-    /// refuses starts, edits and pushes; only a real `true` turns it on.
+    /// Whether races, campaigns, Codex, ACP, and SSH remote agents are checked
+    /// against other agents' work as a local Claude thread is. On by default;
+    /// only an explicit `false` opts out.
     #[serde(
-        default,
-        deserialize_with = "lenient_opt_in",
-        skip_serializing_if = "std::ops::Not::not"
+        default = "bool_true",
+        deserialize_with = "lenient_opt_out",
+        skip_serializing_if = "is_true"
     )]
     pub launch_guard: bool,
     /// What an agent may start on its own. By default nothing that may do more
@@ -3399,7 +3408,7 @@ impl Default for ToolConfig {
             commit_trailers: CommitTrailerSettings::default(),
             ci_watch: CiWatchSettings::default(),
             cursor_command_gate: false,
-            launch_guard: false,
+            launch_guard: true,
             agent_starts: AgentStartSettings::default(),
             manvi_pr_review: false,
             continue_after_usage_limit: false,
@@ -4961,37 +4970,15 @@ fn under_policy(own: ToolConfig) -> ToolConfig {
 /// The settings while the policy cannot be applied: the safe defaults, never
 /// looser than what the person chose, and the locks that could be read.
 fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
-    let stricter = |own: SharedCheckoutGuardMode| match own {
-        SharedCheckoutGuardMode::Enforce => SharedCheckoutGuardMode::Enforce,
-        SharedCheckoutGuardMode::Off | SharedCheckoutGuardMode::Ask => SharedCheckoutGuardMode::Ask,
-    };
     let mut cfg = ToolConfig {
-        shared_checkout_guard: stricter(own.shared_checkout_guard),
-        cross_worktree_claim_guard: stricter(own.cross_worktree_claim_guard),
-        browser: BrowserSettings { local_only: true },
-        review_gate: own.review_gate,
-        features: own.features,
-        turn_checkpoints: own.turn_checkpoints,
-        cursor_command_gate: own.cursor_command_gate,
-        launch_guard: own.launch_guard,
-        agent_starts: own.agent_starts,
         agent_launch: StoredAgentLaunch {
-            command_deny_rules: own.agent_launch.command_deny_rules,
+            command_deny_rules: own.agent_launch.command_deny_rules.clone(),
+            command_gate_fail_closed: own.agent_launch.command_gate_fail_closed,
             ..StoredAgentLaunch::default()
         },
         ..ToolConfig::default()
     };
-    cfg.mcp.devmap &= own.mcp.devmap;
-    cfg.mcp.tasks &= own.mcp.tasks;
-    cfg.mcp.terminal &= own.mcp.terminal;
-    cfg.mcp.worktrees &= own.mcp.worktrees;
-    cfg.mcp.insights &= own.mcp.insights;
-    cfg.mcp.browser &= own.mcp.browser;
-    cfg.land_queue.post_land_restack = cfg
-        .land_queue
-        .post_land_restack
-        .min(own.land_queue.post_land_restack);
-    policy_locks::active().apply(&mut cfg);
+    policy_locks::active().apply_unknown(&mut cfg, &own);
     cfg
 }
 
@@ -6283,6 +6270,7 @@ fn agent_defaults_of(cfg: ToolConfig) -> AgentDefaults {
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
         command_deny_rules: split_deny_rules(cfg.agent_launch.command_deny_rules).0,
+        command_gate_fail_closed: cfg.agent_launch.command_gate_fail_closed,
         extra: cfg.agent_defaults.extra,
     };
     retain_valid_models("models", &mut defaults.models);
@@ -6421,6 +6409,7 @@ pub fn set_agent_defaults_from(
                 .map(serde_json::Value::String)
                 .chain(unread)
                 .collect(),
+            command_gate_fail_closed: next.command_gate_fail_closed,
         };
         Ok(())
     })
@@ -6490,6 +6479,17 @@ pub fn command_deny_rules() -> CommandDenyRules {
     CommandDenyRules { rules, problem }
 }
 
+/// Whether `waylode-hook command-gate` and Mavi's approval gate fail closed on
+/// unreadable payloads, missing command/cwd, gate failures, and short timeouts.
+/// Defaults to `false` unless explicitly enabled in `tools.json`.
+pub fn command_gate_fail_closed() -> bool {
+    let cfg = match load() {
+        Ok(cfg) => cfg,
+        Err(_) => load_or_default(),
+    };
+    cfg.agent_launch.command_gate_fail_closed == Some(true)
+}
+
 pub fn set_session_alerts(next: SessionAlertSettings) -> Result<(), String> {
     next.validate()?;
     update(|cfg| {
@@ -6526,10 +6526,44 @@ pub fn cursor_command_gate() -> bool {
     load_or_default().cursor_command_gate
 }
 
-/// Whether races, campaigns and Codex threads are checked against other agents'
-/// work ([`crate::mavi`] starts them). Off on any read error, as an unreadable
-/// file must not start refusing anything; a value the organization policy locks
-/// holds either way.
+/// The resolved `launch_guard` setting together with any config read problem
+/// that callers should surface as a startup notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchGuardSetting {
+    pub enabled: bool,
+    pub problem: Option<String>,
+}
+
+/// Whether races, campaigns, Codex, ACP, and SSH threads are checked against
+/// other agents' work ([`crate::mavi`] starts them), along with a startup
+/// notice whenever `tools.json` could not be read.
+pub fn launch_guard_with_notice() -> LaunchGuardSetting {
+    match load() {
+        Ok(cfg) => LaunchGuardSetting {
+            enabled: cfg.launch_guard,
+            problem: None,
+        },
+        Err(why) => {
+            let enabled = load_or_default().launch_guard;
+            log::warn!(
+                target: "tool_config",
+                "tools.json could not be read ({why}); launch_guard defaulting to {enabled}"
+            );
+            LaunchGuardSetting {
+                enabled,
+                problem: Some(format!(
+                    "Could not read tools.json ({why}); using default collision guard ({}).",
+                    if enabled { "on" } else { "off" }
+                )),
+            }
+        }
+    }
+}
+
+/// Whether races, campaigns, Codex, ACP, and SSH threads are checked against
+/// other agents' work ([`crate::mavi`] starts them). Defaults to `true` on a
+/// missing or unreadable file; a value the organization policy locks holds
+/// either way.
 pub fn launch_guard() -> bool {
     load_or_default().launch_guard
 }
@@ -8740,18 +8774,51 @@ mod tests {
     }
 
     #[test]
-    fn the_launch_guard_is_on_only_for_a_real_true() {
+    fn the_launch_guard_defaults_on_and_preserves_explicit_opt_out() {
         for (field, on) in [
-            ("", false),
+            ("", true),
             (r#","launch_guard":true"#, true),
             (r#","launch_guard":false"#, false),
-            (r#","launch_guard":"yes""#, false),
+            (r#","launch_guard":"yes""#, true),
+            (r#","launch_guard":"no""#, true),
         ] {
             let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
             assert_eq!(cfg.launch_guard, on, "{field}");
         }
+        // Default `true` is omitted from serialized JSON; explicit `false` is kept.
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("launch_guard").is_none());
+        let opted_out = ToolConfig {
+            launch_guard: false,
+            ..ToolConfig::default()
+        };
+        let opted_out_json = serde_json::to_value(opted_out).unwrap();
+        assert_eq!(
+            opted_out_json.get("launch_guard"),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn launch_guard_with_notice_reports_config_read_errors_and_keeps_default_on() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("tools.json");
+        std::fs::write(&config, "{ not valid json").unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(TOOL_CONFIG_ENV, &config)
+            .invalidating(invalidate_cache);
+        invalidate_cache();
+
+        let setting = launch_guard_with_notice();
+        assert!(setting.enabled, "read error should keep default-on guard");
+        let problem = setting
+            .problem
+            .expect("config read error must emit a startup notice");
+        assert!(
+            problem.contains("tools.json"),
+            "notice should name tools.json: {problem}"
+        );
     }
 
     #[test]
@@ -10650,6 +10717,72 @@ mod model_setting_tests {
         let held = while_policy_unknown(own).agent_launch;
         assert_eq!(held.command_deny_rules, [serde_json::json!("rm -rf /")]);
         assert_eq!(held.max_live_runs, None);
+    }
+
+    #[test]
+    fn while_policy_unknown_fails_closed_for_guards_and_preserves_safe_fallbacks() {
+        let mut own = ToolConfig::default();
+        own.cursor_command_gate = false;
+        own.launch_guard = false;
+        own.agent_starts.hold_to_caller = false;
+        own.agent_starts.limits = false;
+        own.agent_starts.per_minute = Some(2);
+        own.agent_starts.per_task = Some(4);
+        own.agent_starts.depth = Some(1);
+        own.agent_starts.checks_per_card = Some(2);
+        own.shared_checkout_guard = SharedCheckoutGuardMode::Off;
+        own.cross_worktree_claim_guard = SharedCheckoutGuardMode::Enforce;
+        own.browser.local_only = false;
+        own.mcp.terminal = false;
+        own.mcp.awake = true;
+        own.mcp.delegation = true;
+        own.land_queue.post_land_restack = crate::engine::land_queue::PostLandRestackMode::Auto;
+        own.features.disabled = vec!["view:health".into()];
+        own.review_gate.default_on = true;
+        own.turn_checkpoints.enabled = true;
+        own.turn_checkpoints.hook_writes = true;
+        own.manvi_pr_review = true;
+        own.commit_trailers.assisted_by = true;
+        own.lappi.record_caller_data = true;
+        own.agent_launch.command_deny_rules = vec![serde_json::json!("rm -rf /")];
+
+        let held = while_policy_unknown(own);
+
+        assert!(held.cursor_command_gate);
+        assert!(held.launch_guard);
+        assert!(held.agent_starts.holds_to_caller());
+        assert!(held.agent_starts.is_limited());
+        let limits = held.agent_starts.start_limits().unwrap();
+        assert_eq!(limits.per_minute, 2);
+        assert_eq!(limits.per_task, 4);
+        assert_eq!(limits.depth, 1);
+        assert_eq!(held.agent_starts.check_limit(), Some(2));
+
+        assert_eq!(held.shared_checkout_guard, SharedCheckoutGuardMode::Ask);
+        assert_eq!(
+            held.cross_worktree_claim_guard,
+            SharedCheckoutGuardMode::Enforce
+        );
+        assert!(held.browser.local_only);
+        assert!(!held.mcp.terminal);
+        assert!(held.mcp.devmap);
+        assert!(!held.mcp.awake);
+        assert!(!held.mcp.delegation);
+        assert_eq!(
+            held.land_queue.post_land_restack,
+            crate::engine::land_queue::PostLandRestackMode::Suggest
+        );
+        assert_eq!(held.features.disabled, ["view:health"]);
+        assert!(held.review_gate.default_on);
+        assert!(held.turn_checkpoints.enabled);
+        assert!(held.turn_checkpoints.hook_writes);
+        assert!(!held.manvi_pr_review);
+        assert!(!held.commit_trailers.assisted_by);
+        assert!(!held.lappi.record_caller_data);
+        assert_eq!(
+            held.agent_launch.command_deny_rules,
+            [serde_json::json!("rm -rf /")]
+        );
     }
 
     /// An empty choice is "the CLI's own model", which is no entry at all.
@@ -12928,6 +13061,47 @@ mod model_setting_tests {
                 crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH
             );
             assert!(live.speculative_lookahead);
+        });
+    }
+
+    #[test]
+    fn mcp_import_binary_validation_and_unknown_round_trip() {
+        for bad in [
+            "",
+            "-rf",
+            "npx; rm -rf /",
+            "node | sh",
+            "../../bin/sh",
+            "node\n--eval",
+        ] {
+            assert!(
+                validate_custom_launcher_binary(bad).is_err(),
+                "expected binary {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            validate_custom_launcher_binary("  waylode-mcp  ").unwrap(),
+            "waylode-mcp"
+        );
+
+        with_temp_config(|_| {
+            let payload = serde_json::json!([
+                {
+                    "name": "waylode",
+                    "command": "waylode-mcp",
+                    "args": ["--stdio"],
+                    "source": "cursor"
+                }
+            ]);
+            update(|cfg| {
+                cfg.unknown
+                    .insert("imported_mcp_servers".to_string(), payload.clone());
+                Ok(())
+            })
+            .expect("atomic update");
+            invalidate_cache();
+            let loaded = load().expect("reload tools.json");
+            assert_eq!(loaded.unknown.get("imported_mcp_servers"), Some(&payload));
         });
     }
 }

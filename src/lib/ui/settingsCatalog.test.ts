@@ -67,6 +67,14 @@ describe("matchSettings", () => {
     expect(matchSettings("local model").settings).toContain("harness-badges");
   });
 
+  it("matches all OSS updater terms against update-oss-updater in the updates section", () => {
+    for (const term of ["oss-stable", "oss-beta", "minisign", "stage", "readiness", "rollback"]) {
+      const result = matchSettings(term);
+      expect(result.settings, term).toContain("update-oss-updater");
+      expect(result.sections, term).toContain("updates");
+    }
+  });
+
   it("is case-insensitive", () => {
     expect(matchSettings("ACCENT").settings).toEqual(matchSettings("accent").settings);
   });

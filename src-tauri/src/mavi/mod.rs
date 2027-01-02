@@ -541,11 +541,14 @@ impl StartRequest {
     }
 
     /// How this agent is checked against other agents' work. `every_agent` is
-    /// the person's setting. Without it only a Claude chat thread is checked.
+    /// the person's setting (on by default). Without it only a local Claude
+    /// chat thread is checked.
     fn collision_policy(&self, every_agent: bool) -> CollisionPolicy {
         match self.backend {
             MaviBackend::Claude if self.takes_collision_guard() => CollisionPolicy::Interactive,
-            MaviBackend::Claude | MaviBackend::Codex if every_agent && self.host.is_none() => {
+            MaviBackend::Claude | MaviBackend::Codex | MaviBackend::Acp
+                if every_agent && self.host.is_none() =>
+            {
                 if self.one_of_many {
                     CollisionPolicy::UnattendedFailClosed
                 } else {
@@ -757,8 +760,8 @@ fn without_bypass_switch(mut args: Vec<String>, isolated: bool) -> Vec<String> {
     args
 }
 
-/// The agent's arguments for re-establishing a dropped ssh thread. The mode and
-/// model are the ones the thread is in now, not the ones it started in: a live
+/// The agent's arguments for re-establishing a dropped ssh thread. The mode,
+/// model and effort are the ones the thread is in now, not the ones it started in: a live
 /// `set_mode` may have tightened it (edit to inspect, say), and a transport
 /// drop is not the person choosing the looser start mode again. The remote
 /// refusal runs again here, so a reconnect can never carry a mode an ssh
@@ -768,6 +771,7 @@ fn reconnect_args(
     observed_conv_id: Option<&str>,
     current_mode: &str,
     current_model: Option<&str>,
+    current_effort: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let mut req = base.clone();
     if let Some(id) = observed_conv_id {
@@ -775,6 +779,7 @@ fn reconnect_args(
     }
     req.mode = current_mode.to_owned();
     req.model = current_model.map(str::to_owned);
+    req.effort = current_effort.map(str::to_owned);
     refuse_unattended_remote(&req.mode)?;
     claude_args(&req)
 }
@@ -875,6 +880,14 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
     // Only while the session is as it was consented to: here, and preapproved.
     if request.worktree_edits && mode == "preapproved" && !remote {
         args.extend(WORKTREE_EDIT_ARGS.map(str::to_owned));
+    }
+    // Pass opted-in imported MCP servers only for local sessions when the
+    // person has turned on MCP actions in Settings → Agents.
+    if !remote && crate::tool_config::mavi_mcp_actions() {
+        if let Some(mcp_json) = mcp::active_imported_mcp_config_json() {
+            args.push("--mcp-config".into());
+            args.push(mcp_json);
+        }
     }
     Ok(args)
 }
@@ -1155,6 +1168,7 @@ fn start_inner(
     }
     // What a local agent has passed of `launch_guard` so far.
     let mut prepared = None;
+    let mut local_hook = HookInjection::NotApplicable;
     let (target, claude_local_command, remote) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
@@ -1163,14 +1177,17 @@ fn start_inner(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let every_agent = crate::tool_config::launch_guard();
+            let guard_setting = crate::tool_config::launch_guard_with_notice();
+            if let Some(problem) = guard_setting.problem {
+                notices.push(problem);
+            }
+            let every_agent = guard_setting.enabled;
             let collision_policy = request.collision_policy(every_agent);
             let hook = match request.backend {
                 MaviBackend::Claude => claude_hook::for_launch("claude"),
-                MaviBackend::Codex if collision_policy != CollisionPolicy::Disabled => {
-                    claude_hook::for_collision_guard("codex")
-                }
-                _ => HookInjection::NotApplicable,
+                MaviBackend::Codex => claude_hook::for_launch("codex"),
+                MaviBackend::Acp => claude_hook::for_launch("acp"),
+                MaviBackend::Manvi => HookInjection::NotApplicable,
             };
             if let HookInjection::BinaryMissing(reason) = &hook {
                 if request.backend == MaviBackend::Claude {
@@ -1181,10 +1198,12 @@ fn start_inner(
                     unchecked_commands = true;
                 } else {
                     notices.push(format!(
-                        "Pushes from this chat are not checked against other agents' work: {reason}."
+                        "Commands in this chat are not checked by Waylode's shell gate: {reason}."
                     ));
+                    unchecked_commands = true;
                 }
             }
+            local_hook = hook.clone();
             let launch = launch_guard::prepare(LaunchGuardRequest {
                 trusted_repo,
                 provider: match request.backend {
@@ -1246,6 +1265,9 @@ fn start_inner(
             (MaviTarget::Local { root: root_text }, cmd, None)
         }
         (None, Some(host)) => {
+            // Remote SSH sessions do not upload a hook binary; mark them
+            // unchecked so the UI displays a truthful `No gate` badge.
+            unchecked_commands = true;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -1283,7 +1305,31 @@ fn start_inner(
                         .map_err(|reason| reason.message().to_owned())
                 })
             };
-            let launch = ssh_launch::SshLaunch::new(ssh_env, host, sign_in)?;
+            let guard_setting = crate::tool_config::launch_guard_with_notice();
+            if let Some(problem) = guard_setting.problem {
+                notices.push(problem);
+            }
+            let every_agent = guard_setting.enabled;
+            let mut remote_hook: Option<String> = None;
+            if every_agent {
+                let probe = ssh::probe_remote_collision_in_env(&ssh_env, host, &dir).ok();
+                let outcome = ssh_prelaunch_collision_check(
+                    host,
+                    &dir,
+                    probe.as_ref(),
+                    request.one_of_many,
+                    request.run.as_ref(),
+                );
+                if let Some(reason) = outcome.refusal {
+                    return Err(CommandError::typed(
+                        crate::ipc_error::IpcErrorKind::PreflightBlocked,
+                        reason,
+                    ));
+                }
+                notices.extend(outcome.notices);
+                remote_hook = outcome.remote_hook;
+            }
+            let launch = ssh_launch::SshLaunch::new_with_hook(ssh_env, host, sign_in, remote_hook)?;
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
@@ -1375,6 +1421,12 @@ fn start_inner(
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
+    let effort = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
     // The same gate a terminal agent's PTY waits at, once the start is known to
     // be allowed otherwise. An agent on an ssh host does not load this machine.
     let permit = match (&target, prepared) {
@@ -1423,20 +1475,22 @@ fn start_inner(
                     let dir = dir.clone();
                     let base_request = request.clone();
                     let remote = Arc::clone(remote);
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode, current_model| {
+                    let factory: session::ReconnectFactory = Arc::new(
+                        move |observed_conv_id, current_mode, current_model, current_effort| {
                             let args = reconnect_args(
                                 &base_request,
                                 observed_conv_id,
                                 current_mode,
                                 current_model,
+                                current_effort,
                             )?;
                             let (args, conversation) = with_conversation(
                                 args,
                                 observed_conv_id.or(base_request.resume.as_deref()),
                             )?;
                             remote.restart_claude(&dir, &args, &conversation)
-                        });
+                        },
+                    );
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
                         stable_after: ssh::SSH_RECONNECT_STABLE_AFTER,
@@ -1450,6 +1504,7 @@ fn start_inner(
                 target,
                 mode,
                 model,
+                effort,
                 command,
                 emit,
                 history,
@@ -1547,6 +1602,28 @@ fn start_inner(
                     owner.into(),
                 ));
             }
+            let on_host = isolation_spec.as_ref().is_none_or(|spec| {
+                spec.effective().posture != crate::isolation::policy::IsolationPosture::Container
+            });
+            if on_host {
+                match claude_hook::shell_gate_env("codex", &local_hook) {
+                    Ok(shell_env) => {
+                        for (k, v) in shell_env {
+                            cfg.env.push((k.into(), v.into()));
+                        }
+                    }
+                    Err(reason) => {
+                        if !unchecked_commands {
+                            notices.push(format!(
+                                "Commands in this chat are not checked by Waylode's shell gate: {reason}."
+                            ));
+                        }
+                        unchecked_commands = true;
+                    }
+                }
+            } else {
+                unchecked_commands = true;
+            }
             permit.apply_to_codex_config(&mut cfg);
             let session = Session::spawn_codex(
                 id.clone(),
@@ -1635,6 +1712,21 @@ fn start_inner(
                     owner,
                 );
             }
+            match claude_hook::shell_gate_env("acp", &local_hook) {
+                Ok(shell_env) => {
+                    for (k, v) in shell_env {
+                        cfg.env.insert(k, v);
+                    }
+                }
+                Err(reason) => {
+                    if !unchecked_commands {
+                        notices.push(format!(
+                            "Commands in this chat are not checked by Waylode's shell gate: {reason}."
+                        ));
+                    }
+                    unchecked_commands = true;
+                }
+            }
             notices.extend(
                 session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
                     .map_err(CommandError::plain)?,
@@ -1698,6 +1790,262 @@ fn start_inner(
 const RUNNER_GONE: &str = "This host is no longer a saved runner. The chat goes on over your own ssh settings, with the sign-in the host has.";
 const REMOTE_ELSEWHERE: &str = "Claude Code saved this conversation for another directory on the host; it can only continue there.";
 const REMOTE_ABSENT: &str = "Claude Code saved no conversation with this id on the host.";
+
+/// Result of a host-side, local-first SSH pre-launch collision check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshPrelaunchOutcome {
+    /// Notices to attach to the session timeline (collision warnings and/or
+    /// degraded remote-hook coverage notices).
+    pub notices: Vec<String>,
+    /// Present when an unattended remote start must be refused fail-closed.
+    pub refusal: Option<String>,
+    /// Remote `waylode-hook` path confirmed by the probe, used to attach
+    /// per-process remote `pre-push` gating without mutating `.git/config`.
+    pub remote_hook: Option<String>,
+}
+
+/// Normalizes a Git remote URL for local-vs-remote repository matching.
+fn normalize_git_remote_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/').trim_end_matches(".git");
+    if let Some(rest) = trimmed.strip_prefix("git@") {
+        if let Some((host, path)) = rest.split_once(':') {
+            return format!(
+                "{}/{}",
+                host.to_ascii_lowercase(),
+                path.trim_start_matches('/')
+            );
+        }
+    }
+    for prefix in ["https://", "http://", "ssh://"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.split_once('@').map_or(rest, |(_, after)| after);
+            if let Some((host, path)) = rest.split_once('/') {
+                return format!(
+                    "{}/{}",
+                    host.to_ascii_lowercase(),
+                    path.trim_start_matches('/')
+                );
+            }
+        }
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Resolves the `.git` directory for a worktree or repository root purely via
+/// filesystem reads (no `git` subprocess spawns).
+fn resolve_git_dir_fs(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    let path = PathBuf::from(target);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(worktree.join(path))
+    }
+}
+
+/// Reads the checked-out branch name from `.git/HEAD` without spawning `git`.
+fn read_local_branch_fs(worktree: &Path) -> Option<String> {
+    let git_dir = resolve_git_dir_fs(worktree)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    trimmed
+        .strip_prefix("ref: refs/heads/")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned)
+}
+
+/// Reads `remote.origin.url` from the repository's common `.git/config`
+/// without spawning `git`.
+fn read_local_origin_url_fs(worktree: &Path) -> Option<String> {
+    let git_dir = resolve_git_dir_fs(worktree)?;
+    let config_path = if let Ok(commondir) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let rel = commondir.trim();
+        let common = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            git_dir.join(rel)
+        };
+        common.join("config")
+    } else {
+        git_dir.join("config")
+    };
+    let text = std::fs::read_to_string(config_path).ok()?;
+    let mut in_origin = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_origin = trimmed.eq_ignore_ascii_case(r#"[remote "origin"]"#);
+            continue;
+        }
+        if in_origin {
+            if let Some((key, val)) = trimmed.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("url") {
+                    let url = val.trim();
+                    if !url.is_empty() {
+                        return Some(url.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Local-first host-side pre-launch collision check for an SSH agent start.
+///
+/// Inspects local trusted repositories, their Git refs, and active claim
+/// records first (without requiring a remote build farm or mutating any
+/// `.git/config`), attaches remote push-time gating when `probe.hook_binary`
+/// is present, and emits a visible notice whenever remote hooks are absent.
+fn ssh_prelaunch_collision_check(
+    host: &str,
+    dir: &str,
+    probe: Option<&ssh::RemoteCollisionProbe>,
+    unattended: bool,
+    run: Option<&RunMember>,
+) -> SshPrelaunchOutcome {
+    let local_repos: Vec<PathBuf> = crate::repository_trust::list_trusted_repositories()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| PathBuf::from(entry.path))
+        .filter(|path| path.is_dir())
+        .collect();
+    ssh_prelaunch_check_against_repos(
+        host,
+        dir,
+        probe,
+        &local_repos,
+        unattended,
+        run.map(|r| &r.siblings),
+        run.map(|r| r.prompt.as_str()),
+    )
+}
+
+/// Pure local-first SSH pre-launch collision check against an explicit list of
+/// local repository roots. Exposed for offline tests and benchmarks.
+pub fn ssh_prelaunch_check_against_repos(
+    host: &str,
+    dir: &str,
+    probe: Option<&ssh::RemoteCollisionProbe>,
+    local_repos: &[PathBuf],
+    unattended: bool,
+    run_siblings: Option<&RunSiblings>,
+    prompt: Option<&str>,
+) -> SshPrelaunchOutcome {
+    use crate::insights::claims;
+
+    let mut outcome = SshPrelaunchOutcome::default();
+    let remote_hook = probe.and_then(|p| p.hook_binary.clone());
+    if remote_hook.is_none() {
+        outcome.notices.push(format!(
+            "Remote host '{host}' does not have waylode-hook installed; remote pre-edit and pre-push collision hooks are unavailable (local-first pre-launch check ran)."
+        ));
+    }
+    outcome.remote_hook = remote_hook;
+
+    let remote_origin_norm = probe
+        .and_then(|p| p.origin_url.as_deref())
+        .map(normalize_git_remote_url);
+    let remote_branch = probe.and_then(|p| p.branch.as_deref());
+    let remote_dir_name = Path::new(dir.trim_end_matches('/'))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase);
+
+    let now = claims::now_ms();
+    let mut collisions: Vec<String> = Vec::new();
+    let mut seen_repos: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for repo in local_repos {
+        if !repo.is_dir() {
+            continue;
+        }
+        let canon = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+        if !seen_repos.insert(canon.clone()) {
+            continue;
+        }
+        let local_origin_norm =
+            read_local_origin_url_fs(&canon).map(|u| normalize_git_remote_url(&u));
+        let local_dir_name = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase);
+
+        let repo_matches = match (&remote_origin_norm, &local_origin_norm) {
+            (Some(r), Some(l)) => r == l,
+            _ => remote_dir_name
+                .as_deref()
+                .zip(local_dir_name.as_deref())
+                .is_some_and(|(r, l)| r == l),
+        };
+        if !repo_matches {
+            continue;
+        }
+
+        let Ok(read) = claims::read_unified(&canon, now) else {
+            continue;
+        };
+        if read.untrusted || read.rows.is_empty() {
+            continue;
+        }
+
+        for claim in &read.rows {
+            if run_siblings.is_some_and(|siblings| siblings.holds(&claim.worktree, None)) {
+                continue;
+            }
+            let claim_branch = read_local_branch_fs(Path::new(&claim.worktree));
+            let branch_matches = remote_branch
+                .zip(claim_branch.as_deref())
+                .is_some_and(|(rb, lb)| rb == lb);
+            let dirty_matches = probe.is_some_and(|p| {
+                p.dirty_files
+                    .iter()
+                    .any(|f| claims::normalize_rel(f).unwrap_or_else(|_| f.clone()) == claim.path)
+            });
+            let prompt_matches = prompt.is_some_and(|text| text.contains(&claim.path));
+
+            let holder = match (&claim.run_id, &claim.session_id) {
+                (Some(run), _) => format!("run {run}"),
+                (None, Some(session)) => format!("session {session}"),
+                (None, None) => claim.worktree.clone(),
+            };
+            let detail = if branch_matches {
+                format!(
+                    "{} (branch '{}', held by {holder})",
+                    claim.path,
+                    remote_branch.unwrap_or_default()
+                )
+            } else if dirty_matches || prompt_matches {
+                format!("{} (held by {holder})", claim.path)
+            } else {
+                format!("{} (active local claim by {holder})", claim.path)
+            };
+            if !collisions.contains(&detail) {
+                collisions.push(detail);
+            }
+        }
+    }
+
+    if !collisions.is_empty() {
+        let summary = format!(
+            "Pre-launch collision warning for ssh '{host}:{dir}': active local claims overlap {}",
+            collisions.join(", ")
+        );
+        if unattended {
+            outcome.refusal = Some(summary);
+        } else {
+            outcome.notices.push(summary);
+        }
+    }
+
+    outcome
+}
 
 /// A resumed conversation's earlier turns, from Claude Code's transcript.
 ///
@@ -2035,6 +2383,34 @@ pub async fn cmd_mavi_set_model(
             crate::workbench::terminal_command::validate_model_id("model", m)?;
         }
         Ok(state.get(&id)?.set_model(model)?)
+    })
+    .await
+}
+
+/// Changes a running Claude Code thread's reasoning effort live over the
+/// control stream (`apply_flag_settings`), from its next request on. `None`
+/// resets to the agent's own default.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_effort(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    effort: Option<String>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let effort = effort
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+        if let Some(e) = effort.as_deref() {
+            let levels = crate::workbench::terminal_command::EFFORT_LEVELS;
+            if !levels.contains(&e) {
+                return Err(CommandError::plain(format!(
+                    "{e:?} is not an effort level ({}).",
+                    levels.join(", ")
+                )));
+            }
+        }
+        Ok(state.get(&id)?.set_effort(effort)?)
     })
     .await
 }
@@ -2377,6 +2753,31 @@ pub async fn cmd_mavi_mcp_action(
     off_thread(move || mcp_action(&state, &id, &action, server_name)).await
 }
 
+/// Asks the person, in a dialog of the system and not of the page, whether an
+/// imported MCP server may run in their agents. It names the whole command.
+fn confirm_imported_server(name: &str) -> Result<bool, CommandError> {
+    let saved = crate::workspace::importers::saved_mcp_servers().map_err(CommandError::plain)?;
+    let server = saved
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| {
+            CommandError::plain(format!("No imported MCP server named '{name}' is stored."))
+        })?;
+    let words: Vec<String> = std::iter::once(&server.command)
+        .chain(&server.args)
+        .map(|word| crate::tool_config::format_launcher_arg_for_prompt(word))
+        .collect();
+    Ok(crate::desktop::confirm::native(
+        "Enable an imported MCP server?",
+        &format!(
+            "New local Claude Code threads will run “{}”, imported from {}:\n\n{}\n\nOnly continue if you trust this command.",
+            server.name,
+            server.source,
+            words.join(" ")
+        ),
+    ))
+}
+
 fn mcp_action(
     state: &MaviState,
     id: &str,
@@ -2388,13 +2789,40 @@ fn mcp_action(
             "Reconnecting MCP servers and reloading plugins is off. Turn it on in Settings → Agents.",
         ));
     }
-    let action = session::McpAction::parse(action).map_err(CommandError::plain)?;
     let session = state.get(id)?;
     // A repository can declare servers and plugins of its own, and its trust
     // may have been withdrawn since the thread started.
     if let MaviTarget::Local { root } = session.summary().target {
         crate::repository_trust::require(Path::new(&root))?;
     }
+    match action.trim() {
+        "enable_imported" | "disable_imported" => {
+            let enable = action.trim() == "enable_imported";
+            let name = server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CommandError::plain("An imported MCP server name is required."))?;
+            // From here on Claude Code starts the server's command by itself.
+            if enable && !confirm_imported_server(name)? {
+                return Err(CommandError::plain(format!(
+                    "“{name}” was not enabled: the change was not confirmed."
+                )));
+            }
+            crate::workspace::importers::set_saved_mcp_server_enabled(name, enable)
+                .map_err(CommandError::plain)?;
+            let verb = if enable { "Enabled" } else { "Disabled" };
+            return Ok(session::MaviMcpActionResult {
+                ok: true,
+                requires_restart: true,
+                message: format!(
+                    "{verb} imported MCP server “{name}”. Restart the agent to apply."
+                ),
+            });
+        }
+        _ => {}
+    }
+    let action = session::McpAction::parse(action).map_err(CommandError::plain)?;
     session
         .mcp_action(action, server_name)
         .map_err(CommandError::plain)
@@ -2415,6 +2843,7 @@ pub async fn cmd_mavi_mcp_context(
         Ok(mcp::MaviMcpContext {
             actions_allowed: crate::tool_config::mavi_mcp_actions(),
             workspace_servers,
+            imported_servers: mcp::imported_servers_from_config(),
         })
     })
     .await
@@ -3023,12 +3452,12 @@ mod tests {
         // The person moved the thread from edit to inspect; the ssh link then
         // dropped. The relaunched agent runs in inspect, not edit.
         assert_eq!(
-            reconnect_args(&start, None, "inspect", None).unwrap(),
+            reconnect_args(&start, None, "inspect", None, None).unwrap(),
             inspect_args
         );
         // The observed conversation is resumed in the current mode.
         let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
-        let resumed = reconnect_args(&start, Some(conv), "inspect", None).unwrap();
+        let resumed = reconnect_args(&start, Some(conv), "inspect", None, None).unwrap();
         assert!(resumed.iter().any(|a| a == conv), "{resumed:?}");
         let flag = |args: &[String]| {
             let at = args.iter().position(|a| a == "--permission-mode").unwrap();
@@ -3039,7 +3468,7 @@ mod tests {
         // agent's own default.
         start.model = Some("opus".into());
         let model = |now: Option<&str>| {
-            let args = reconnect_args(&start, Some(conv), "inspect", now).unwrap();
+            let args = reconnect_args(&start, Some(conv), "inspect", now, None).unwrap();
             args.iter()
                 .position(|a| a == "--model")
                 .map(|at| args[at + 1].clone())
@@ -3049,7 +3478,7 @@ mod tests {
         // A mode an ssh thread may not use is refused on reconnect too.
         for mode in ["bypass", "auto_review", "preapproved"] {
             assert_eq!(
-                reconnect_args(&start, None, mode, None).unwrap_err(),
+                reconnect_args(&start, None, mode, None, None).unwrap_err(),
                 SSH_UNGATED_REFUSAL,
                 "{mode}"
             );
@@ -3520,14 +3949,18 @@ mod tests {
             "effort": "xhigh"
         }))
         .unwrap();
-        let again = reconnect_args(
-            &remote,
-            Some("0d235a3d-03cf-44a9-ad04-effb59321456"),
-            "ask",
-            None,
-        )
-        .unwrap();
-        assert_eq!(effort_of(&again).as_deref(), Some("xhigh"));
+        // The effort the thread runs at now, not the one it started with.
+        for now in [Some("xhigh"), Some("low"), None] {
+            let again = reconnect_args(
+                &remote,
+                Some("0d235a3d-03cf-44a9-ad04-effb59321456"),
+                "ask",
+                None,
+                now,
+            )
+            .unwrap();
+            assert_eq!(effort_of(&again).as_deref(), now);
+        }
 
         // An agent that takes none is not started without it.
         remote.host = None;
@@ -3777,7 +4210,11 @@ mod tests {
     }
 
     #[test]
-    fn races_campaigns_and_codex_are_checked_only_when_the_person_asked() {
+    fn default_on_collision_policy_covers_claude_codex_races_campaigns_acp_and_ssh_prelaunch() {
+        // Default `launch_guard` is now `true`, enabling collision checks across
+        // local Claude, Codex, races, campaigns, and ACP while preserving explicit
+        // opt-out (`every_agent == false`).
+        assert!(crate::tool_config::ToolConfig::default().launch_guard);
         let with = |backend: MaviBackend, one_of_many: bool| {
             let mut start = request("preapproved", false);
             start.backend = backend;
@@ -3787,10 +4224,12 @@ mod tests {
         use CollisionPolicy::{Disabled, Interactive, UnattendedFailClosed};
         assert_eq!(with(MaviBackend::Claude, false), [Interactive; 2]);
         assert_eq!(with(MaviBackend::Codex, false), [Disabled, Interactive]);
-        for backend in [MaviBackend::Claude, MaviBackend::Codex] {
+        assert_eq!(with(MaviBackend::Acp, false), [Disabled, Interactive]);
+        for backend in [MaviBackend::Claude, MaviBackend::Codex, MaviBackend::Acp] {
             assert_eq!(with(backend, true), [Disabled, UnattendedFailClosed]);
         }
-        assert_eq!(with(MaviBackend::Acp, false), [Disabled; 2]);
+        // SSH launches use local-first host-side pre-launch gating + degraded notices
+        // rather than local hook injection.
         let mut remote = request("edit", false);
         remote.host = Some("devbox".into());
         assert_eq!(remote.collision_policy(true), Disabled);
@@ -3806,6 +4245,32 @@ mod tests {
         let gate = candidate.launch_gate(root, true).expect("a preflight");
         assert_eq!(gate.extra_text, ["Fix src/lib.rs"]);
         assert!(!gate.override_conflicts);
+
+        // SSH host-side pre-launch check emits degraded notice when remote host lacks waylode-hook.
+        let ssh_outcome = ssh_prelaunch_check_against_repos(
+            "devbox",
+            "/srv/work/demo",
+            Some(&ssh::RemoteCollisionProbe {
+                branch: Some("feature/x".into()),
+                origin_url: None,
+                hook_binary: None,
+                dirty_files: Vec::new(),
+            }),
+            &[],
+            false,
+            None,
+            None,
+        );
+        assert!(ssh_outcome.refusal.is_none());
+        assert!(ssh_outcome.remote_hook.is_none());
+        assert!(
+            ssh_outcome
+                .notices
+                .iter()
+                .any(|n| n.contains("waylode-hook") && n.contains("devbox")),
+            "expected degraded remote-hook notice: {:?}",
+            ssh_outcome.notices
+        );
     }
 
     #[test]

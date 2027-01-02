@@ -90,6 +90,51 @@ impl AcpLaunchConfig {
             client_capabilities: AcpClientCapabilities::default(),
         }
     }
+
+    /// Applies per-process collision environment overrides and Git `-c` config
+    /// entries (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*`)
+    /// without modifying repository `.git/config`.
+    ///
+    /// No-op when `confine_ssh_env` is true so local paths and variables are
+    /// never attached to confined SSH launches.
+    pub fn apply_env_and_git_config(
+        &mut self,
+        env_overrides: &[(String, String)],
+        git_config_entries: &[(String, String)],
+    ) {
+        if self.confine_ssh_env {
+            return;
+        }
+        for (key, value) in env_overrides {
+            self.env.insert(key.clone(), value.clone());
+        }
+        if git_config_entries.is_empty() {
+            return;
+        }
+        let mut count: usize = self
+            .env
+            .get("GIT_CONFIG_COUNT")
+            .cloned()
+            .or_else(|| {
+                (!self
+                    .env_remove
+                    .iter()
+                    .any(|name| name == "GIT_CONFIG_COUNT"))
+                .then(|| std::env::var("GIT_CONFIG_COUNT").ok())
+                .flatten()
+            })
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0);
+        for (key, value) in git_config_entries {
+            self.env
+                .insert(format!("GIT_CONFIG_KEY_{count}"), key.clone());
+            self.env
+                .insert(format!("GIT_CONFIG_VALUE_{count}"), value.clone());
+            count += 1;
+        }
+        self.env
+            .insert("GIT_CONFIG_COUNT".to_owned(), count.to_string());
+    }
 }
 
 /// Errors emitted by the ACP client adapter.

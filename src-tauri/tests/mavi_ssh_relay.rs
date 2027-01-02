@@ -348,7 +348,7 @@ fn spawn_relay_session(
     let policy = ReconnectPolicy {
         delays,
         stable_after: Duration::from_secs(30),
-        factory: Arc::new(move |observed, _, _| {
+        factory: Arc::new(move |observed, _, _, _| {
             let id = observed.unwrap_or(&conv_owned);
             let reconnect_args = vec!["--resume".to_string(), id.to_string()];
             launch_ref.restart_claude("~/repo", &reconnect_args, id)
@@ -363,6 +363,7 @@ fn spawn_relay_session(
             runner_id: None,
         },
         "ask".to_string(),
+        None,
         None,
         command,
         emit,

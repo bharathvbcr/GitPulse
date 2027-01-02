@@ -848,7 +848,11 @@ describe("SettingsModal Updates panel", () => {
     expect(source).toContain("SHA256SUMS.txt");
   });
 
-  const updatesPanelFor = (install_kind: InstallKind, self_swap_supported: boolean) => {
+  const updatesPanelFor = (
+    install_kind: InstallKind,
+    self_swap_supported: boolean,
+    extras: { rollback_available?: boolean; rollback_version?: string } = {},
+  ) => {
     updaterChannelStatus.set({
       current_version: "1.0.0",
       channel: "oss-stable",
@@ -858,6 +862,8 @@ describe("SettingsModal Updates panel", () => {
       install_kind,
       self_swap_supported,
       staged_version: "1.1.0",
+      rollback_available: extras.rollback_available ?? false,
+      rollback_version: extras.rollback_version,
     });
     try {
       return panel(open(), "updates");
@@ -892,6 +898,7 @@ describe("SettingsModal Updates panel", () => {
 
   it("renders Signed in-app updater card with OSS-only channels, ptyd preservation note, and staged controls without Labs channels", () => {
     const updates = updatesPanelFor("linux_headless_suite", true);
+    expect(updates).toContain('data-setting="update-oss-updater"');
     expect(updates).toContain('data-updater-panel="oss"');
     expect(updates).toContain("Signed in-app updater");
     expect(updates).toContain('data-updater-channel="oss-stable"');
@@ -903,6 +910,62 @@ describe("SettingsModal Updates panel", () => {
     expect(updates).toContain('data-updater-action="readiness"');
     expect(updates).toContain('data-updater-action="apply"');
     expect(updates).toContain('data-updater-action="rollback"');
+  });
+
+  it("disables Rollback last swap unless rollback_available is true on linux_headless_suite", () => {
+    const withoutBackup = updatesPanelFor("linux_headless_suite", true, {
+      rollback_available: false,
+    });
+    const disabledTag = withoutBackup.match(/<button[^>]*data-updater-action="rollback"[^>]*>/)?.[0] ?? "";
+    expect(disabledTag).toContain("disabled");
+
+    const withBackup = updatesPanelFor("linux_headless_suite", true, {
+      rollback_available: true,
+      rollback_version: "0.9.9",
+    });
+    const enabledTag = withBackup.match(/<button[^>]*data-updater-action="rollback"[^>]*>/)?.[0] ?? "";
+    expect(enabledTag).not.toBe("");
+    expect(enabledTag).not.toContain("disabled");
+  });
+
+  it("routes Include beta releases through switchUpdaterChannel, syncs Rust channel status, resets Rust channel, and confirms destructive rollback", () => {
+    // Include beta releases toggle routes through switchUpdaterChannel (not directly to interfaceStore).
+    const betaBlock = source.slice(
+      source.indexOf('data-setting="update-betas"'),
+      source.indexOf('data-setting="update-now"'),
+    );
+    expect(betaBlock).toContain('switchUpdaterChannel(next ? "oss-beta" : "oss-stable")');
+    expect(betaBlock).not.toContain("interfaceStore.setIncludeBetaUpdates");
+
+    // refreshUpdaterChannelInfo syncs interfaceStore.includeBetaUpdates from Rust.
+    const refreshFn = source.slice(
+      source.indexOf("async function refreshUpdaterChannelInfo()"),
+      source.indexOf("async function switchUpdaterChannel("),
+    );
+    expect(refreshFn).toContain("interfaceStore.setIncludeBetaUpdates(isBeta)");
+
+    // Updates section reset switches Rust channel back to oss-stable alongside checkForUpdates.
+    const resetFn = source.slice(
+      source.indexOf("async function resetSettingsSection("),
+      source.indexOf("async function runManualUpdateCheck("),
+    );
+    expect(resetFn).toContain('sectionId === "updates"');
+    expect(resetFn).toContain('switchUpdaterChannel("oss-stable")');
+
+    // Rollback requires destructive askConfirm naming rollback_version before calling rollbackLastUpdateSwap().
+    const rollbackFn = source.slice(
+      source.indexOf("async function runRollbackLastSwap()"),
+      source.indexOf("async function resetSettingsSection("),
+    );
+    expect(rollbackFn).toContain("if (rollbackDisabled) return;");
+    expect(rollbackFn).toContain("askConfirm({");
+    expect(rollbackFn).toContain("destructive: true");
+    expect(rollbackFn).toContain("updaterChannelInfo?.rollback_version");
+    expect(rollbackFn.indexOf("askConfirm({")).toBeLessThan(rollbackFn.indexOf("rollbackLastUpdateSwap()"));
+
+    // OSS updater panel is wrapped in data-setting="update-oss-updater" and included in parent section gate.
+    expect(source).toContain('hidden={!any(["update-check", "update-betas", "update-now", "update-oss-updater"])}');
+    expect(source).toContain('<div data-setting="update-oss-updater" hidden={!shown("update-oss-updater")}>');
   });
 
   it("wires all updaterClient operations, self-swap and readiness gating, and GitHub Releases error fallback", () => {
@@ -1044,5 +1107,17 @@ describe("SettingsModal custom editor template", () => {
     expect(at).toBeGreaterThan(-1);
     const effect = source.slice(source.lastIndexOf("$effect(() => {", at), source.indexOf("\n  });\n", at));
     expect(effect).not.toContain("$interfaceStore");
+  });
+});
+
+describe("Bulk reset Undo toast wiring", () => {
+  it("routes Reset section in SettingsModal through resetSectionWithUndo", () => {
+    expect(source).toContain("resetSectionWithUndo(entry.label, SECTION_RESET_FIELDS[entry.id]!)");
+    expect(source).not.toContain("onclick={() => interfaceStore.resetSection(");
+  });
+
+  it("routes Reset appearance in AppearanceSettings through resetAppearanceWithUndo", () => {
+    expect(appearanceSource).toContain("onclick={() => resetAppearanceWithUndo()}");
+    expect(appearanceSource).not.toContain("interfaceStore.resetAppearance()");
   });
 });

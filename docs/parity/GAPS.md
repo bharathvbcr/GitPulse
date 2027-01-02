@@ -18,14 +18,13 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 ### P2. Import reads five tools by default
 
 - **Done:** several found repositories open in one action, each source's groups become tab groups and saved workspaces, and a missing folder is skipped and named. The import grants no trust: a repository you have not approved opens as a tab that asks, and a group is saved once all its members are approved.
-- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, Claude Code and Codex. It also reads GitHub Desktop, Sublime Merge, Tower, Fork, Conductor and T3 Code, only when one of them is picked. No settings or sessions are imported. MCP definitions the person selects are stored in Waylode's own `tools.json`; nothing starts them and no agent gets them.
+- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, Claude Code and Codex by default, and also reads GitHub Desktop, Sublime Merge, Tower, Fork, Conductor, T3 Code and Orca when picked. Portable non-security settings (appearance, terminal font size, tab width, diff layout/word-wrap, sidebar side, monospace font) are extracted read-only from VS Code, Cursor, T3 Code and Orca with a preview diff before opt-in apply; trust, command gates, policy locks, protection modes and secrets are never modified. Past sessions from T3 Code (`statev2.sqlite`) and Claude Code (`~/.claude/projects/*/*.jsonl`) are redacted via `ledger::redact::full_text` and imported as view-only archives, searchable in Mavi's transcript index while that index is on, without resuming external agent processes. Imported MCP definitions are stored disabled in Waylode's `tools.json` and can be enabled per server in Mavi's MCP drawer (gated by `mavi_mcp_actions`, repository trust and a confirmation by the system).
 - **GitHub Desktop:** it has no export, so `chromium_idb.rs` reads the database it keeps its list in. Chromium has a second, SQLite format for such databases that is off by default; if GitHub Desktop moves to it, this source needs a second reader.
-- **Sublime Merge:** its session file has no published format. This source follows what build 2136 wrote on Linux. The macOS and Windows folders are from its documentation and have not been tried. The file is written when Sublime Merge quits, so repositories opened since then are not in it.
-- **T3 Code:** its projects are in the `projection_projects` table of `~/.t3/userdata/statev2.sqlite`, as `docs/user/updating.md` and the migrations in pingdotgg/t3code have it. Only that table is read. Changes the running app has not written back yet are missing, and the preview says so.
-- **Tower, Fork and Conductor:** the folders, file names and fields are not from a published format and have not been tried on real files. The import window says so.
+- **Sublime Merge:** its session file has no published format. This source follows what build 2136 wrote on Linux and skips non-UTF-8 entries with a warning. The macOS and Windows folders are from its documentation and have not been tried. The file is written when Sublime Merge quits, so repositories opened since then are not in it.
+- **T3 Code:** its projects and archived threads are read from `~/.t3/userdata/statev2.sqlite` (`projection_projects`, `projection_threads`, `projection_messages`) with SQLite `immutable=1` read-only flags. Changes the running app has not written back from WAL yet are missing, and the preview says so.
+- **Tower, Fork, Conductor and Orca:** the folders, file names and fields are not from a published format and have not been tried on real files. Fixture tests in `src-tauri/tests/workspace_importers_integration.rs` cover them, Orca's versioned `profiles/` files among them.
 - **Fork:** `repositories.json` is read as public tools describe it: folders are in `categories`, and a repository names its own by `parentId`. Those tools also say that newer versions write `repositories.toml` instead, and that Windows keeps both in `%LOCALAPPDATA%\ForkData`. Neither is read yet, and the samples they give of the newer file hold no folders.
-- **Orca:** not a source. It keeps its list in one of several versioned forms under its profiles folder, and none is read here.
-- **Spec:** add sources one per change, each from a file format the vendor documents or that a user supplies, read-only and size-bounded like the existing ones.
+- **Spec:** keep every importer strictly read-only, size-bounded, and opt-in for MCP activation, portable settings, and archived sessions.
 - **Done when:** each source on that list is read, or the reason it is not is recorded here.
 
 ### P3. Some shortcuts cannot be changed
@@ -83,9 +82,9 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### S4. Messages sent during a turn wait for it to end
 
-- **Evidence:** the queue in `src/lib/mavi/store.svelte.ts` sends when the turn ends. There is also no "allow for this session" answer on an approval, and no reasoning-effort choice in the chat.
-- **Spec:** add "send now" where the agent's protocol accepts input mid-turn. Add a session-scoped allow limited to the exact tool and scope shown, that ends with the session and is listed and revocable.
-- **Done when:** a message sent now reaches the running turn, and a session allow never applies to another thread or a wider command.
+- **Evidence:** the queue in `src/lib/mavi/store.svelte.ts` sends when the turn ends. Revocable session-scoped approvals are now available via `MaviSessionRulesPopover` in `src/lib/components/mavi/MaviPane.svelte`, and Claude Code threads support creation-time, live, and resume reasoning-effort selection.
+- **Spec:** add "send now" where the agent's protocol accepts input mid-turn.
+- **Done when:** a message sent now reaches the running turn.
 
 ### S5. The command gate covers one agent and lets most commands through
 
@@ -106,9 +105,9 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### A2. Only Claude Code is warned before an edit collides
 
-- **Evidence:** the Work view shows overlaps for everyone, but only Claude Code sessions with the hook are asked before the edit. Collision warnings were not found in any other product's documentation, so this is an advantage worth extending.
-- **Spec:** warn other vendors' agents through the hook each one supports, starting with Codex. Where a vendor has no hook that can ask, show the overlap on that agent's tab in the app.
-- **Done when:** a second agent editing a claimed file produces a visible warning for each supported vendor, tested with recorded hook payloads.
+- **Status:** closed (2026-12-30).
+- **Evidence:** `ToolConfig.launch_guard` now defaults to `true` (`src-tauri/src/tool_config.rs`, with explicit opt-out preserved and a startup notice on config read error). Local Claude, Codex, races, campaigns, and ACP all receive default collision checks (`src-tauri/src/mavi/mod.rs`), `Session::spawn_acp` wires `LaunchPermit` into `AcpLaunchConfig.env` (`COLLISION_HOOKS_PATH_ENV` + per-process `core.hooksPath`) and runs `ClaimCheck` on ACP permission requests and edit tool calls (`src-tauri/src/mavi/session.rs`, `src-tauri/src/mavi/codex.rs`), and SSH launches run a local-first host-side pre-launch collision check with remote push-time gating when `waylode-hook` is present or an explicit degraded-coverage notice when absent (`src-tauri/src/mavi/ssh.rs`, `src-tauri/src/mavi/mod.rs`).
+- **Verification:** `src-tauri/tests/cross_agent_collision_guard.rs` (`cross_agent_six_mode_collision_catch_rate_is_100_percent_with_zero_sibling_false_positives`, `ssh_prelaunch_check_detects_claimed_branch_and_emits_degraded_notice_under_250ms`), `src-tauri/src/mavi/session.rs` (`spawn_acp_consumes_permit_injects_hooks_path_and_guards_colliding_edits`), and `src-tauri/benches/command_timings.rs`.
 
 ## Git client
 

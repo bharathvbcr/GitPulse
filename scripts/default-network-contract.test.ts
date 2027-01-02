@@ -130,6 +130,8 @@ const LOCAL: readonly string[] = [
   "tools SessionAlertSettings.configure_agents",
   "tools SessionAlertSettings.enabled",
   "tools SessionAlertSettings.hook_bridge",
+  // For a start over SSH it also asks the host the person is starting on.
+  "tools ToolConfig.launch_guard",
 ];
 
 /**

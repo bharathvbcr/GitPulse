@@ -29,13 +29,38 @@ const MAX_IMPORT_DB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORT_DB_ROWS: usize = 512;
 const MAX_IMPORTED_MCP_SERVERS: usize = 128;
 const MAX_MCP_NAME_BYTES: usize = 128;
-const MAX_MCP_COMMAND_BYTES: usize = 2048;
 const MAX_MCP_ARGS: usize = 64;
 const MAX_MCP_ARG_BYTES: usize = 2048;
+const MAX_IMPORTED_SETTINGS: usize = 64;
+const MAX_IMPORTED_SESSIONS: usize = 128;
+const MAX_SESSION_MESSAGES: usize = 200;
+const MAX_SESSION_BODY_BYTES: usize = 64 * 1024;
+const MAX_SESSION_EXCERPT_CHARS: usize = 240;
+const MAX_SESSION_TITLE_CHARS: usize = 120;
 
 /// Top-level key under Waylode's `tools.json` (`ToolConfig::unknown`) storing
 /// user-approved MCP server definitions imported via the migration wizard.
 pub const IMPORTED_MCP_SERVERS_KEY: &str = "imported_mcp_servers";
+
+/// Top-level key under Waylode's `tools.json` (`ToolConfig::unknown`) storing
+/// validated portable non-security preferences imported via the migration wizard.
+pub const IMPORTED_PORTABLE_SETTINGS_KEY: &str = "imported_portable_settings";
+
+/// Subdirectory under Waylode's state dir storing read-only archived sessions.
+const IMPORTED_SESSIONS_DIR_NAME: &str = "imported-mavi-sessions";
+
+/// Strictly allowlisted portable preference keys that the migration wizard may
+/// extract and import. Security locks, trust grants, command gates, protection
+/// modes, and secret stores are never in this list.
+pub const PORTABLE_SETTING_KEYS: &[&str] = &[
+    "theme",
+    "terminalFontSize",
+    "tabWidth",
+    "diffWordWrap",
+    "diffLayout",
+    "sidebarSide",
+    "fontMono",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedClientSummary {
@@ -45,6 +70,10 @@ pub struct DetectedClientSummary {
     pub repositories: usize,
     pub mcp_servers: usize,
     pub warnings: usize,
+    #[serde(default)]
+    pub settings: usize,
+    #[serde(default)]
+    pub sessions: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +86,42 @@ pub struct WorkspaceImportPreview {
     pub detected_clients: Vec<DetectedClientSummary>,
     #[serde(default)]
     pub existing_mcp_names: Vec<String>,
+    #[serde(default)]
+    pub settings: Vec<ImportedSettingEntry>,
+    #[serde(default)]
+    pub sessions: Vec<ImportedSessionEntry>,
+}
+
+/// One portable, non-security preference mapped from an external client config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSettingEntry {
+    pub source: String,
+    pub source_key: String,
+    pub target_key: String,
+    pub label: String,
+    pub value: Value,
+    #[serde(default)]
+    pub source_file: Option<String>,
+}
+
+/// One redacted, read-only session record discovered in an external client store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSessionEntry {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub turn_count: u32,
+    #[serde(default)]
+    pub preview_excerpt: String,
+    #[serde(default)]
+    pub transcript_body: String,
+    #[serde(default)]
+    pub redacted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +160,7 @@ pub enum ImportSourceFilter {
     Fork,
     Conductor,
     T3Code,
+    Orca,
 }
 
 impl ImportSourceFilter {
@@ -116,6 +182,7 @@ impl ImportSourceFilter {
             "github_desktop" | "githubdesktop" | "gh-desktop" => Ok(Self::GitHubDesktop),
             "conductor" | "conductor-build" => Ok(Self::Conductor),
             "t3_code" | "t3code" | "t3" => Ok(Self::T3Code),
+            "orca" | "orca-git" | "orca_git" => Ok(Self::Orca),
             other => Err(CommandError::plain(format!(
                 "Unsupported workspace import source '{other}'"
             ))),
@@ -133,6 +200,7 @@ impl ImportSourceFilter {
                 | Self::Fork
                 | Self::Conductor
                 | Self::T3Code
+                | Self::Orca
         )
     }
 
@@ -171,6 +239,36 @@ pub struct McpImportItem {
     pub source: String,
     #[serde(default)]
     pub on_conflict: McpConflictPolicy,
+    /// Not taken from the request: an imported server is stored disabled.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// One user-selected portable setting to apply during workspace migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingImportItem {
+    pub source: String,
+    pub source_key: String,
+    pub target_key: String,
+    pub value: Value,
+}
+
+/// One user-selected external session to import as a read-only archive in Mavi.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionImportItem {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub turn_count: u32,
+    #[serde(default)]
+    pub preview_excerpt: String,
+    #[serde(default)]
+    pub transcript_body: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +277,10 @@ pub struct WorkspaceImportApplyRequest {
     pub repositories: Vec<BatchRepoImportItem>,
     #[serde(default)]
     pub mcp_servers: Vec<McpImportItem>,
+    #[serde(default)]
+    pub settings: Vec<SettingImportItem>,
+    #[serde(default)]
+    pub sessions: Vec<SessionImportItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +290,54 @@ pub struct SavedMcpServerEntry {
     #[serde(default)]
     pub args: Vec<String>,
     pub source: String,
+    /// Opt-in runtime activation flag for Mavi; defaults to `false`.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSettingImport {
+    pub target_key: String,
+    pub source: String,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedSettingImport {
+    pub target_key: String,
+    pub source: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedSettingImport {
+    pub target_key: String,
+    pub source: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSessionImport {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    pub archive_path: String,
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedSessionImport {
+    pub id: String,
+    pub source: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedSessionImport {
+    pub id: String,
+    pub source: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +375,18 @@ pub struct WorkspaceImportApplyReceipt {
     pub imported_mcp_servers: Vec<SavedMcpServerEntry>,
     pub skipped_mcp_servers: Vec<SkippedMcpImport>,
     pub failed_mcp_servers: Vec<FailedMcpImport>,
+    #[serde(default)]
+    pub imported_settings: Vec<SavedSettingImport>,
+    #[serde(default)]
+    pub skipped_settings: Vec<SkippedSettingImport>,
+    #[serde(default)]
+    pub failed_settings: Vec<FailedSettingImport>,
+    #[serde(default)]
+    pub imported_sessions: Vec<SavedSessionImport>,
+    #[serde(default)]
+    pub skipped_sessions: Vec<SkippedSessionImport>,
+    #[serde(default)]
+    pub failed_sessions: Vec<FailedSessionImport>,
 }
 
 /// Wave-3 IPC entry point (registered in `lib.rs` at Wave-3 integration).
@@ -243,7 +405,8 @@ pub async fn cmd_workspace_import_preview(
 }
 
 /// Validates a batch of selected repositories and persists user-approved,
-/// redacted MCP server definitions into Waylode's own `tools.json`.
+/// redacted MCP server definitions into Waylode's own `tools.json` after
+/// explicit native OS confirmation.
 ///
 /// Never modifies any external client file and never executes imported MCP commands.
 #[cfg_attr(feature = "gui", tauri::command(async))]
@@ -252,7 +415,11 @@ pub async fn cmd_workspace_import_apply(
 ) -> Result<WorkspaceImportApplyReceipt, IpcError> {
     tokio::task::spawn_blocking(move || {
         crate::ipc_error::run_command_as(Some("cmd_workspace_import_apply"), move || {
-            apply_workspace_import(request)
+            #[cfg(feature = "gui")]
+            let confirm = &crate::desktop::confirm::native;
+            #[cfg(not(feature = "gui"))]
+            let confirm = &|_: &str, _: &str| false;
+            apply_workspace_import_confirmed(request, confirm)
         })
     })
     .await
@@ -324,6 +491,173 @@ pub fn saved_mcp_servers() -> Result<Vec<SavedMcpServerEntry>, String> {
     saved_mcp_servers_from_config(&cfg)
 }
 
+/// Returns only opted-in (`enabled == true`) imported MCP servers whose command
+/// and arguments contain no unredacted secrets.
+pub fn active_imported_mcp_servers() -> Vec<SavedMcpServerEntry> {
+    let Ok(saved) = saved_mcp_servers() else {
+        return Vec::new();
+    };
+    saved
+        .into_iter()
+        .filter(|entry| {
+            entry.enabled
+                && !entry.command.trim().is_empty()
+                && !contains_unredacted_secret(&entry.command)
+                && !entry.args.iter().any(|arg| contains_unredacted_secret(arg))
+                && redact_mcp_args(&entry.args) == entry.args
+        })
+        .collect()
+}
+
+/// Updates the opt-in activation state of one saved imported MCP server in
+/// Waylode's `tools.json`. Refuses to enable an entry that contains an
+/// unredacted credential.
+pub fn set_saved_mcp_server_enabled(
+    name: &str,
+    enabled: bool,
+) -> Result<Vec<SavedMcpServerEntry>, String> {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return Err("MCP server name cannot be empty.".to_owned());
+    }
+    crate::tool_config::update(|cfg| {
+        let mut existing = saved_mcp_servers_from_config(cfg)?;
+        let Some(entry) = existing
+            .iter_mut()
+            .find(|item| item.name.eq_ignore_ascii_case(needle))
+        else {
+            return Err(format!(
+                "No imported MCP server named '{needle}' is stored in tools.json."
+            ));
+        };
+        if enabled
+            && (contains_unredacted_secret(&entry.command)
+                || entry.args.iter().any(|arg| contains_unredacted_secret(arg))
+                || redact_mcp_args(&entry.args) != entry.args)
+        {
+            return Err(format!(
+                "Refused to enable imported MCP server '{needle}': it contains an unredacted credential."
+            ));
+        }
+        entry.enabled = enabled;
+        let val = serde_json::to_value(&existing)
+            .map_err(|e| format!("failed to serialize imported MCP servers: {e}"))?;
+        cfg.unknown.insert(IMPORTED_MCP_SERVERS_KEY.to_owned(), val);
+        Ok(existing)
+    })
+}
+
+/// Reads previously imported portable non-security settings from `tools.json`.
+pub fn saved_portable_settings() -> Result<BTreeMap<String, Value>, String> {
+    let cfg = crate::tool_config::load()?;
+    saved_portable_settings_from_config(&cfg)
+}
+
+fn saved_portable_settings_from_config(
+    cfg: &crate::tool_config::ToolConfig,
+) -> Result<BTreeMap<String, Value>, String> {
+    let Some(raw) = cfg.unknown.get(IMPORTED_PORTABLE_SETTINGS_KEY) else {
+        return Ok(BTreeMap::new());
+    };
+    serde_json::from_value::<BTreeMap<String, Value>>(raw.clone())
+        .map_err(|e| format!("The portable settings stored in tools.json could not be read: {e}"))
+}
+
+/// Returns true iff `target_key` is in the strict portable non-security allowlist.
+pub fn is_portable_setting_key(target_key: &str) -> bool {
+    PORTABLE_SETTING_KEYS.contains(&target_key)
+}
+
+/// Validates and normalizes one portable setting value. Any non-allowlisted key
+/// (such as security locks, protection modes, trust grants, or credentials) is
+/// refused.
+pub fn validate_portable_setting(target_key: &str, value: &Value) -> Result<Value, String> {
+    if !is_portable_setting_key(target_key) {
+        return Err(format!(
+            "Setting '{target_key}' is not a portable non-security preference and cannot be imported."
+        ));
+    }
+    match target_key {
+        "theme" => {
+            let s = value
+                .as_str()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| "Theme must be a string (light, dark, or system).".to_owned())?;
+            match s.as_str() {
+                "light" | "dark" | "system" => Ok(Value::String(s)),
+                _ => Err(format!("Unsupported theme value '{s}'.")),
+            }
+        }
+        "terminalFontSize" => {
+            let n = value
+                .as_i64()
+                .or_else(|| value.as_f64().map(|f| f.round() as i64))
+                .ok_or_else(|| "Terminal font size must be a number.".to_owned())?;
+            if !(10..=24).contains(&n) {
+                return Err("Terminal font size must be between 10 and 24.".to_owned());
+            }
+            Ok(Value::Number(serde_json::Number::from(n)))
+        }
+        "tabWidth" => {
+            let n = value
+                .as_i64()
+                .ok_or_else(|| "Tab width must be an integer (2, 4, or 8).".to_owned())?;
+            match n {
+                2 | 4 | 8 => Ok(Value::Number(serde_json::Number::from(n))),
+                _ => Err(format!("Tab width must be 2, 4, or 8 (got {n}).")),
+            }
+        }
+        "diffWordWrap" => {
+            let b = value
+                .as_bool()
+                .ok_or_else(|| "Diff word wrap must be a boolean.".to_owned())?;
+            Ok(Value::Bool(b))
+        }
+        "diffLayout" => {
+            let s = value
+                .as_str()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| "Diff layout must be 'split' or 'unified'.".to_owned())?;
+            match s.as_str() {
+                "split" | "unified" => Ok(Value::String(s)),
+                _ => Err(format!("Unsupported diff layout '{s}'.")),
+            }
+        }
+        "sidebarSide" => {
+            let s = value
+                .as_str()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| "Sidebar side must be 'left' or 'right'.".to_owned())?;
+            match s.as_str() {
+                "left" | "right" => Ok(Value::String(s)),
+                _ => Err(format!("Unsupported sidebar side '{s}'.")),
+            }
+        }
+        "fontMono" => {
+            let s = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Monospace font family must be a non-empty string.".to_owned())?;
+            if s.len() > 120 || s.chars().any(|c| c.is_control()) {
+                return Err(
+                    "Monospace font family is too long or contains control characters.".to_owned(),
+                );
+            }
+            if contains_unredacted_secret(s) {
+                return Err(
+                    "Refused to import a setting value that looks like a secret.".to_owned(),
+                );
+            }
+            Ok(Value::String(s.to_owned()))
+        }
+        _ => Err(format!("Setting '{target_key}' is not allowed.")),
+    }
+}
+
 /// A list that is there but cannot be read is an error, not an empty list:
 /// the next import would replace it.
 fn saved_mcp_servers_from_config(
@@ -350,10 +684,76 @@ fn add_existing_mcp_names(
     }
 }
 
-/// Validates selected repositories and persists selected MCP servers into
-/// Waylode's own `tools.json`.
-pub fn apply_workspace_import(
+fn format_mcp_entry_for_prompt(entry: &SavedMcpServerEntry) -> String {
+    let quoted = crate::tool_config::format_launcher_arg_for_prompt;
+    let mut line = format!(
+        "{} (from {}): {}",
+        quoted(&entry.name),
+        quoted(&entry.source),
+        quoted(&entry.command)
+    );
+    if !entry.args.is_empty() {
+        let escaped_args: Vec<String> = entry.args.iter().map(|arg| quoted(arg)).collect();
+        line.push_str(&format!(" [{}]", escaped_args.join(", ")));
+    }
+    line
+}
+
+type McpImportOutcome = (
+    Vec<SavedMcpServerEntry>,
+    Vec<SkippedMcpImport>,
+    Vec<FailedMcpImport>,
+);
+
+/// Stores `items` once `confirm` has shown the person what would be stored. It
+/// asks nothing when nothing would be.
+fn apply_mcp_imports_confirmed(
+    items: &[McpImportItem],
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<McpImportOutcome, String> {
+    // Fail closed if tools.json or its existing imported_mcp_servers block is unreadable.
+    let current = crate::tool_config::load()?;
+    let mut preview_existing = saved_mcp_servers_from_config(&current)?;
+    let preview = apply_mcp_imports_in_memory(&mut preview_existing, items);
+    if preview.0.is_empty() {
+        return Ok(preview);
+    }
+    let approved = preview.0;
+    let lines: Vec<String> = approved.iter().map(format_mcp_entry_for_prompt).collect();
+    let message = format!(
+        "Waylode will save these imported MCP server definitions to tools.json:\n\n{}\n\nOnly continue if you trust these commands.",
+        lines.join("\n")
+    );
+    if !confirm("Import MCP server definitions?", &message) {
+        return Err("MCP server import was cancelled: the change was not confirmed.".to_owned());
+    }
+    crate::tool_config::update(|cfg| {
+        let mut existing = saved_mcp_servers_from_config(cfg)?;
+        let outcome = apply_mcp_imports_in_memory(&mut existing, items);
+        if outcome.0.iter().any(|entry| !approved.contains(entry)) {
+            return Err(
+                "MCP server import was not saved: tools.json changed concurrently; please retry."
+                    .to_owned(),
+            );
+        }
+        if !outcome.0.is_empty() {
+            let val = serde_json::to_value(&existing)
+                .map_err(|e| format!("failed to serialize imported MCP servers: {e}"))?;
+            cfg.unknown.insert(IMPORTED_MCP_SERVERS_KEY.to_owned(), val);
+        }
+        Ok(outcome)
+    })
+}
+
+/// Validates selected repositories and persists selected MCP servers,
+/// portable non-security settings, and read-only session archives.
+///
+/// MCP servers are stored only after `confirm` (the system's own dialog in the
+/// app) said yes to them. When it says no, or `tools.json` is unreadable,
+/// nothing of the request is written.
+pub fn apply_workspace_import_confirmed(
     request: WorkspaceImportApplyRequest,
+    confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<WorkspaceImportApplyReceipt, CommandError> {
     let (validated_repositories, missing_repositories) =
         validate_batch_repositories(&request.repositories);
@@ -362,24 +762,457 @@ pub fn apply_workspace_import(
         missing_repositories,
         ..Default::default()
     };
-    if request.mcp_servers.is_empty() {
-        return Ok(receipt);
+    if !request.mcp_servers.is_empty() {
+        let (imported, skipped, failed) =
+            apply_mcp_imports_confirmed(&request.mcp_servers, confirm)
+                .map_err(CommandError::plain)?;
+        receipt.imported_mcp_servers = imported;
+        receipt.skipped_mcp_servers = skipped;
+        receipt.failed_mcp_servers = failed;
     }
-    let mcp_outcome = crate::tool_config::update(|cfg| {
-        let mut existing = saved_mcp_servers_from_config(cfg)?;
-        let outcome = apply_mcp_imports_in_memory(&mut existing, &request.mcp_servers);
-        if !outcome.0.is_empty() {
-            let val = serde_json::to_value(&existing)
-                .map_err(|e| format!("failed to serialize imported MCP servers: {e}"))?;
-            cfg.unknown.insert(IMPORTED_MCP_SERVERS_KEY.to_owned(), val);
-        }
-        Ok(outcome)
-    })
-    .map_err(CommandError::plain)?;
-    receipt.imported_mcp_servers = mcp_outcome.0;
-    receipt.skipped_mcp_servers = mcp_outcome.1;
-    receipt.failed_mcp_servers = mcp_outcome.2;
+    if !request.settings.is_empty() {
+        let settings_outcome = crate::tool_config::update(|cfg| {
+            let mut existing = saved_portable_settings_from_config(cfg)?;
+            let outcome = apply_settings_imports_in_memory(&mut existing, &request.settings);
+            if !outcome.0.is_empty() {
+                let val = serde_json::to_value(&existing)
+                    .map_err(|e| format!("failed to serialize imported portable settings: {e}"))?;
+                cfg.unknown
+                    .insert(IMPORTED_PORTABLE_SETTINGS_KEY.to_owned(), val);
+            }
+            Ok(outcome)
+        })
+        .map_err(CommandError::plain)?;
+        receipt.imported_settings = settings_outcome.0;
+        receipt.skipped_settings = settings_outcome.1;
+        receipt.failed_settings = settings_outcome.2;
+    }
+    if !request.sessions.is_empty() {
+        let (imported, skipped, failed) = apply_session_imports(&request.sessions);
+        receipt.imported_sessions = imported;
+        receipt.skipped_sessions = skipped;
+        receipt.failed_sessions = failed;
+    }
     Ok(receipt)
+}
+
+/// [`apply_workspace_import_confirmed`] with every MCP server already agreed to,
+/// for a caller that is the person. The app's command never takes this path.
+pub fn apply_workspace_import(
+    request: WorkspaceImportApplyRequest,
+) -> Result<WorkspaceImportApplyReceipt, CommandError> {
+    apply_workspace_import_confirmed(request, &|_, _| true)
+}
+
+fn apply_settings_imports_in_memory(
+    existing: &mut BTreeMap<String, Value>,
+    items: &[SettingImportItem],
+) -> (
+    Vec<SavedSettingImport>,
+    Vec<SkippedSettingImport>,
+    Vec<FailedSettingImport>,
+) {
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+
+    for item in items.iter().take(MAX_IMPORTED_SETTINGS) {
+        let target_key = item.target_key.trim().to_owned();
+        let source = item.source.trim().to_owned();
+        if target_key.is_empty() || source.is_empty() {
+            failed.push(FailedSettingImport {
+                target_key,
+                source,
+                error: "Setting target key and source cannot be empty.".to_owned(),
+            });
+            continue;
+        }
+        if !seen_keys.insert(target_key.clone()) {
+            skipped.push(SkippedSettingImport {
+                target_key,
+                source,
+                reason: "Duplicate setting in import batch.".to_owned(),
+            });
+            continue;
+        }
+        match validate_portable_setting(&target_key, &item.value) {
+            Ok(clean_val) => {
+                if existing.get(&target_key) == Some(&clean_val) {
+                    skipped.push(SkippedSettingImport {
+                        target_key,
+                        source,
+                        reason: "Setting already has this value in Waylode.".to_owned(),
+                    });
+                    continue;
+                }
+                existing.insert(target_key.clone(), clean_val.clone());
+                imported.push(SavedSettingImport {
+                    target_key,
+                    source,
+                    value: clean_val,
+                });
+            }
+            Err(err) => {
+                failed.push(FailedSettingImport {
+                    target_key,
+                    source,
+                    error: err,
+                });
+            }
+        }
+    }
+    (imported, skipped, failed)
+}
+
+/// Returns the private archive directory and Mavi transcript index path for
+/// imported read-only sessions. Respects `WAYLODE_TOOL_CONFIG` /
+/// `GITPULSE_TOOL_CONFIG` so tests remain hermetic.
+pub fn imported_sessions_storage_paths() -> Result<(PathBuf, PathBuf), String> {
+    #[cfg(feature = "gui")]
+    let index_file = crate::mavi::transcript_index::INDEX_FILE;
+    #[cfg(not(feature = "gui"))]
+    let index_file = "mavi-transcript-index.sqlite";
+
+    if let Some(cfg_override) = std::env::var_os(crate::tool_config::TOOL_CONFIG_ENV)
+        .or_else(|| std::env::var_os(crate::tool_config::LEGACY_TOOL_CONFIG_ENV))
+        .filter(|v| !v.is_empty())
+    {
+        let base = PathBuf::from(cfg_override)
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "Could not determine parent directory of tool config.".to_owned())?;
+        return Ok((base.join(IMPORTED_SESSIONS_DIR_NAME), base.join(index_file)));
+    }
+    let state = crate::path_layout::state_dir()
+        .ok_or_else(|| "Could not determine Waylode's state folder.".to_owned())?;
+    Ok((
+        state.join(IMPORTED_SESSIONS_DIR_NAME),
+        state.join(index_file),
+    ))
+}
+
+#[cfg(not(feature = "gui"))]
+fn upsert_imported_archive_fallback(
+    db_path: &Path,
+    source_uri: &str,
+    resume_id: &str,
+    repo_root: Option<&str>,
+    title: &str,
+    body: &str,
+    updated_at_ms: u64,
+    turn_count: u32,
+) -> Result<(), String> {
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS mavi_indexed_files (
+            source_path     TEXT PRIMARY KEY,
+            backend         TEXT NOT NULL,
+            resume_id       TEXT NOT NULL,
+            repo_root       TEXT,
+            title           TEXT NOT NULL,
+            model           TEXT,
+            turn_count      INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms   INTEGER NOT NULL,
+            file_mtime_ms   INTEGER NOT NULL,
+            file_size       INTEGER NOT NULL,
+            body_bytes      INTEGER NOT NULL DEFAULT 0,
+            state           TEXT NOT NULL DEFAULT 'indexed'
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS mavi_transcript_fts USING fts5(
+            source_path UNINDEXED,
+            backend UNINDEXED,
+            resume_id UNINDEXED,
+            repo_root UNINDEXED,
+            title,
+            body,
+            tokenize='unicode61'
+        );
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let already_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM mavi_indexed_files WHERE source_path = ?1)",
+            rusqlite::params![source_uri],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if already_exists {
+        return Ok(());
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO mavi_indexed_files \
+         (source_path, backend, resume_id, repo_root, title, model, turn_count, updated_at_ms, file_mtime_ms, file_size, body_bytes, state) \
+         VALUES (?1, 'imported', ?2, ?3, ?4, NULL, ?5, ?6, ?6, ?7, ?7, 'indexed')",
+        rusqlite::params![
+            source_uri,
+            resume_id,
+            repo_root,
+            title,
+            turn_count as i64,
+            updated_at_ms as i64,
+            body.len() as i64,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO mavi_transcript_fts (source_path, backend, resume_id, repo_root, title, body) \
+         VALUES (?1, 'imported', ?2, ?3, ?4, ?5)",
+        rusqlite::params![source_uri, resume_id, repo_root, title, body],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArchivedImportedSession {
+    schema: &'static str,
+    read_only: bool,
+    resumable: bool,
+    id: String,
+    source: String,
+    title: String,
+    repo_path: Option<String>,
+    updated_at_ms: u64,
+    turn_count: u32,
+    preview_excerpt: String,
+    transcript_body: String,
+    redacted: bool,
+}
+
+fn sanitize_archive_slug(raw: &str) -> String {
+    let mut slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if slug.is_empty() {
+        slug.push_str("session");
+    }
+    slug
+}
+
+fn apply_session_imports(
+    items: &[SessionImportItem],
+) -> (
+    Vec<SavedSessionImport>,
+    Vec<SkippedSessionImport>,
+    Vec<FailedSessionImport>,
+) {
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+
+    let (archive_dir, index_db) = match imported_sessions_storage_paths() {
+        Ok(paths) => paths,
+        Err(err) => {
+            for item in items.iter().take(MAX_IMPORTED_SESSIONS) {
+                failed.push(FailedSessionImport {
+                    id: item.id.clone(),
+                    source: item.source.clone(),
+                    error: err.clone(),
+                });
+            }
+            return (imported, skipped, failed);
+        }
+    };
+
+    if let Err(err) = std::fs::create_dir_all(&archive_dir) {
+        for item in items.iter().take(MAX_IMPORTED_SESSIONS) {
+            failed.push(FailedSessionImport {
+                id: item.id.clone(),
+                source: item.source.clone(),
+                error: format!("Could not create archive folder: {err}"),
+            });
+        }
+        return (imported, skipped, failed);
+    }
+
+    // The person's choice holds here too: with the conversation index off,
+    // no conversation text goes into it.
+    let indexing = crate::tool_config::mavi_conversation_index();
+    #[cfg(feature = "gui")]
+    let mut index = indexing
+        .then(|| crate::mavi::transcript_index::TranscriptIndex::open(&index_db).ok())
+        .flatten();
+    let mut seen = BTreeSet::new();
+
+    for item in items.iter().take(MAX_IMPORTED_SESSIONS) {
+        let id = item.id.trim().to_owned();
+        let source = item.source.trim().to_owned();
+        if id.is_empty() || source.is_empty() {
+            failed.push(FailedSessionImport {
+                id,
+                source,
+                error: "Session id and source cannot be empty.".to_owned(),
+            });
+            continue;
+        }
+        if !seen.insert((source.clone(), id.clone())) {
+            skipped.push(SkippedSessionImport {
+                id,
+                source,
+                reason: "Duplicate session in import batch.".to_owned(),
+            });
+            continue;
+        }
+
+        // Defense-in-depth: redact every text field again before storage.
+        let clean_title_raw = crate::ledger::redact::full_text(item.title.trim());
+        let clean_title: String = clean_title_raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_SESSION_TITLE_CHARS)
+            .collect();
+        let clean_excerpt_raw = crate::ledger::redact::full_text(item.preview_excerpt.trim());
+        let clean_excerpt: String = clean_excerpt_raw
+            .chars()
+            .take(MAX_SESSION_EXCERPT_CHARS)
+            .collect();
+        let clean_body_full = crate::ledger::redact::full_text(&item.transcript_body);
+        let mut body_end = clean_body_full.len().min(MAX_SESSION_BODY_BYTES);
+        while body_end > 0 && !clean_body_full.is_char_boundary(body_end) {
+            body_end -= 1;
+        }
+        let clean_body = clean_body_full[..body_end].to_owned();
+        let redacted = clean_title != item.title.trim()
+            || clean_excerpt != item.preview_excerpt.trim()
+            || clean_body_full != item.transcript_body;
+
+        if contains_unredacted_secret(&clean_title)
+            || contains_unredacted_secret(&clean_excerpt)
+            || contains_unredacted_secret(&clean_body)
+        {
+            failed.push(FailedSessionImport {
+                id,
+                source,
+                error:
+                    "Refused to archive session: secret redaction check did not clear all tokens."
+                        .to_owned(),
+            });
+            continue;
+        }
+
+        let filename = format!(
+            "{}-{}.json",
+            sanitize_archive_slug(&source),
+            sanitize_archive_slug(&id)
+        );
+        let archive_path = archive_dir.join(&filename);
+        if archive_path.exists() {
+            skipped.push(SkippedSessionImport {
+                id,
+                source,
+                reason: "This session is already archived in Mavi.".to_owned(),
+            });
+            continue;
+        }
+
+        let display_title = if clean_title.is_empty() {
+            format!("Imported {source} session")
+        } else {
+            clean_title
+        };
+        let record = ArchivedImportedSession {
+            schema: "waylode-imported-session/1",
+            read_only: true,
+            resumable: false,
+            id: id.clone(),
+            source: source.clone(),
+            title: display_title.clone(),
+            repo_path: item
+                .repo_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            updated_at_ms: item.updated_at_ms,
+            turn_count: item.turn_count,
+            preview_excerpt: clean_excerpt,
+            transcript_body: clean_body.clone(),
+            redacted,
+        };
+
+        let serialized = match serde_json::to_string_pretty(&record) {
+            Ok(s) => s,
+            Err(e) => {
+                failed.push(FailedSessionImport {
+                    id,
+                    source,
+                    error: format!("Could not serialize archived session: {e}"),
+                });
+                continue;
+            }
+        };
+        if let Err(e) = crate::runner::provision::write_private_file_atomic(
+            &archive_path,
+            serialized.as_bytes(),
+            "Archived session",
+        ) {
+            failed.push(FailedSessionImport {
+                id,
+                source,
+                error: format!("Could not write archived session: {e}"),
+            });
+            continue;
+        }
+
+        let source_uri = format!("imported://{source}/{id}");
+        let index_body = if clean_body.is_empty() {
+            record.preview_excerpt.as_str()
+        } else {
+            clean_body.as_str()
+        };
+        #[cfg(feature = "gui")]
+        if let Some(ref mut idx) = index {
+            let _ = idx.upsert_imported_archive(
+                &source_uri,
+                &id,
+                record.repo_path.as_deref(),
+                &display_title,
+                index_body,
+                record.updated_at_ms,
+                record.turn_count,
+                None,
+            );
+        }
+        #[cfg(not(feature = "gui"))]
+        if indexing {
+            let _ = upsert_imported_archive_fallback(
+                &index_db,
+                &source_uri,
+                &id,
+                record.repo_path.as_deref(),
+                &display_title,
+                index_body,
+                record.updated_at_ms,
+                record.turn_count,
+            );
+        }
+
+        imported.push(SavedSessionImport {
+            id,
+            source,
+            title: display_title,
+            archive_path: archive_path.display().to_string(),
+            redacted,
+        });
+    }
+
+    (imported, skipped, failed)
 }
 
 fn validate_batch_repositories(
@@ -493,19 +1326,17 @@ fn apply_mcp_imports_in_memory(
                 continue;
             }
         };
-        let command = item.command.trim();
-        if command.is_empty()
-            || command.len() > MAX_MCP_COMMAND_BYTES
-            || command.chars().any(|c| c.is_control())
-        {
-            failed.push(FailedMcpImport {
-                name: base_name,
-                source,
-                error: "MCP server command is empty, too long, or contains control characters."
-                    .to_owned(),
-            });
-            continue;
-        }
+        let command = match crate::tool_config::validate_custom_launcher_binary(&item.command) {
+            Ok(valid) => valid,
+            Err(err) => {
+                failed.push(FailedMcpImport {
+                    name: base_name,
+                    source,
+                    error: err.replace("Custom launcher binary", "MCP server command"),
+                });
+                continue;
+            }
+        };
         if item.args.len() > MAX_MCP_ARGS
             || item
                 .args
@@ -521,7 +1352,7 @@ fn apply_mcp_imports_in_memory(
             continue;
         }
         // Requirement 4: refuse to import unreviewed raw credential strings.
-        if contains_unredacted_secret(command)
+        if contains_unredacted_secret(&command)
             || item.args.iter().any(|arg| contains_unredacted_secret(arg))
             || redact_mcp_args(&item.args) != item.args
         {
@@ -591,9 +1422,11 @@ fn apply_mcp_imports_in_memory(
 
         let saved = SavedMcpServerEntry {
             name: desired_name,
-            command: command.to_owned(),
+            command,
             args: item.args.clone(),
             source,
+            // Turned on by the person in Mavi, never by the import.
+            enabled: false,
         };
         taken.insert(key);
         existing.push(saved.clone());
@@ -704,6 +1537,7 @@ pub fn preview_workspace_imports_with_roots(
         if claude_mcp.is_file() {
             scan_mcp_json_file(&claude_mcp, "claude_code", &mut acc);
         }
+        scan_claude_code_sessions(home, &mut acc);
     }
 
     if filter.includes(ImportSourceFilter::Codex) {
@@ -734,6 +1568,11 @@ pub fn preview_workspace_imports_with_roots(
         scan_t3_code(home, &mut acc);
     }
 
+    if filter.includes(ImportSourceFilter::Orca) {
+        acc.looked_for.insert("orca");
+        scan_orca(home, appdata, &mut acc);
+    }
+
     Ok(acc.finish())
 }
 
@@ -749,6 +1588,7 @@ const ALL_CLIENT_SPECS: &[(&str, &str)] = &[
     ("github_desktop", "GitHub Desktop"),
     ("conductor", "Conductor"),
     ("t3_code", "T3 Code"),
+    ("orca", "Orca"),
     // Files the person named, listed only when one was read.
     ("code_workspace", "Workspace file"),
     ("custom", "Custom file"),
@@ -766,6 +1606,10 @@ struct Accumulator {
     repositories: Vec<ImportedRepoEntry>,
     seen_mcps: BTreeSet<(String, String, String)>,
     mcp_servers: Vec<ImportedMcpEntry>,
+    seen_settings: BTreeSet<(String, String)>,
+    settings: Vec<ImportedSettingEntry>,
+    seen_sessions: BTreeSet<(String, String)>,
+    sessions: Vec<ImportedSessionEntry>,
     warnings: Vec<String>,
 }
 
@@ -879,6 +1723,53 @@ impl Accumulator {
         }
     }
 
+    fn push_setting(
+        &mut self,
+        source: &str,
+        source_key: &str,
+        target_key: &str,
+        label: &str,
+        value: Value,
+        source_file: Option<&Path>,
+    ) {
+        if self.settings.len() >= MAX_IMPORTED_SETTINGS {
+            return;
+        }
+        let Ok(clean_val) = validate_portable_setting(target_key, &value) else {
+            return;
+        };
+        self.record_detected(source);
+        if self
+            .seen_settings
+            .insert((source.to_owned(), target_key.to_owned()))
+        {
+            self.settings.push(ImportedSettingEntry {
+                source: source.to_owned(),
+                source_key: source_key.to_owned(),
+                target_key: target_key.to_owned(),
+                label: label.to_owned(),
+                value: clean_val,
+                source_file: source_file.map(|p| p.display().to_string()),
+            });
+        }
+    }
+
+    fn push_session(&mut self, entry: ImportedSessionEntry) {
+        if self.sessions.len() >= MAX_IMPORTED_SESSIONS
+            || entry.id.trim().is_empty()
+            || entry.source.trim().is_empty()
+        {
+            return;
+        }
+        self.record_detected(&entry.source);
+        if self
+            .seen_sessions
+            .insert((entry.source.clone(), entry.id.clone()))
+        {
+            self.sessions.push(entry);
+        }
+    }
+
     fn finish(self) -> WorkspaceImportPreview {
         let mut repositories = self.repositories;
         repositories.sort_by(|a, b| {
@@ -890,6 +1781,19 @@ impl Accumulator {
         });
         let mut mcp_servers = self.mcp_servers;
         mcp_servers.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
+        let mut settings = self.settings;
+        settings.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then_with(|| a.target_key.cmp(&b.target_key))
+        });
+        let mut sessions = self.sessions;
+        sessions.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.source.cmp(&b.source))
+                .then_with(|| a.id.cmp(&b.id))
+        });
 
         let mut repo_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for r in &repositories {
@@ -899,14 +1803,28 @@ impl Accumulator {
         for m in &mcp_servers {
             *mcp_counts.entry(m.source.as_str()).or_insert(0) += 1;
         }
+        let mut setting_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for s in &settings {
+            *setting_counts.entry(s.source.as_str()).or_insert(0) += 1;
+        }
+        let mut session_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for s in &sessions {
+            *session_counts.entry(s.source.as_str()).or_insert(0) += 1;
+        }
         let detected_clients = ALL_CLIENT_SPECS
             .iter()
             .map(|(id, label)| {
                 let repos = repo_counts.get(id).copied().unwrap_or(0);
                 let mcps = mcp_counts.get(id).copied().unwrap_or(0);
                 let warns = self.source_warnings.get(*id).copied().unwrap_or(0);
-                let detected =
-                    self.detected_sources.contains(*id) || repos > 0 || mcps > 0 || warns > 0;
+                let sets = setting_counts.get(id).copied().unwrap_or(0);
+                let sess = session_counts.get(id).copied().unwrap_or(0);
+                let detected = self.detected_sources.contains(*id)
+                    || repos > 0
+                    || mcps > 0
+                    || warns > 0
+                    || sets > 0
+                    || sess > 0;
                 DetectedClientSummary {
                     id: (*id).to_owned(),
                     label: (*label).to_owned(),
@@ -914,6 +1832,8 @@ impl Accumulator {
                     repositories: repos,
                     mcp_servers: mcps,
                     warnings: warns,
+                    settings: sets,
+                    sessions: sess,
                 }
             })
             .filter(|client| client.detected || self.looked_for.contains(client.id.as_str()))
@@ -926,6 +1846,8 @@ impl Accumulator {
             warnings: self.warnings,
             detected_clients,
             existing_mcp_names: Vec::new(),
+            settings,
+            sessions,
         }
     }
 }
@@ -981,6 +1903,7 @@ fn infer_custom_source(path: &Path) -> Option<&'static str> {
             Some("fork")
         }
         ("com.conductor.app" | ".conductor", _) | (_, "conductor.db") => Some("conductor"),
+        ("com.orca.app" | ".orca" | "orca", _) | (_, "orca.db") => Some("orca"),
         (_, "statev2.sqlite") => Some("t3_code"),
         ("userdata", "state.sqlite") if above == ".t3" => Some("t3_code"),
         _ if path.to_string_lossy().contains("cursor") => Some("cursor"),
@@ -1075,6 +1998,20 @@ fn scan_editor_storage(user_dir: &Path, source: &str, acc: &mut Accumulator) {
             Err(err) => acc.push_warning_for(
                 source,
                 format!("Could not parse {}: {err}", storage_json.display()),
+            ),
+        }
+    }
+
+    let settings_json = user_dir.join("settings.json");
+    if settings_json.is_file() {
+        acc.record_source(&settings_json);
+        match read_bounded(&settings_json).and_then(|t| {
+            serde_json::from_str::<Value>(&strip_jsonc(&t)).map_err(|e| e.to_string())
+        }) {
+            Ok(val) => extract_vscode_portable_settings(&val, source, &settings_json, acc),
+            Err(err) => acc.push_warning_for(
+                source,
+                format!("Could not parse {}: {err}", settings_json.display()),
             ),
         }
     }
@@ -2422,10 +3359,9 @@ fn scan_conductor(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
 
 // --- 5. T3 Code ---
 
-/// Reads the projects T3 Code lists: the `projection_projects` table of the
-/// database that `docs/user/updating.md` in pingdotgg/t3code names. Its threads
-/// are in other tables, which are not read. Versions before 0.1.0 used the
-/// second name, and an update leaves that file behind.
+/// Reads the projects and archived threads T3 Code lists in
+/// `~/.t3/userdata/statev2.sqlite` (and legacy `state.sqlite`) strictly
+/// read-only (`immutable=1`), plus portable non-security settings if present.
 fn scan_t3_code(home: &Path, acc: &mut Accumulator) {
     let data = home.join(".t3").join("userdata");
     let database = ["statev2.sqlite", "state.sqlite"]
@@ -2435,6 +3371,584 @@ fn scan_t3_code(home: &Path, acc: &mut Accumulator) {
     if let Some(database) = database {
         scan_sqlite_client_db(&database, "t3_code", acc);
     }
+    for filename in ["settings.json", "config.json", "preferences.json"] {
+        let file = data.join(filename);
+        if file.is_file() {
+            acc.record_source(&file);
+            if let Ok(text) = read_bounded(&file) {
+                if let Ok(val) = serde_json::from_str::<Value>(&strip_jsonc(&text)) {
+                    extract_generic_portable_settings(&val, "t3_code", &file, acc);
+                }
+            }
+        }
+    }
+}
+
+// --- 6. Orca (picked-only) ---
+
+/// Scans Orca's application directories and versioned `profiles/` folders
+/// strictly read-only and size-bounded for repositories, groups, MCP servers,
+/// and portable non-security preferences.
+fn scan_orca(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
+    let mut dirs = app_support_dirs(home, appdata, "com.orca.app", "orca", "Orca");
+    dirs.push(home.join(".orca"));
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        scan_orca_dir(&dir, acc);
+        let profiles_dir = dir.join("profiles");
+        if profiles_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+                for entry in entries.flatten().take(64) {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        scan_orca_dir(&p, acc);
+                    } else if p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                    {
+                        scan_generic_client_json(&p, "orca", acc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scan_orca_dir(dir: &Path, acc: &mut Accumulator) {
+    for filename in [
+        "profile.json",
+        "config.json",
+        "workspace.json",
+        "workspaces.json",
+        "repositories.json",
+        "repos.json",
+        "settings.json",
+        "mcp.json",
+        "state.json",
+        "state-v2.json",
+    ] {
+        let file = dir.join(filename);
+        if file.is_file() {
+            scan_generic_client_json(&file, "orca", acc);
+        }
+    }
+    for db_name in ["orca.db", "state.sqlite", "statev2.sqlite"] {
+        let db_path = dir.join(db_name);
+        if db_path.is_file() {
+            scan_sqlite_client_db(&db_path, "orca", acc);
+        }
+    }
+}
+
+// --- Portable non-security settings extractors ---
+
+fn map_theme_string(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower == "system" || lower == "auto" {
+        return Some("system");
+    }
+    if lower.contains("light") {
+        return Some("light");
+    }
+    if lower.contains("dark")
+        || lower.contains("night")
+        || lower.contains("monokai")
+        || lower.contains("dracula")
+    {
+        return Some("dark");
+    }
+    None
+}
+
+fn map_tab_width(n: i64) -> Option<i64> {
+    match n {
+        2 | 4 | 8 => Some(n),
+        1 | 3 => Some(2),
+        5..=7 => Some(4),
+        _ => None,
+    }
+}
+
+fn extract_vscode_portable_settings(val: &Value, source: &str, file: &Path, acc: &mut Accumulator) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if obj
+        .get("window.autoDetectColorScheme")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        acc.push_setting(
+            source,
+            "window.autoDetectColorScheme",
+            "theme",
+            "Theme preference",
+            Value::String("system".to_owned()),
+            Some(file),
+        );
+    } else if let Some(theme) = obj
+        .get("workbench.colorTheme")
+        .and_then(Value::as_str)
+        .and_then(map_theme_string)
+    {
+        acc.push_setting(
+            source,
+            "workbench.colorTheme",
+            "theme",
+            "Theme preference",
+            Value::String(theme.to_owned()),
+            Some(file),
+        );
+    }
+
+    if let Some((src_key, size)) = obj
+        .get("terminal.integrated.fontSize")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .map(|n| ("terminal.integrated.fontSize", n))
+        .or_else(|| {
+            obj.get("editor.fontSize")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+                .map(|n| ("editor.fontSize", n))
+        })
+    {
+        let clamped = size.clamp(10, 24);
+        acc.push_setting(
+            source,
+            src_key,
+            "terminalFontSize",
+            "Terminal font size",
+            Value::Number(serde_json::Number::from(clamped)),
+            Some(file),
+        );
+    }
+
+    if let Some(tab) = obj
+        .get("editor.tabSize")
+        .and_then(Value::as_i64)
+        .and_then(map_tab_width)
+    {
+        acc.push_setting(
+            source,
+            "editor.tabSize",
+            "tabWidth",
+            "Tab width",
+            Value::Number(serde_json::Number::from(tab)),
+            Some(file),
+        );
+    }
+
+    if let Some(wrap) = obj.get("editor.wordWrap").and_then(Value::as_str) {
+        let enabled = match wrap.trim().to_ascii_lowercase().as_str() {
+            "on" | "bounded" | "wordwrapcolumn" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        };
+        if let Some(b) = enabled {
+            acc.push_setting(
+                source,
+                "editor.wordWrap",
+                "diffWordWrap",
+                "Diff word wrap",
+                Value::Bool(b),
+                Some(file),
+            );
+        }
+    }
+
+    if let Some(side_by_side) = obj
+        .get("diffEditor.renderSideBySide")
+        .and_then(Value::as_bool)
+    {
+        acc.push_setting(
+            source,
+            "diffEditor.renderSideBySide",
+            "diffLayout",
+            "Diff layout",
+            Value::String(if side_by_side { "split" } else { "unified" }.to_owned()),
+            Some(file),
+        );
+    }
+
+    if let Some(side) = obj
+        .get("workbench.sideBar.location")
+        .and_then(Value::as_str)
+    {
+        let lower = side.trim().to_ascii_lowercase();
+        if lower == "left" || lower == "right" {
+            acc.push_setting(
+                source,
+                "workbench.sideBar.location",
+                "sidebarSide",
+                "Sidebar position",
+                Value::String(lower),
+                Some(file),
+            );
+        }
+    }
+
+    if let Some((src_key, font)) = obj
+        .get("terminal.integrated.fontFamily")
+        .and_then(Value::as_str)
+        .map(|s| ("terminal.integrated.fontFamily", s))
+        .or_else(|| {
+            obj.get("editor.fontFamily")
+                .and_then(Value::as_str)
+                .map(|s| ("editor.fontFamily", s))
+        })
+    {
+        let trimmed = font.trim();
+        if !trimmed.is_empty() {
+            acc.push_setting(
+                source,
+                src_key,
+                "fontMono",
+                "Monospace font",
+                Value::String(trimmed.to_owned()),
+                Some(file),
+            );
+        }
+    }
+}
+
+fn extract_generic_portable_settings(
+    val: &Value,
+    source: &str,
+    file: &Path,
+    acc: &mut Accumulator,
+) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    let settings_obj = obj
+        .get("settings")
+        .or_else(|| obj.get("preferences"))
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+
+    for key in ["theme", "colorTheme", "appearance"] {
+        if let Some(theme) = settings_obj
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(map_theme_string)
+        {
+            acc.push_setting(
+                source,
+                key,
+                "theme",
+                "Theme preference",
+                Value::String(theme.to_owned()),
+                Some(file),
+            );
+            break;
+        }
+    }
+
+    for key in ["terminalFontSize", "fontSize", "editorFontSize"] {
+        if let Some(size) = settings_obj
+            .get(key)
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        {
+            acc.push_setting(
+                source,
+                key,
+                "terminalFontSize",
+                "Terminal font size",
+                Value::Number(serde_json::Number::from(size.clamp(10, 24))),
+                Some(file),
+            );
+            break;
+        }
+    }
+
+    for key in ["tabWidth", "tabSize"] {
+        if let Some(tab) = settings_obj
+            .get(key)
+            .and_then(Value::as_i64)
+            .and_then(map_tab_width)
+        {
+            acc.push_setting(
+                source,
+                key,
+                "tabWidth",
+                "Tab width",
+                Value::Number(serde_json::Number::from(tab)),
+                Some(file),
+            );
+            break;
+        }
+    }
+
+    for key in ["diffWordWrap", "wordWrap"] {
+        if let Some(v) = settings_obj.get(key) {
+            let parsed = v.as_bool().or_else(|| {
+                v.as_str()
+                    .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "bounded" => Some(true),
+                        "off" | "false" => Some(false),
+                        _ => None,
+                    })
+            });
+            if let Some(b) = parsed {
+                acc.push_setting(
+                    source,
+                    key,
+                    "diffWordWrap",
+                    "Diff word wrap",
+                    Value::Bool(b),
+                    Some(file),
+                );
+                break;
+            }
+        }
+    }
+
+    for key in ["diffLayout", "diffViewMode"] {
+        if let Some(raw) = settings_obj.get(key).and_then(Value::as_str) {
+            let mapped = match raw.trim().to_ascii_lowercase().as_str() {
+                "split" | "side-by-side" | "side_by_side" => Some("split"),
+                "unified" | "inline" => Some("unified"),
+                _ => None,
+            };
+            if let Some(layout) = mapped {
+                acc.push_setting(
+                    source,
+                    key,
+                    "diffLayout",
+                    "Diff layout",
+                    Value::String(layout.to_owned()),
+                    Some(file),
+                );
+                break;
+            }
+        }
+    }
+
+    for key in ["sidebarSide", "sidebarPosition"] {
+        if let Some(raw) = settings_obj.get(key).and_then(Value::as_str) {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower == "left" || lower == "right" {
+                acc.push_setting(
+                    source,
+                    key,
+                    "sidebarSide",
+                    "Sidebar position",
+                    Value::String(lower),
+                    Some(file),
+                );
+                break;
+            }
+        }
+    }
+
+    for key in ["fontMono", "monoFont", "fontFamily"] {
+        if let Some(raw) = settings_obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                acc.push_setting(
+                    source,
+                    key,
+                    "fontMono",
+                    "Monospace font",
+                    Value::String(trimmed.to_owned()),
+                    Some(file),
+                );
+                break;
+            }
+        }
+    }
+}
+
+// --- Read-only Claude Code session extractor ---
+
+fn extract_claude_content_text(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => {
+            let mut parts = Vec::new();
+            for block in blocks {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        parts.push(text.trim());
+                    }
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn scan_claude_code_sessions(home: &Path, acc: &mut Accumulator) {
+    let projects_dir = home.join(".claude").join("projects");
+    if !projects_dir.is_dir() {
+        return;
+    }
+    let Ok(project_entries) = std::fs::read_dir(&projects_dir) else {
+        return;
+    };
+    let mut scanned_files = 0usize;
+    for proj_entry in project_entries.flatten().take(64) {
+        let proj_path = proj_entry.path();
+        if !proj_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&proj_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            if scanned_files >= MAX_IMPORTED_SESSIONS {
+                return;
+            }
+            let file_path = file_entry.path();
+            if !file_path.is_file()
+                || file_path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+            {
+                continue;
+            }
+            scanned_files += 1;
+            acc.record_source(&file_path);
+            let Ok(text) = read_bounded(&file_path) else {
+                continue;
+            };
+            let fallback_id = file_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+                .to_owned();
+            let mut session_id = fallback_id;
+            let mut repo_path: Option<String> = None;
+            let mut first_user = String::new();
+            let mut body_parts: Vec<String> = Vec::new();
+            let mut turn_count: u32 = 0;
+
+            for line in text.lines().take(MAX_SESSION_MESSAGES * 4) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let Some(sid) = obj.get("sessionId").and_then(Value::as_str) {
+                    if !sid.trim().is_empty() {
+                        session_id = sid.trim().to_owned();
+                    }
+                }
+                if repo_path.is_none() {
+                    if let Some(cwd) = obj.get("cwd").and_then(Value::as_str) {
+                        if !cwd.trim().is_empty() {
+                            repo_path = Some(cwd.trim().to_owned());
+                        }
+                    }
+                }
+                let kind = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+                if kind != "user" && kind != "assistant" {
+                    continue;
+                }
+                let content = obj
+                    .pointer("/message/content")
+                    .map(extract_claude_content_text)
+                    .unwrap_or_default();
+                let content = content.trim();
+                if content.is_empty() {
+                    continue;
+                }
+                if kind == "user" {
+                    turn_count = turn_count.saturating_add(1);
+                    if first_user.is_empty() {
+                        first_user = content.to_owned();
+                    }
+                }
+                if body_parts.len() < MAX_SESSION_MESSAGES {
+                    let role = if kind == "user" { "User" } else { "Assistant" };
+                    body_parts.push(format!("{role}: {content}"));
+                }
+            }
+            if body_parts.is_empty() {
+                continue;
+            }
+            let updated_at_ms = std::fs::metadata(&file_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let raw_title = if first_user.is_empty() {
+                format!("Claude Code session {session_id}")
+            } else {
+                first_user.lines().next().unwrap_or(&first_user).to_owned()
+            };
+            let raw_body = body_parts.join("\n\n");
+            push_redacted_session(
+                acc,
+                session_id,
+                "claude_code",
+                &raw_title,
+                repo_path,
+                updated_at_ms,
+                turn_count.max(1),
+                &raw_body,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_redacted_session(
+    acc: &mut Accumulator,
+    id: String,
+    source: &str,
+    raw_title: &str,
+    repo_path: Option<String>,
+    updated_at_ms: u64,
+    turn_count: u32,
+    raw_body: &str,
+) {
+    let clean_title_full = crate::ledger::redact::full_text(raw_title.trim());
+    let clean_body_full = crate::ledger::redact::full_text(raw_body);
+    let redacted = clean_title_full != raw_title.trim() || clean_body_full != raw_body;
+
+    let title: String = clean_title_full
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_SESSION_TITLE_CHARS)
+        .collect();
+    let title = if title.is_empty() {
+        format!("Imported {source} session")
+    } else {
+        title
+    };
+
+    let mut body_end = clean_body_full.len().min(MAX_SESSION_BODY_BYTES);
+    while body_end > 0 && !clean_body_full.is_char_boundary(body_end) {
+        body_end -= 1;
+    }
+    let transcript_body = clean_body_full[..body_end].to_owned();
+    let preview_excerpt: String = transcript_body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_SESSION_EXCERPT_CHARS)
+        .collect();
+
+    acc.push_session(ImportedSessionEntry {
+        id,
+        source: source.to_owned(),
+        title,
+        repo_path,
+        updated_at_ms,
+        turn_count,
+        preview_excerpt,
+        transcript_body,
+        redacted,
+    });
 }
 
 // --- Shared generic JSON & read-only immutable SQLite scanners ---
@@ -2461,7 +3975,15 @@ fn scan_generic_client_json(path: &Path, source: &str, acc: &mut Accumulator) {
     }
     extract_mcp_servers_map(&val, source, acc);
     extract_mcp_servers_snake_or_array(&val, source, acc);
-    extract_generic_repo_tree(&val, path, source, None, acc, 0);
+    if matches!(source, "orca" | "t3_code") {
+        extract_generic_portable_settings(&val, source, path, acc);
+    }
+    let mut folders = ClientFolders {
+        file: path,
+        client: source,
+        seen: BTreeMap::new(),
+    };
+    extract_generic_repo_tree(&val, &mut folders, source, None, acc, 0);
 }
 
 fn extract_mcp_servers_snake_or_array(val: &Value, source: &str, acc: &mut Accumulator) {
@@ -2498,9 +4020,9 @@ const GENERIC_FOLDER_KEYS: [&str; 10] = [
 
 fn extract_generic_repo_tree(
     val: &Value,
-    file: &Path,
+    folders: &mut ClientFolders,
     source: &str,
-    current_group: Option<&str>,
+    current_group: Option<&ClientFolder>,
     acc: &mut Accumulator,
     depth: usize,
 ) {
@@ -2509,17 +4031,19 @@ fn extract_generic_repo_tree(
     }
     match val {
         Value::String(s) => {
-            let gid = current_group.map(|g| composite_group_id(file, g));
-            acc.push_repo(s, None, source, current_group.zip(gid.as_deref()));
+            let group = current_group.map(|g| (g.name.as_str(), g.id.as_path()));
+            acc.push_repo(s, None, source, group);
         }
         Value::Array(items) => {
             for item in items {
-                extract_generic_repo_tree(item, file, source, current_group, acc, depth + 1);
+                extract_generic_repo_tree(item, folders, source, current_group, acc, depth + 1);
             }
         }
         Value::Object(map) => {
+            let around = current_group.map(|folder| folder.name.as_str());
             let item_name = map
                 .get("name")
+                .or_else(|| map.get("profileName"))
                 .or_else(|| map.get("alias"))
                 .or_else(|| map.get("title"))
                 .and_then(Value::as_str)
@@ -2543,32 +4067,52 @@ fn extract_generic_repo_tree(
                 .and_then(Value::as_str);
 
             if let Some(raw) = raw_path {
-                let effective_group = explicit_group.or(current_group);
-                let gid = effective_group.map(|g| composite_group_id(file, g));
-                acc.push_repo(raw, item_name, source, effective_group.zip(gid.as_deref()));
+                let explicit_folder = explicit_group.map(|g| folders.folder(None, g, around));
+                let effective = explicit_folder.as_ref().or(current_group);
+                let group = effective.map(|g| (g.name.as_str(), g.id.as_path()));
+                acc.push_repo(raw, item_name, source, group);
             }
 
-            let child_group = if raw_path.is_none() {
-                explicit_group.or(item_name).or(current_group)
+            let next_owned = if raw_path.is_none() {
+                explicit_group
+                    .or(item_name)
+                    .map(|name| folders.folder(None, name, around))
             } else {
-                explicit_group.or(current_group)
+                explicit_group.map(|name| folders.folder(None, name, around))
             };
+            let child_group = next_owned.as_ref().or(current_group);
 
             for key in GENERIC_FOLDER_KEYS {
                 if let Some(child) = map.get(key) {
                     if let Value::Object(proj_map) = child {
                         for (k, v) in proj_map {
                             if k.starts_with('/') || k.contains(":\\") || k.starts_with("file://") {
-                                let gid = child_group.map(|g| composite_group_id(file, g));
-                                acc.push_repo(k, None, source, child_group.zip(gid.as_deref()));
+                                let group = child_group.map(|g| (g.name.as_str(), g.id.as_path()));
+                                acc.push_repo(k, None, source, group);
                                 extract_mcp_servers_map(v, source, acc);
                                 extract_mcp_servers_snake_or_array(v, source, acc);
                             } else {
-                                extract_generic_repo_tree(v, file, source, Some(k), acc, depth + 1);
+                                let nested =
+                                    folders.folder(None, k, child_group.map(|g| g.name.as_str()));
+                                extract_generic_repo_tree(
+                                    v,
+                                    folders,
+                                    source,
+                                    Some(&nested),
+                                    acc,
+                                    depth + 1,
+                                );
                             }
                         }
                     } else {
-                        extract_generic_repo_tree(child, file, source, child_group, acc, depth + 1);
+                        extract_generic_repo_tree(
+                            child,
+                            folders,
+                            source,
+                            child_group,
+                            acc,
+                            depth + 1,
+                        );
                     }
                 }
             }
@@ -2778,6 +4322,186 @@ fn scan_sqlite_client_db(path: &Path, source: &str, acc: &mut Accumulator) {
                 );
             }
         }
+    }
+
+    // Extract read-only session records from documented SQLite thread tables
+    // (such as T3 Code's `projection_threads` / `projection_messages`).
+    scan_sqlite_client_sessions(&conn, path, &tables, source, acc);
+}
+
+fn scan_sqlite_client_sessions(
+    conn: &Connection,
+    path: &Path,
+    tables: &[String],
+    source: &str,
+    acc: &mut Accumulator,
+) {
+    let thread_table = tables.iter().find(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "projection_threads" | "threads" | "sessions" | "conversations"
+        )
+    });
+    let Some(thread_table) = thread_table else {
+        return;
+    };
+    let Ok(t_cols) = sqlite_table_columns(conn, thread_table) else {
+        return;
+    };
+    let id_col = ["thread_id", "session_id", "id"]
+        .iter()
+        .find(|c| t_cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+        .copied();
+    let Some(id_col) = id_col else {
+        return;
+    };
+    let title_col = ["title", "name", "summary"]
+        .iter()
+        .find(|c| t_cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+        .copied();
+    let project_col = ["project_id", "workspace_root", "repo_path", "path"]
+        .iter()
+        .find(|c| t_cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+        .copied();
+
+    // Optional project_id -> workspace_root lookup from projection_projects / projects.
+    let mut project_roots: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(proj_table) = tables.iter().find(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "projection_projects" | "projects"
+        )
+    }) {
+        if let Ok(p_cols) = sqlite_table_columns(conn, proj_table) {
+            let pid = ["project_id", "id"]
+                .iter()
+                .find(|c| p_cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            let proot = ["workspace_root", "root_path", "repo_path", "path"]
+                .iter()
+                .find(|c| p_cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            if let (Some(pid), Some(proot)) = (pid, proot) {
+                let (rows, _) = read_client_rows(
+                    conn,
+                    path,
+                    proj_table,
+                    [Some(pid), Some(proot), None],
+                    "",
+                    MAX_IMPORT_DB_ROWS,
+                );
+                for [id, root, _] in rows {
+                    if let (Some(id), Some(root)) = (id, root) {
+                        project_roots.insert(id, root);
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional messages lookup keyed by thread_id.
+    let mut messages_by_thread: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(msg_table) = tables.iter().find(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "projection_messages" | "messages" | "thread_messages"
+        )
+    }) {
+        if let Ok(m_cols) = sqlite_table_columns(conn, msg_table) {
+            let tid = ["thread_id", "session_id", "conversation_id"]
+                .iter()
+                .find(|c| m_cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            let role = ["role", "sender", "author"]
+                .iter()
+                .find(|c| m_cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            let body = ["text", "content", "body", "message"]
+                .iter()
+                .find(|c| m_cols.iter().any(|col| col.eq_ignore_ascii_case(c)))
+                .copied();
+            if let (Some(tid), Some(body)) = (tid, body) {
+                let (rows, _) = read_client_rows(
+                    conn,
+                    path,
+                    msg_table,
+                    [Some(tid), role, Some(body)],
+                    "",
+                    MAX_IMPORTED_SESSIONS * 8,
+                );
+                for [thread_id, role_val, body_val] in rows {
+                    let (Some(thread_id), Some(body_val)) = (thread_id, body_val) else {
+                        continue;
+                    };
+                    let trimmed = body_val.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let list = messages_by_thread.entry(thread_id).or_default();
+                    if list.len() < MAX_SESSION_MESSAGES {
+                        let prefix = role_val
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .unwrap_or("Message");
+                        list.push(format!("{prefix}: {trimmed}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let live = if t_cols
+        .iter()
+        .any(|col| col.eq_ignore_ascii_case("deleted_at"))
+    {
+        " WHERE \"deleted_at\" IS NULL"
+    } else {
+        ""
+    };
+    let (rows, problems) = read_client_rows(
+        conn,
+        path,
+        thread_table,
+        [Some(id_col), title_col, project_col],
+        live,
+        MAX_IMPORTED_SESSIONS,
+    );
+    for problem in problems {
+        acc.push_warning_for(source, problem);
+    }
+    let mtime_ms = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    for [id, title, proj_or_path] in rows {
+        let Some(id) = id else {
+            continue;
+        };
+        let repo_path = proj_or_path.and_then(|v| {
+            project_roots
+                .get(&v)
+                .cloned()
+                .or_else(|| (v.starts_with('/') || v.contains(":\\")).then_some(v))
+        });
+        let msgs = messages_by_thread.remove(&id).unwrap_or_default();
+        let turn_count = msgs.len().max(1) as u32;
+        let raw_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{source} thread {id}"));
+        let raw_body = if msgs.is_empty() {
+            raw_title.clone()
+        } else {
+            msgs.join("\n\n")
+        };
+        push_redacted_session(
+            acc, id, source, &raw_title, repo_path, mtime_ms, turn_count, &raw_body,
+        );
     }
 }
 
@@ -4188,5 +5912,128 @@ mod tests {
             assert_eq!(store.len(), 1, "{args:?}");
             assert_eq!(store[0].args, args);
         }
+    }
+
+    #[test]
+    fn mcp_import_rejects_unsafe_commands_with_metachars_leading_dash_control_or_traversal() {
+        let bad_commands = [
+            "npx; rm -rf /",
+            "node | cat /etc/passwd",
+            "$(whoami)",
+            "-rf",
+            "--eval",
+            "../../bin/sh",
+            "/usr/local/../../bin/sh",
+            "node\n--eval",
+            "node\0evil",
+            "   ",
+        ];
+        for bad in bad_commands {
+            let mut store = Vec::new();
+            let (imported, skipped, failed) = apply_mcp_imports_in_memory(
+                &mut store,
+                &[McpImportItem {
+                    name: "unsafe".to_owned(),
+                    target_name: None,
+                    command: bad.to_owned(),
+                    args: vec![],
+                    source: "cursor".to_owned(),
+                    on_conflict: McpConflictPolicy::Skip,
+                    enabled: false,
+                }],
+            );
+            assert!(imported.is_empty(), "command {bad:?} should be rejected");
+            assert!(skipped.is_empty(), "command {bad:?} should fail, not skip");
+            assert_eq!(
+                failed.len(),
+                1,
+                "command {bad:?} should produce one failure"
+            );
+            assert!(store.is_empty(), "store must remain empty for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn apply_workspace_import_confirmed_enforces_confirmation_skips_duplicates_and_fails_closed() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("tools.json");
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("WAYLODE_TOOL_CONFIG", &cfg_path);
+        crate::tool_config::invalidate_cache();
+
+        let req = WorkspaceImportApplyRequest {
+            repositories: vec![],
+            settings: vec![],
+            sessions: vec![],
+            mcp_servers: vec![McpImportItem {
+                name: "waylode".to_owned(),
+                target_name: None,
+                command: "waylode-mcp".to_owned(),
+                args: vec!["--stdio".to_owned()],
+                source: "cursor".to_owned(),
+                on_conflict: McpConflictPolicy::Skip,
+                enabled: false,
+            }],
+        };
+
+        // 1. Declining confirmation refuses and writes nothing to disk.
+        let saw_prompt = std::cell::RefCell::new(String::new());
+        let declined = apply_workspace_import_confirmed(req.clone(), &|title, body| {
+            assert!(title.contains("Import MCP"));
+            *saw_prompt.borrow_mut() = body.to_owned();
+            false
+        });
+        assert!(declined.is_err());
+        assert!(saw_prompt.borrow().contains("waylode-mcp"));
+        assert!(saw_prompt.borrow().contains("--stdio"));
+        assert!(
+            !cfg_path.exists(),
+            "declined import must not create tools.json"
+        );
+
+        // 2. Approving confirmation persists atomically and round-trips cleanly.
+        let approved = apply_workspace_import_confirmed(req.clone(), &|_, _| true).unwrap();
+        assert_eq!(approved.imported_mcp_servers.len(), 1);
+        assert_eq!(approved.imported_mcp_servers[0].name, "waylode");
+        assert!(cfg_path.exists());
+        let saved = saved_mcp_servers().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].command, "waylode-mcp");
+        assert_eq!(saved[0].args, vec!["--stdio"]);
+
+        // 3. Re-importing a duplicate skips without prompting again.
+        let duplicate = apply_workspace_import_confirmed(req.clone(), &|_, _| {
+            panic!("confirm must not be called when all MCP entries are skipped");
+        })
+        .unwrap();
+        assert!(duplicate.imported_mcp_servers.is_empty());
+        assert_eq!(duplicate.skipped_mcp_servers.len(), 1);
+
+        // 4. Unreadable tools.json fails closed before prompting and leaves file untouched.
+        std::fs::write(&cfg_path, "{ not valid json").unwrap();
+        crate::tool_config::invalidate_cache();
+        let unreadable = apply_workspace_import_confirmed(
+            WorkspaceImportApplyRequest {
+                repositories: vec![],
+                settings: vec![],
+                sessions: vec![],
+                mcp_servers: vec![McpImportItem {
+                    name: "second".to_owned(),
+                    target_name: None,
+                    command: "npx".to_owned(),
+                    args: vec!["@modelcontextprotocol/server-filesystem".to_owned()],
+                    source: "claude_code".to_owned(),
+                    on_conflict: McpConflictPolicy::Skip,
+                    enabled: false,
+                }],
+            },
+            &|_, _| panic!("confirm must not be called when tools.json is unreadable"),
+        );
+        assert!(unreadable.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "{ not valid json"
+        );
     }
 }

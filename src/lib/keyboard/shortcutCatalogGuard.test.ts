@@ -1,15 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { scriptBlocks } from "../dom/markupText";
 import { FIXED_SHORTCUT_CATALOG, UNIFIED_ACTION_CATALOG } from "./keymap";
 
 const ROOT = resolve(import.meta.dirname, "../../..");
 
 function readRepoFile(relPath: string): string {
   return readFileSync(resolve(ROOT, relPath), "utf8");
+}
+
+function collectSvelteFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) out.push(...collectSvelteFiles(full));
+    else if (entry.name.endsWith(".svelte")) out.push(full);
+  }
+  return out;
 }
 
 function parseMenuActionConstants(actionsSource: string): Map<string, string> {
@@ -139,5 +150,81 @@ describe("shortcut catalog cross-layer guard", () => {
         `${entry.id} cannot be both fixed and a rebindable nativeMenuId`,
       ).toBe(false);
     }
+  });
+
+  it("routes all six view panels and all 33 view actions through viewDispatcher without hardcoded action chords", () => {
+    const migratedPanels = [
+      "src/lib/components/FileViewer.svelte",
+      "src/lib/components/TaskBoard.svelte",
+      "src/lib/components/ConflictEditor.svelte",
+      "src/lib/components/GitHubPanel.svelte",
+      "src/lib/components/mavi/MaviPane.svelte",
+      "src/lib/components/mavi/MaviRail.svelte",
+    ] as const;
+
+    const registeredIds = new Set<string>();
+    for (const relPath of migratedPanels) {
+      const source = readRepoFile(relPath);
+      expect(source, `${relPath} must call registerViewScope`).toContain("registerViewScope(");
+      expect(source, `${relPath} must not use hardcoded isCommitSearchChord`).not.toContain("isCommitSearchChord");
+      for (const m of source.matchAll(/"((?:code|tasks|conflicts|github|mavi)\.[a-z0-9_]+)"\s*:/g)) {
+        registeredIds.add(m[1]);
+      }
+    }
+
+    const viewScopes = new Set(["tasks", "view:code", "view:conflicts", "view:github", "view:mavi"]);
+    const expectedIds = UNIFIED_ACTION_CATALOG
+      .filter((spec) => viewScopes.has(spec.scope))
+      .map((spec) => spec.id);
+
+    expect(expectedIds).toHaveLength(33);
+    const missing = expectedIds.filter((id) => !registeredIds.has(id));
+    expect(
+      missing,
+      `Every catalogued view action must be registered via viewDispatcher: ${missing.join(", ")}`,
+    ).toEqual([]);
+  });
+
+  it("rejects direct non-system action-chord keydown checks across src/lib/components/**/*.svelte", () => {
+    // Out-of-scope or already-guarded components that own their own window/document keydown listeners.
+    const EXEMPT_COMPONENTS = new Set([
+      "src/lib/components/DiffViewer.svelte",
+      "src/lib/components/RepoTabBar.svelte",
+      "src/lib/components/CommandPalette.svelte",
+      "src/lib/components/BrowserElementPicker.svelte",
+      "src/lib/components/TaskEditor.svelte",
+      "src/lib/components/WorktreesPanel.svelte",
+    ]);
+
+    const GLOBAL_KEYDOWN_LISTENER =
+      /(?:window|document)\.addEventListener\(\s*["']keydown["']|<svelte:window[^>]*onkeydown=/;
+    // Matches direct non-system action chord checks (letters/symbols other than OS Edit z/a/c/v/x with Cmd/Ctrl).
+    const RAW_ACTION_CHORD =
+      /\b(?:e|event)\.key(?:\.toLowerCase\(\))?\s*===\s*["']([a-z0-9/\\[\]])["']|\b(?:e|event)\.code\s*===\s*["'](Key[A-Z]|Digit[0-9]|Bracket(?:Left|Right))["']/i;
+    const OS_EDIT_KEY = /\b(?:metaKey|ctrlKey)\b[^\n]*\.key\.toLowerCase\(\)\s*===\s*["'][zacvx]["']/;
+
+    const violations: string[] = [];
+    const componentsDir = resolve(ROOT, "src/lib/components");
+    for (const fullPath of collectSvelteFiles(componentsDir)) {
+      const relPath = relative(ROOT, fullPath).replaceAll("\\", "/");
+      if (EXEMPT_COMPONENTS.has(relPath)) continue;
+      const source = readFileSync(fullPath, "utf8");
+      if (!GLOBAL_KEYDOWN_LISTENER.test(source)) continue;
+
+      const scripts = scriptBlocks(source)
+        .map((block) => block.inner)
+        .join("\n");
+      for (const line of scripts.split("\n")) {
+        if (OS_EDIT_KEY.test(line)) continue;
+        if (RAW_ACTION_CHORD.test(line)) {
+          violations.push(`${relPath}: ${line.trim()}`);
+        }
+      }
+    }
+
+    expect(
+      violations,
+      `Components under src/lib/components/ must route action chords through viewDispatcher.ts instead of raw keydown checks:\n${violations.join("\n")}`,
+    ).toEqual([]);
   });
 });

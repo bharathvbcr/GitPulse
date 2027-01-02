@@ -245,6 +245,30 @@ pub async fn cmd_terminal_spawn(
             ),
         }
         .map_err(CommandError::plain)?;
+        let on_host = isolation.as_ref().is_none_or(|spec| {
+            spec.posture != crate::isolation::policy::IsolationPosture::Container
+        });
+        let env = if on_host {
+            if let Some(provider) = program.as_deref() {
+                match crate::workbench::claude_hook::shell_gate_env(provider.trim(), &hook) {
+                    Ok(shell_env) if !shell_env.is_empty() => {
+                        crate::workbench::terminal_command::merge_env_overrides(env, shell_env)
+                    }
+                    Ok(_) => env,
+                    Err(reason) => {
+                        log::warn!(
+                            target: "workbench",
+                            "{provider} launches without waylode-shell-gate: {reason}"
+                        );
+                        env
+                    }
+                }
+            } else {
+                env
+            }
+        } else {
+            env
+        };
         let resumes =
             resume
                 .as_ref()

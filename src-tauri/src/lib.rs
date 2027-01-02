@@ -465,6 +465,9 @@ fn install_lease_links(login_path: Option<std::thread::JoinHandle<()>>) {
     if let Err(error) = hooks::git_wrapper::ensure_link(&config, &hook) {
         log::warn!(target: "provenance", "git wrapper link not installed: {error}");
     }
+    if let Err(error) = hooks::shell_gate::ensure_link(&config, &hook) {
+        log::warn!(target: "workbench", "shell gate link not installed: {error}");
+    }
 }
 
 /// Brings the GitPulse profile over before anything opens the Waylode one, asks
@@ -1040,6 +1043,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_cancel_resume,
             mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_set_model,
+            mavi::cmd_mavi_set_effort,
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_reconnect,
             mavi::delegate::cmd_mavi_delegate,

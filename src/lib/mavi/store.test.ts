@@ -33,10 +33,13 @@ const host = vi.hoisted(() => {
     steered: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     steerError: null as Error | null,
     modes: new Map<string, string>(),
+    efforts: new Map<string, string | null>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
     setModels: [] as { id: string; model: string | null }[],
     setModelError: null as Error | null,
+    setEfforts: [] as { id: string; effort: string | null }[],
+    setEffortError: null as Error | null,
     discovered: [] as unknown[],
     discoverPartial: false,
     discoverError: null as Error | null,
@@ -57,17 +60,18 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; runnerId?: string; mode: string; resume?: string; backend?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; runnerId?: string; mode: string; effort?: string; resume?: string; backend?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
+      host.efforts.set(id, request.effort ?? null);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir, runner_id: request.runnerId ?? null };
-      return summary(id, { target, mode: request.mode, backend: request.backend ?? "claude", conversation_id: request.resume ?? null });
+      return summary(id, { target, mode: request.mode, effort: request.effort ?? null, backend: request.backend ?? "claude", conversation_id: request.resume ?? null });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      summary: summary(id, { mode: host.modes.get(id) ?? "ask", effort: host.efforts.get(id) ?? null }),
     })),
     history: vi.fn(async (request: { conversationId: string; repoPath?: string; host?: string; dir?: string }) => {
       host.historyCalls.push(request);
@@ -104,6 +108,12 @@ vi.mock("./client", () => ({
       host.setModels.push({ id, model });
       return summary(id, { model, phase: "idle" });
     }),
+    setEffort: vi.fn(async (id: string, effort: string | null) => {
+      if (host.setEffortError) throw host.setEffortError;
+      host.setEfforts.push({ id, effort });
+      host.efforts.set(id, effort);
+      return summary(id, { effort, phase: "idle" });
+    }),
     interrupt: vi.fn(async () => {}),
     scheduleResume: vi.fn(async (id: string) => summary(id, { resume: { at_ms: 9, attempt: 1, max: 3 } })),
     cancelResume: vi.fn(async (id: string) => summary(id)),
@@ -132,6 +142,7 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
     target: { kind: "local", root: "/repo" },
     mode: "ask",
     model: null,
+    effort: null,
     phase: "ready",
     conversation_id: null,
     pending: 0,
@@ -192,9 +203,12 @@ beforeEach(() => {
   host.steered = [];
   host.steerError = null;
   host.modes.clear();
+  host.efforts.clear();
   host.setModes = [];
   host.setModels = [];
   host.setModelError = null;
+  host.setEfforts = [];
+  host.setEffortError = null;
   host.setModeError = null;
 });
 
@@ -1077,6 +1091,49 @@ describe("maviStore", () => {
     await store.setModel(key, null);
     expect(host.setModels).toHaveLength(asked);
     expect(saved()).toBeNull();
+  });
+
+  it("switches a running thread's reasoning effort, keeps it for the next start, and leaves it on a refusal", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const saved = () => JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].effort;
+
+    await store.setEffort(key, null);
+    expect(host.setEfforts).toEqual([]);
+
+    await store.setEffort(key, "high");
+    expect(host.setEfforts).toEqual([{ id: "s1", effort: "high" }]);
+    expect(store.summaries.s1?.effort).toBe("high");
+    expect(saved()).toBe("high");
+
+    host.setEffortError = new Error("apply_flag_settings unsupported");
+    await expect(store.setEffort(key, "max")).rejects.toThrow("apply_flag_settings unsupported");
+    expect(store.record(key)?.effort).toBe("high");
+    host.setEffortError = null;
+
+    // A change the host confirmed late arrives as a status.
+    host.status!(summary("s1", { phase: "idle", effort: "xhigh" }));
+    expect(saved()).toBe("xhigh");
+
+    // Ended thread updates record.effort locally without IPC, and resume uses the new value.
+    host.status!(summary("s1", { phase: "ended", effort: "xhigh", conversation_id: "c-9" }));
+    const asked = host.setEfforts.length;
+    await store.setEffort(key, "low");
+    expect(host.setEfforts).toHaveLength(asked);
+    expect(store.record(key)?.effort).toBe("low");
+    expect(saved()).toBe("low");
+
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ effort: "low", resume: "c-9" });
+
+    // Clearing effort on an ended thread omits it from the next start.
+    host.status!(summary("s2", { phase: "ended", effort: "low", conversation_id: "c-9" }));
+    await store.setEffort(key, null);
+    expect(store.record(key)?.effort).toBeUndefined();
+    expect(saved()).toBeUndefined();
+    await store.resume(key);
+    expect(host.started.at(-1)).not.toHaveProperty("effort");
   });
 
   it("preserves pre-resume mode across ended summaries, ignores stale setMode replies, reconciles mismatched live modes, and normalizes unknown stored modes", async () => {

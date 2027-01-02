@@ -1288,7 +1288,11 @@ impl CampaignRunner {
                         }
                         Err(why) => (false, Some(why)),
                     };
-                    sup.complete_node(&node_id, passed, None, why, ids::now_millis())
+                    let now_ms = ids::now_millis();
+                    crate::engine::research_runtime::on_campaign_node_outcome(
+                        sup, &node_id, passed, now_ms,
+                    );
+                    sup.complete_node(&node_id, passed, None, why, now_ms)
                         .map_err(|e| CommandError::plain(e.to_string()))?;
                 }
                 Ok(paused_for_commit)

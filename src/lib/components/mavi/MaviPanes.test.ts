@@ -38,6 +38,7 @@ function live(id: string): MaviSummary {
     target: { kind: "local", root: "/repo" },
     mode: "ask",
     model: null,
+    effort: null,
     phase: "idle",
     conversation_id: null,
     pending: 0,

@@ -574,7 +574,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 672 with cmd_list_index_flagged_files and cmd_set_index_flag.
     // 678 with Git LFS status, tracking and locking.
     // 679 with cmd_github_manvi_review_branch (pre-open branch review by Manvi).
-    expect(found.size).toBe(679);
+    // 680 with cmd_mavi_set_effort (a running thread's reasoning effort).
+    expect(found.size).toBe(680);
+    expect(found.has("cmd_mavi_set_effort")).toBe(true);
     expect(found.has("cmd_github_manvi_review_branch")).toBe(true);
     expect(found.has("cmd_lfs_status")).toBe(true);
     expect(found.has("cmd_lfs_track")).toBe(true);

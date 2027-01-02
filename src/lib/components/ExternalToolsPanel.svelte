@@ -25,10 +25,15 @@
     type ExternalTool,
     type InstallOutcome,
     type ToolStatus,
-    type ToolsStatus,
   } from "../tools/externalTools";
   import { openSetupWizard } from "../tools/onboardingStore";
   import { confirmAndUninstall } from "../tools/confirmUninstall";
+  import {
+    applyActionFailure,
+    initialExternalToolsPanelState,
+    runExternalToolsRefresh,
+    type ExternalToolsPanelState,
+  } from "../tools/externalToolsPanel";
   import BrandMark from "./BrandMark.svelte";
 
   let {
@@ -42,10 +47,14 @@
     onInstalled?: (tool: ExternalTool) => void;
   } = $props();
 
-  let status = $state<ToolsStatus | null>(null);
-  let loadError = $state<string | null>(null);
+  let panel = $state<ExternalToolsPanelState>(initialExternalToolsPanelState());
   let installing = $state<ExternalTool | null>(null);
   let lastOutcome = $state<InstallOutcome | null>(null);
+
+  const status = $derived(panel.status);
+  const loadError = $derived(panel.loadError);
+  const actionError = $derived(panel.actionError);
+  const loading = $derived(panel.loading);
 
   const rows = $derived.by((): ToolStatus[] => {
     if (!status) return [];
@@ -55,19 +64,21 @@
   });
 
   async function refresh() {
-    try {
-      status = await getExternalToolsStatus();
-      loadError = null;
-    } catch (error) {
-      status = null;
-      loadError = formatError(error);
-    }
+    await runExternalToolsRefresh(
+      () => panel,
+      (next) => {
+        panel = next;
+      },
+      getExternalToolsStatus,
+      formatError,
+    );
   }
 
   async function runInstall(tool: ExternalTool) {
     if (installing) return;
     installing = tool;
     lastOutcome = null;
+    panel = { ...panel, actionError: null };
     try {
       const outcome = await installExternalTool(tool);
       lastOutcome = outcome;
@@ -99,19 +110,21 @@
   }
 
   async function toggleDisabled(tool: ExternalTool, disabled: boolean) {
+    panel = { ...panel, actionError: null };
     try {
       await setExternalToolDisabled(tool, disabled);
       await refresh();
     } catch (error) {
-      loadError = formatError(error);
+      panel = applyActionFailure(panel, formatError(error));
     }
   }
 
   async function uninstall(tool: ExternalTool) {
+    panel = { ...panel, actionError: null };
     try {
       if (await confirmAndUninstall(tool)) await refresh();
     } catch (error) {
-      loadError = formatError(error);
+      panel = applyActionFailure(panel, formatError(error));
     }
   }
 
@@ -122,10 +135,36 @@
 
 <div class="space-y-2">
   {#if loadError}
-    <p role="alert" class="text-warn text-micro">{loadError}</p>
+    <div class="space-y-1.5">
+      <p role="alert" class="text-warn text-micro">{loadError}</p>
+      <button
+        type="button"
+        class="gp-btn px-2! text-micro" data-size="sm"
+        disabled={loading}
+        onclick={() => void refresh()}
+      >
+        Try again
+      </button>
+    </div>
   {:else if !status}
     <p class="text-textMuted text-micro">Checking installed tools…</p>
   {:else}
+    {#if actionError}
+      <div
+        role="alert"
+        class="flex items-start justify-between gap-2 rounded-lg border border-danger/35 px-2 py-1.5 text-micro text-danger leading-snug"
+      >
+        <span class="min-w-0 flex-1 break-words">{actionError}</span>
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          aria-label="Dismiss error"
+          onclick={() => (panel = { ...panel, actionError: null })}
+        >
+          <X size={12} />
+        </button>
+      </div>
+    {/if}
     {#each rows as row, i (`${row.tool}#${i}`)}
       <div
         class="rounded-xl border border-edge bg-background/60 {compact
@@ -183,13 +222,15 @@
               >
                 {row.disabled ? "Enable" : "Disable"}
               </button>
-              <button
-                type="button"
-                class="gp-btn px-2! text-micro" data-size="sm"
-                onclick={() => void uninstall(row.tool)}
-              >
-                Uninstall
-              </button>
+              {#if row.installed}
+                <button
+                  type="button"
+                  class="gp-btn px-2! text-micro" data-size="sm"
+                  onclick={() => void uninstall(row.tool)}
+                >
+                  Uninstall
+                </button>
+              {/if}
               <button
                 type="button"
                 class="gp-btn px-2! text-micro inline-flex items-center gap-1" data-size="sm"

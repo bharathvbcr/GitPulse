@@ -44,6 +44,8 @@ pub struct SshLaunch {
     session: OnceLock<Weak<Session>>,
     /// The last trouble said in the thread: each retry would repeat it.
     said: Mutex<Option<String>>,
+    /// Remote `waylode-hook` path confirmed by pre-launch probe, when present.
+    remote_hook: Option<String>,
 }
 
 /// A sign-in on its way to the agent waiting at `pipe`.
@@ -55,6 +57,15 @@ pub struct Handover {
 
 impl SshLaunch {
     pub fn new(env: SshEnv, host: &str, sign_in: SignIn) -> Result<Arc<Self>, String> {
+        Self::new_with_hook(env, host, sign_in, None)
+    }
+
+    pub(super) fn new_with_hook(
+        env: SshEnv,
+        host: &str,
+        sign_in: SignIn,
+        remote_hook: Option<String>,
+    ) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             env,
             host: host.to_owned(),
@@ -68,6 +79,7 @@ impl SshLaunch {
             last_relay_seq: Arc::new(AtomicU64::new(0)),
             session: OnceLock::new(),
             said: Mutex::new(None),
+            remote_hook,
         }))
     }
 
@@ -142,9 +154,26 @@ impl SshLaunch {
                 grace_secs: self.relay_grace_secs.load(Ordering::Acquire),
                 max_log_bytes: self.relay_max_log_bytes.load(Ordering::Acquire),
             };
-            ssh::remote_relay_command(dir, program, args, agent, signin_pipe, again, relay_cfg)
+            ssh::remote_relay_command(
+                dir,
+                program,
+                args,
+                agent,
+                signin_pipe,
+                again,
+                relay_cfg,
+                self.remote_hook.as_deref(),
+            )
         } else {
-            ssh::remote_agent_command(dir, program, args, agent, signin_pipe, again)
+            ssh::remote_agent_command_with_hook(
+                dir,
+                program,
+                args,
+                agent,
+                signin_pipe,
+                again,
+                self.remote_hook.as_deref(),
+            )
         };
         ssh::agent_ssh_args(&self.env, &self.host, &remote)
     }

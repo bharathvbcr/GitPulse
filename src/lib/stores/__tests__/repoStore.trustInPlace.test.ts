@@ -118,6 +118,7 @@ describe("openRefusal", () => {
     expect(store.openRefusal("")).toBe("Invalid repository path");
     trusted.add("/code/new");
     expect(await store.openRepo("/code/new")).toBe(false);
-    expect(get(store).error).toBe(store.openRefusal("/code/new"));
+    expect(get(store).errorNotice?.message).toBe(store.openRefusal("/code/new"));
+    expect(get(store).error).toBeNull();
   });
 });

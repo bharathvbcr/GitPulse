@@ -17,7 +17,12 @@ import { invoke } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
 import { describeError } from "../ui/copy/describeFailure";
 import { REPOSITORY_URL, updateCheckInFlight } from "./repoUrl";
-import { checkUpdaterChannel, getUpdaterCapabilities } from "./updaterClient";
+import {
+  checkUpdaterChannel,
+  getUpdaterCapabilities,
+  resolveActiveUpdateChannel,
+  updaterChannelStatus,
+} from "./updaterClient";
 
 /** Upstream repository URL shared by update links and Help menu links. */
 export { REPOSITORY_URL, updateCheckInFlight };
@@ -305,8 +310,9 @@ export function updateChannelMatches(
 
 const defaultInvoker: UpdateInvoker = (_command, args) => {
   if (getUpdaterCapabilities().signedChannelChecks) {
+    const status = get(updaterChannelStatus);
     return checkUpdaterChannel({
-      channel: args.includeBetas ? "oss-beta" : "oss-stable",
+      channel: status?.channel ?? (args.includeBetas ? "oss-beta" : "oss-stable"),
       manual: args.manual === true,
     });
   }
@@ -352,7 +358,11 @@ export function checkForAppUpdate(
       : (optionsOrInvoke.invokeFn ?? defaultInvoker);
   const manual =
     typeof optionsOrInvoke === "function" ? false : optionsOrInvoke.manual === true;
-  const includeBetas = get(interfaceStore).includeBetaUpdates === true;
+  const includeBetas =
+    resolveActiveUpdateChannel(
+      get(updaterChannelStatus),
+      get(interfaceStore).includeBetaUpdates === true,
+    ) === "beta";
 
   // Custom invokers in unit tests bypass the shared default coalescing map
   // unless they want to test coalescing explicitly via the default bridge.
@@ -381,7 +391,10 @@ async function performUpdateCheck(
   const seq = ++checkSequence;
   const expectedChannel = includeBetas ? "beta" : "stable";
   const commitResult = (outcome: UpdateCheck) => {
-    const activeChannel = get(interfaceStore).includeBetaUpdates === true ? "beta" : "stable";
+    const activeChannel = resolveActiveUpdateChannel(
+      get(updaterChannelStatus),
+      get(interfaceStore).includeBetaUpdates === true,
+    );
     if (seq > lastCommittedSeq && activeChannel === expectedChannel) {
       lastCommittedSeq = seq;
       lastUpdateCheck.set(outcome);

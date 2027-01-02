@@ -218,8 +218,8 @@ describe("FileViewer", () => {
   it("toggles explorer and dashboard from the keyboard without stealing Cmd+W", () => {
     expect(source).toContain("explorerOpen");
     expect(source).toContain("dashboardOpen");
-    expect(source).toContain('"b"');
-    expect(source).toContain('"d"');
+    expect(source).toContain('"code.toggle_explorer"');
+    expect(source).toContain('"code.toggle_dashboard"');
     expect(source).not.toContain('"w"');
   });
 
@@ -253,21 +253,21 @@ describe("FileViewer", () => {
   });
 
   it("steps the active group's file history from the keyboard, by physical key and not while typing", () => {
-    const keys = source.slice(source.indexOf('e.code === "BracketLeft" || e.code === "BracketRight"'), source.indexOf("void openPathInPreferredEditor(activeTabPath);"));
-    expect(keys).toContain("isSurfaceShortcutEligible(fileViewRoot, e.target)");
-    expect(keys).toContain("groupViews[editorGroups.activeId]");
-    expect(keys).toContain('stepHistory(e.code === "BracketLeft" ? 1 : -1)');
+    const reg = source.slice(source.indexOf("registerViewScope({"), source.indexOf("const stopResize"));
+    expect(reg).toContain('"code.toggle_history"');
+    expect(reg).toContain('"code.history_older"');
+    expect(reg).toContain('"code.history_newer"');
+    expect(reg).toContain("groupViews[editorGroups.activeId]?.stepHistory(1)");
+    expect(reg).toContain("groupViews[editorGroups.activeId]?.stepHistory(-1)");
     expect(source).toContain("keepHistoryPanels(ids)");
   });
 
   it("ignores its pane shortcuts while covered (inert) or already handled", () => {
-    const body = source.slice(source.indexOf("function handleWindowKeydown"), source.indexOf("$effect(", source.indexOf("function handleWindowKeydown")));
-    const guard = body.indexOf('closest("[inert]")');
-    expect(guard).toBeGreaterThan(-1);
-    expect(body).toContain("e.defaultPrevented");
-    // The guard runs before either toggle.
-    expect(guard).toBeLessThan(body.indexOf('toggleSidePane("explorer")'));
-    expect(guard).toBeLessThan(body.indexOf('toggleSidePane("dashboard")'));
+    const reg = source.slice(source.indexOf("registerViewScope({"), source.indexOf("const stopResize"));
+    expect(reg).toContain('scope: "view:code"');
+    expect(reg).toContain("getRoot: () => fileViewRoot");
+    expect(reg).toContain('toggleSidePane("explorer")');
+    expect(reg).toContain('toggleSidePane("dashboard")');
   });
 
   it("keeps Live pulse's visibility in one remembered preference, not per repository", () => {

@@ -381,6 +381,7 @@ pub(crate) const EXIT_AGENT_LEFT: i32 = 93;
 /// one's pid, which `exec` keeps, is recorded. With `signin_pipe` the script
 /// then waits for the Mac's Claude sign-in there ([`signin_script`]).
 /// `announce` prints [`REMOTE_UP_MARK`] last, on a line of its own.
+#[cfg(test)]
 pub(crate) fn remote_agent_command(
     dir: &str,
     program: &str,
@@ -389,7 +390,23 @@ pub(crate) fn remote_agent_command(
     signin_pipe: Option<&str>,
     announce: bool,
 ) -> String {
+    remote_agent_command_with_hook(dir, program, args, agent, signin_pipe, announce, None)
+}
+
+/// [`remote_agent_command`] with optional remote per-process `pre-push`
+/// collision gating when `remote_hook_binary` is confirmed available on the
+/// remote host. Never mutates remote `.git/config`.
+pub(crate) fn remote_agent_command_with_hook(
+    dir: &str,
+    program: &str,
+    args: &[String],
+    agent: &RemoteAgent<'_>,
+    signin_pipe: Option<&str>,
+    announce: bool,
+    remote_hook_binary: Option<&str>,
+) -> String {
     let signin = signin_pipe.map_or_else(String::new, |pipe| signin_script(pipe, program));
+    let push_gate = remote_hook_binary.map_or_else(String::new, remote_pre_push_gate_script);
     let up = if announce {
         format!(r"printf '\n%s\n' {REMOTE_UP_MARK}; ")
     } else {
@@ -403,7 +420,7 @@ pub(crate) fn remote_agent_command(
             format!("mavi_conv={}; mavi_sweep; ", quote(id))
         });
     let before = format!(
-        r#"{AGENT_RECORDS}mavi_owner={}; {earlier}mavi_conv={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {signin}{up}"#,
+        r#"{AGENT_RECORDS}mavi_owner={}; {earlier}mavi_conv={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {push_gate}{signin}{up}"#,
         quote(agent.owner),
         quote(agent.conversation),
     );
@@ -427,6 +444,7 @@ pub(crate) fn remote_agent_command(
 ///   SSH drop never sends EOF/SIGHUP/SIGPIPE to `program`, rotating `out.1.log`
 ///   to `out.0.log` at `max_log_bytes / 2`, and enforcing `relay.grace_secs`
 ///   idle detach cleanup.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn remote_relay_command(
     dir: &str,
     program: &str,
@@ -435,7 +453,9 @@ pub(crate) fn remote_relay_command(
     signin_pipe: Option<&str>,
     announce: bool,
     relay: RelayConfig,
+    remote_hook_binary: Option<&str>,
 ) -> String {
+    let push_gate = remote_hook_binary.map_or_else(String::new, remote_pre_push_gate_script);
     let half_cap = (relay.max_log_bytes / 2).max(4096);
     let grace = relay.grace_secs.max(1);
     let poll = if grace <= 10 { "0.2" } else { "1" };
@@ -498,7 +518,8 @@ pub(crate) fn remote_relay_command(
             // Case C: no live relay -> sweep stale records, wait for signin if any, start detached relay supervisor.
             r#"if [ "$mavi_state" = none ]; then mavi_takeover; rm -f "$mavi_sdir/in.fifo" "$mavi_sdir/out.fifo" "$mavi_sdir/out.0.log" "$mavi_sdir/out.1.log" "$mavi_sdir/err.log" "$mavi_sdir/meta" "$mavi_sdir/exit.code" "$mavi_sdir/bridge.pid" "$mavi_sdir/gen"; "#,
             r#"mavi_sweep; [ -z "$mavi_left" ] || {{ mavi_unlock; echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {exit_left}; }}; "#,
-            r#"{wait_signin}"#,
+            // Exported here, so that the detached agent below inherits it.
+            r#"{push_gate}{wait_signin}"#,
             r#"mkfifo "$mavi_sdir/in.fifo" "$mavi_sdir/out.fifo" || {{ mavi_unlock; exit 98; }}; : >"$mavi_sdir/out.1.log"; : >"$mavi_sdir/err.log"; printf '0\n' >"$mavi_sdir/gen"; "#,
             // Start detached relay supervisor (no SSH FDs inherited; ignores HUP/PIPE).
             r#"( trap '' HUP PIPE; exec </dev/null >/dev/null 2>/dev/null; exec 3<>"$mavi_sdir/in.fifo"; "#,
@@ -551,6 +572,7 @@ pub(crate) fn remote_relay_command(
         att_pfx = RELAY_ATTACHED_PREFIX,
         end_earlier = end_earlier,
         drain_signin = drain_signin,
+        push_gate = push_gate,
         wait_signin = wait_signin,
         up = up,
         exit_left = EXIT_AGENT_LEFT,
@@ -558,6 +580,95 @@ pub(crate) fn remote_relay_command(
         respawn_state = respawn_state,
     );
     in_sh(&script)
+}
+
+/// POSIX shell snippet that attaches a per-process `core.hooksPath` `pre-push`
+/// shim on the remote host via `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/
+/// `GIT_CONFIG_VALUE_*` without touching repository `.git/config`.
+///
+/// Git runs one hooks folder only, so a repository that has hooks of its own
+/// keeps them, and the gate is left out with a line that says so.
+pub(crate) fn remote_pre_push_gate_script(hook_binary: &str) -> String {
+    let q_hook = quote(hook_binary);
+    format!(
+        r#"mavi_own=; for mavi_f in "$(git rev-parse --git-path hooks 2>/dev/null)"/*; do case "$mavi_f" in *.sample) ;; *) [ -f "$mavi_f" ] && [ -x "$mavi_f" ] && mavi_own=1 ;; esac; done; if [ -n "$mavi_own" ]; then echo "Waylode did not attach its push check: this repository has Git hooks of its own." >&2; else mavi_hooks="$HOME/.waylode-mavi/hooks"; ( umask 077; mkdir -p "$mavi_hooks" && chmod 700 "$mavi_hooks" && printf '#!/bin/sh\nexec "$WAYLODE_HOOK_PATH" pre-push "$@"\n' >"$mavi_hooks/pre-push.$$" && chmod 700 "$mavi_hooks/pre-push.$$" && mv -f "$mavi_hooks/pre-push.$$" "$mavi_hooks/pre-push" ) 2>/dev/null && {{ mavi_gc="${{GIT_CONFIG_COUNT:-0}}"; export "GIT_CONFIG_KEY_$mavi_gc=core.hooksPath" "GIT_CONFIG_VALUE_$mavi_gc=$mavi_hooks" "GIT_CONFIG_COUNT=$((mavi_gc + 1))" WAYLODE_HOOK_PATH={q_hook} "WAYLODE_COLLISION_GUARD_MODE=pre-push"; }}; fi; "#
+    )
+}
+
+/// Lightweight snapshot of a remote directory's Git metadata and whether
+/// `waylode-hook` is installed on the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteCollisionProbe {
+    pub branch: Option<String>,
+    pub origin_url: Option<String>,
+    pub hook_binary: Option<String>,
+    pub dirty_files: Vec<String>,
+}
+
+const REMOTE_COLLISION_PROBE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Single-round-trip POSIX probe for remote Git branch, origin URL,
+/// `waylode-hook` availability, and bounded dirty file list.
+pub(crate) fn remote_collision_probe_command(dir: &str) -> String {
+    in_sh(&format!(
+        r#"cd {} 2>/dev/null || true; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; b=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) && [ -n "$b" ] && printf 'BRANCH=%s\n' "$b"; o=$(git config --get remote.origin.url 2>/dev/null) && [ -n "$o" ] && printf 'ORIGIN=%s\n' "$o"; h=$(command -v waylode-hook 2>/dev/null || command -v gitpulse-hook 2>/dev/null) && [ -n "$h" ] && printf 'HOOK=%s\n' "$h"; git --no-optional-locks status --porcelain 2>/dev/null | head -n 64 | while IFS= read -r line; do p=${{line#???}}; [ -n "$p" ] && printf 'DIRTY=%s\n' "$p"; done"#,
+        quoted_dir(dir)
+    ))
+}
+
+/// Parses stdout from [`remote_collision_probe_command`].
+pub(crate) fn parse_remote_collision_probe(bytes: &[u8]) -> RemoteCollisionProbe {
+    let mut probe = RemoteCollisionProbe::default();
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(branch) = line.strip_prefix("BRANCH=") {
+            let branch = branch.trim();
+            if !branch.is_empty() && branch != "HEAD" {
+                probe.branch = Some(branch.to_owned());
+            }
+        } else if let Some(origin) = line.strip_prefix("ORIGIN=") {
+            let origin = origin.trim();
+            if !origin.is_empty() {
+                probe.origin_url = Some(origin.to_owned());
+            }
+        } else if let Some(hook) = line.strip_prefix("HOOK=") {
+            let hook = hook.trim();
+            if !hook.is_empty() && !hook.contains(['\0', '\n', '\r']) {
+                probe.hook_binary = Some(hook.to_owned());
+            }
+        } else if let Some(dirty) = line.strip_prefix("DIRTY=") {
+            let path = dirty.trim();
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim();
+            if !path.is_empty() && !probe.dirty_files.contains(&path.to_owned()) {
+                probe.dirty_files.push(path.to_owned());
+            }
+        }
+    }
+    probe
+}
+
+/// Probes `host:dir` over the multiplexed [`SshEnv`] for branch, origin URL,
+/// `waylode-hook` presence, and dirty files.
+pub(crate) fn probe_remote_collision_in_env(
+    env: &SshEnv,
+    host: &str,
+    dir: &str,
+) -> Result<RemoteCollisionProbe, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    if !valid_remote_dir(dir) {
+        return Err("Give the remote directory as an absolute or ~/ path.".into());
+    }
+    let (_, bytes, _) = run_remote_in_env(
+        env,
+        host,
+        &remote_collision_probe_command(dir),
+        REMOTE_COLLISION_PROBE_DEADLINE,
+        MAX_PROBE_OUTPUT,
+    )?;
+    Ok(parse_remote_collision_probe(&bytes))
 }
 
 /// Printed by [`remote_end_command`] when the attachments could not be removed.

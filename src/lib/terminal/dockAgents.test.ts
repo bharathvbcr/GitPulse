@@ -8,6 +8,7 @@ import {
   filterDockAgents,
   filterDockAgentsByStatus,
   gatePostureBadge,
+  maviGatePostureBadge,
   groupDockAgentsByRepo,
   isDockAgentRunning,
   isolationReducedBadge,
@@ -278,12 +279,38 @@ describe("OSC 7501 badge and attention (spec 004 T-41)", () => {
 });
 
 describe("gate posture (spec 004 T-05)", () => {
-  it("labels local Antigravity No gate and gives local Claude no new badge", () => {
+  it("labels local Antigravity No gate and gives local Claude, Codex, and Grok advisory posture", () => {
     expect(sessionGatePosture("agy")).toBe("none");
     expect(gatePostureBadge("agy")?.label).toBe(NO_GATE_LABEL);
     expect(NO_GATE_LABEL).toBe("No gate");
     expect(sessionGatePosture("claude")).toBe("advisory");
     expect(gatePostureBadge("claude")).toBeNull();
+    expect(sessionGatePosture("codex")).toBe("advisory");
+    expect(gatePostureBadge("codex")).toBeNull();
+    expect(sessionGatePosture("grok")).toBe("advisory");
+    expect(gatePostureBadge("grok")).toBeNull();
+  });
+
+  it("drops posture to none and shows No gate when shim injection fails, commands are unchecked, or session is SSH", () => {
+    expect(sessionGatePosture("codex", { shellGateActive: false })).toBe("none");
+    expect(gatePostureBadge("codex", { shellGateActive: false })?.label).toBe(NO_GATE_LABEL);
+    expect(sessionGatePosture("grok", { commandsUnchecked: true })).toBe("none");
+    expect(gatePostureBadge("grok", { commandsUnchecked: true })?.label).toBe(NO_GATE_LABEL);
+    expect(sessionGatePosture("claude", { ssh: true })).toBe("none");
+    const sshBadge = gatePostureBadge("claude", { ssh: true });
+    expect(sshBadge?.label).toBe(NO_GATE_LABEL);
+    expect(sshBadge?.title).toMatch(/SSH/);
+  });
+
+  it("badges unchecked or SSH Mavi thread summaries with No gate and leaves gated local threads clean", () => {
+    expect(maviGatePostureBadge(null)).toBeNull();
+    expect(maviGatePostureBadge({ target: { kind: "local" }, commands_unchecked: false })).toBeNull();
+    const unchecked = maviGatePostureBadge({ target: { kind: "local" }, commands_unchecked: true });
+    expect(unchecked?.label).toBe(NO_GATE_LABEL);
+    expect(unchecked?.title).toMatch(/couldn't be attached/);
+    const ssh = maviGatePostureBadge({ target: { kind: "ssh" }, commands_unchecked: true });
+    expect(ssh?.label).toBe(NO_GATE_LABEL);
+    expect(ssh?.title).toMatch(/SSH/);
   });
 
   it("badges only the launchers whose posture is none, and guesses for no other", () => {

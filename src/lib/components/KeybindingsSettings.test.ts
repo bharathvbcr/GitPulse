@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { render } from "svelte/server";
@@ -17,12 +18,16 @@ afterEach(() => {
 
 describe("KeybindingsSettings & unified shortcut sync", () => {
   it("hides empty scope tabs and surfaces ConfigFileError diagnostics with explicit reset", () => {
-    // Baseline: only populated scopes appear as tabs (Global, Diff, Leader; Tasks and Terminal have 0 catalog entries)
+    // Baseline: populated scopes appear as tabs (Global, Diff, Code, Tasks, Conflicts, GitHub, Manvi, Leader; Terminal has 0 catalog entries)
     const clean = render(KeybindingsSettings, { props: { mode: "editor" } });
     expect(clean.body).toContain(">Global<");
     expect(clean.body).toContain(">Diff<");
+    expect(clean.body).toContain(">Code<");
+    expect(clean.body).toContain(">Tasks<");
+    expect(clean.body).toContain(">Conflicts<");
+    expect(clean.body).toContain(">GitHub<");
+    expect(clean.body).toContain(">Manvi<");
     expect(clean.body).toContain(">Leader<");
-    expect(clean.body).not.toContain(">Tasks<");
     expect(clean.body).not.toContain(">Terminal<");
     expect(clean.body).not.toContain('data-testid="keybindings-file-errors"');
 
@@ -97,5 +102,14 @@ describe("KeybindingsSettings & unified shortcut sync", () => {
     expect(body).toContain('data-testid="keybindings-rebind-diff.stage_line"');
     expect(body).not.toContain('data-testid="keybindings-reset-diff.stage_line"');
     expect(body).toContain('data-testid="keybindings-reset-palette.open"');
+  });
+
+  it("wires Reset keymap and Keymap preset to Undo toasts and guards Reset file to defaults with askConfirm", () => {
+    const source = readFileSync(new URL("./KeybindingsSettings.svelte", import.meta.url), "utf8");
+    expect(source).toContain("resetKeymapWithUndo()");
+    expect(source).toContain("applyKeymapPresetWithUndo(");
+    expect(source).toContain("confirmResetKeybindingsFile()");
+    expect(source).not.toContain("keymapStore.resetToDefaults(");
+    expect(source).not.toContain("keymapStore.applyPreset(");
   });
 });

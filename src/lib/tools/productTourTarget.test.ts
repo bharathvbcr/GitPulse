@@ -2,7 +2,36 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FRAME_FALLBACK_MS, observeTourTarget, tourPosition } from "./productTourTarget";
+import { TOUR_STEPS } from "./productTour";
+import { FRAME_FALLBACK_MS, observeTourTarget, selectorForStep, tourPosition } from "./productTourTarget";
+
+describe("selectorForStep", () => {
+  it("returns null for modal steps and maps every live step to its DOM selector", () => {
+    expect(selectorForStep("welcome")).toBeNull();
+    expect(selectorForStep("ready")).toBeNull();
+    expect(selectorForStep("repository")).toBe("[data-tour='repository']");
+    expect(selectorForStep("views", { repositoryVisible: true })).toBe("[data-tour='views']");
+    expect(selectorForStep("views", { repositoryVisible: false })).toBe("[data-tour='unavailable']");
+    expect(selectorForStep("workspace", { agentsOpen: false, fleetOpen: false })).toBe("[data-tour='fleet']");
+    expect(selectorForStep("workspace", { agentsOpen: true, fleetOpen: false })).toBe("[data-tour='agents']");
+    expect(selectorForStep("workspace", { agentsOpen: true, fleetOpen: true })).toBe("[data-tour='fleet']");
+    expect(selectorForStep("tasks")).toBe("[data-tour='tasks']");
+    expect(selectorForStep("agents-setup")).toBe("[data-tour='agents']");
+    expect(selectorForStep("permissions")).toBe("[data-tour='settings']");
+    expect(selectorForStep("tips")).toBe("[data-tour='palette']");
+  });
+
+  it("handles every step defined in TOUR_STEPS", () => {
+    for (const step of TOUR_STEPS) {
+      const sel = selectorForStep(step, { repositoryVisible: true });
+      if (step === "welcome" || step === "ready") {
+        expect(sel).toBeNull();
+      } else {
+        expect(sel).toMatch(/^\[data-tour='[^']+'\]$/);
+      }
+    }
+  });
+});
 
 describe("live walkthrough placement", () => {
   const card = { width: 380, height: 420 };

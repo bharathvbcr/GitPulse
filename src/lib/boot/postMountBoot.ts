@@ -36,6 +36,9 @@ import {
   canUpdateInPlace,
   getUpdaterChannelStatus,
   onUpdaterStatusChanged,
+  resolveActiveUpdateChannel,
+  updaterChannelStatus,
+  type UpdaterChannelStatus,
 } from "../updates/updaterClient";
 import { parsePopoutQuery } from "../windowing/popout";
 
@@ -144,17 +147,42 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
   track(interfaceStore.subscribe(reconsiderGithubScan));
   track(featureStore.subscribe(reconsiderGithubScan));
 
+  let prevCheckForUpdates = get(interfaceStore).checkForUpdates;
+  let prevIncludeBetaUpdates = get(interfaceStore).includeBetaUpdates;
+  const syncChannelFromStatus = (
+    status: UpdaterChannelStatus | null | undefined,
+    silent = false,
+  ) => {
+    if (!status || isDisposed()) return;
+    updaterChannelStatus.set(status);
+    if (status.channel) {
+      const isBeta = status.channel.endsWith("beta");
+      if (get(interfaceStore).includeBetaUpdates !== isBeta) {
+        if (silent) {
+          prevIncludeBetaUpdates = isBeta;
+        }
+        interfaceStore.setIncludeBetaUpdates(isBeta);
+      }
+    }
+  };
+
   // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
   // the preference is off, so the default build never contacts the network
   // about itself.
   const runBackgroundUpdateCheck = (bypassThrottle = false) => {
     if (isDisposed()) return;
     const prefs = get(interfaceStore);
-    const expectedChannel = prefs.includeBetaUpdates ? "beta" : "stable";
+    const expectedChannel = resolveActiveUpdateChannel(
+      get(updaterChannelStatus),
+      prefs.includeBetaUpdates,
+    );
     const stillValid = () => {
       if (isDisposed()) return false;
       const current = get(interfaceStore);
-      const currentChannel = current.includeBetaUpdates ? "beta" : "stable";
+      const currentChannel = resolveActiveUpdateChannel(
+        get(updaterChannelStatus),
+        current.includeBetaUpdates,
+      );
       return current.checkForUpdates && currentChannel === expectedChannel;
     };
     void maybeNotifyUpdate({
@@ -173,6 +201,7 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
         void Promise.resolve(getUpdaterChannelStatus())
           .catch(() => null)
           .then((channelStatus) => {
+            syncChannelFromStatus(channelStatus, true);
             if (!stillValid()) return;
             if (canUpdateInPlace(channelStatus)) {
               toastStore.action(
@@ -213,7 +242,13 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
     });
   };
 
-  runBackgroundUpdateCheck();
+  void Promise.resolve(getUpdaterChannelStatus())
+    .catch(() => null)
+    .then((channelStatus) => {
+      if (isDisposed()) return;
+      syncChannelFromStatus(channelStatus, true);
+      runBackgroundUpdateCheck();
+    });
 
   void onUpdaterStatusChanged((ev) => {
     if (isDisposed()) return;
@@ -222,6 +257,7 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
       void Promise.resolve(getUpdaterChannelStatus())
         .catch(() => null)
         .then((channelStatus) => {
+          syncChannelFromStatus(channelStatus, true);
           // Elsewhere an update is never applied from here, so nothing is ready.
           if (isDisposed() || !canUpdateInPlace(channelStatus)) return;
           toastStore.action(
@@ -241,8 +277,6 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
     else track(unlisten);
   });
 
-  let prevCheckForUpdates = get(interfaceStore).checkForUpdates;
-  let prevIncludeBetaUpdates = get(interfaceStore).includeBetaUpdates;
   track(
     interfaceStore.subscribe((prefs) => {
       const turnedOn = prefs.checkForUpdates && !prevCheckForUpdates;

@@ -23,7 +23,7 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import type { ManviReviewTarget } from "../github/manviReview";
-import type { EffortLevel } from "../terminal/agentDefaults";
+import { isEffortLevel, type EffortLevel } from "../terminal/agentDefaults";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
@@ -60,6 +60,7 @@ import type {
   MaviEntry,
   MaviHistoryRequest,
   MaviHistoryStatus,
+  MaviMcpAction,
   MaviMcpActionResult,
   MaviSummary,
   MaviSummaryEngine,
@@ -807,6 +808,12 @@ class MaviStore {
       }
       if (summary.capabilities && JSON.stringify(record.capabilities) !== JSON.stringify(summary.capabilities)) {
         record.capabilities = summary.capabilities;
+        changed = true;
+      }
+      const nextEffort = summary.effort && isEffortLevel(summary.effort) ? summary.effort : undefined;
+      if (summary.phase !== "ended" && !record.backend && record.effort !== nextEffort) {
+        if (nextEffort) record.effort = nextEffort;
+        else delete record.effort;
         changed = true;
       }
       if (this.isShown(record.key)) {
@@ -1590,10 +1597,10 @@ class MaviStore {
     if (thread) thread.sessionRules = rules;
   }
 
-  /** Dispatches a live MCP control action (`reload_plugins` or `reconnect`) to a running session. */
+  /** Dispatches a live MCP control action to a running session. */
   async mcpAction(
     key: string,
-    action: "reload_plugins" | "reconnect",
+    action: MaviMcpAction,
     serverName?: string,
   ): Promise<MaviMcpActionResult> {
     const record = this.record(key);
@@ -1639,6 +1646,30 @@ class MaviStore {
       return;
     }
     record.model = model;
+    this.#persist();
+  }
+
+  /** Changes a Claude Code thread's reasoning effort; `null` is the agent's own default. */
+  async setEffort(key: string, effort: EffortLevel | null): Promise<void> {
+    const record = this.record(key);
+    if (!record || record.backend) return;
+    const summary = this.summaryOf(record);
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    const next = effort ?? undefined;
+    if (record.effort === next && (!live || (summary?.effort ?? undefined) === next)) return;
+    if (live && record.sessionId) {
+      const updated = await maviClient.setEffort(record.sessionId, effort);
+      const current = this.#takeSwitched(key, updated);
+      if (current) {
+        const confirmedEffort = updated.effort && isEffortLevel(updated.effort) ? updated.effort : undefined;
+        if (confirmedEffort) current.effort = confirmedEffort;
+        else delete current.effort;
+        this.#persist();
+      }
+      return;
+    }
+    if (next) record.effort = next;
+    else delete record.effort;
     this.#persist();
   }
 

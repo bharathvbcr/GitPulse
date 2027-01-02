@@ -557,6 +557,17 @@ describe("mavi_model", () => {
   });
 });
 
+describe("mavi_effort", () => {
+  it("shows the reasoning effort a running thread was switched to", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_effort", effort: "high", at: 1000 }));
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info", text: "Reasoning effort changed to high." });
+
+    applyLine(state, JSON.stringify({ type: "mavi_effort", effort: null, at: 2000 }));
+    expect(state.items.at(-1)).toMatchObject({ text: "Reasoning effort changed to the agent's default." });
+  });
+});
+
 describe("carryScratch", () => {
   const event = (value: unknown) => JSON.stringify({ type: "stream_event", event: value });
   const delta = (text: string) => event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });

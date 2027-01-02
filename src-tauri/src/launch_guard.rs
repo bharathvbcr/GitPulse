@@ -140,6 +140,23 @@ impl LaunchPermit {
         config.apply_env_and_git_config(&self.0.env, &hooks_path);
     }
 
+    /// Gives a local ACP process the collision environment overrides and
+    /// per-process pre-push shim of [`CollisionPolicy`], without mutating
+    /// repository `.git/config`. Respects `config.confine_ssh_env`.
+    pub(crate) fn apply_to_acp_config(&self, config: &mut crate::acp::AcpLaunchConfig) {
+        if config.confine_ssh_env {
+            return;
+        }
+        let hooks_path: Vec<(String, String)> = self
+            .0
+            .env
+            .iter()
+            .filter(|(name, path)| name == COLLISION_HOOKS_PATH_ENV && !path.trim().is_empty())
+            .map(|(_, path)| ("core.hooksPath".to_owned(), path.trim().to_owned()))
+            .collect();
+        config.apply_env_and_git_config(&self.0.env, &hooks_path);
+    }
+
     /// The check of the edits Codex asks to make, if this thread is checked.
     pub(crate) fn codex_claim_check(&self) -> Option<crate::mavi::codex::ClaimCheck> {
         let unattended = match self.0.collision_policy {
@@ -152,6 +169,11 @@ impl LaunchPermit {
             unattended,
             run: self.0.run.clone(),
         })
+    }
+
+    /// The check of the edits an ACP agent asks to make, if this thread is checked.
+    pub(crate) fn acp_claim_check(&self) -> Option<crate::mavi::codex::ClaimCheck> {
+        self.codex_claim_check()
     }
 }
 

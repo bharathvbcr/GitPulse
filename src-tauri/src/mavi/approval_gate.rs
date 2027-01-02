@@ -86,6 +86,22 @@ fn answer(
     command: &dyn Fn(&str) -> ApprovalVerdict,
     files: &dyn Fn(&[String]) -> ApprovalVerdict,
 ) -> ApprovalVerdict {
+    answer_with_policy(
+        asked,
+        command,
+        files,
+        crate::tool_config::command_gate_fail_closed(),
+    )
+}
+
+/// [`answer`] parameterized on `fail_closed` so callers and unit tests can
+/// exercise strict fail-closed handling of unreadable payloads deterministically.
+fn answer_with_policy(
+    asked: Asked,
+    command: &dyn Fn(&str) -> ApprovalVerdict,
+    files: &dyn Fn(&[String]) -> ApprovalVerdict,
+    fail_closed: bool,
+) -> ApprovalVerdict {
     match asked {
         Asked::Command(line) => command(&line),
         Asked::Files(named) => files(&named),
@@ -106,11 +122,16 @@ fn answer(
         }
         Asked::Unnamed(rest) => combined(
             vec![UNNAMED_FILES.to_owned()],
-            [answer(*rest, command, files)],
+            [answer_with_policy(*rest, command, files, fail_closed)],
         ),
-        Asked::Also(line, rest) => {
-            combined(Vec::new(), [command(&line), answer(*rest, command, files)])
-        }
+        Asked::Also(line, rest) => combined(
+            Vec::new(),
+            [
+                command(&line),
+                answer_with_policy(*rest, command, files, fail_closed),
+            ],
+        ),
+        Asked::Unreadable(why) if fail_closed => ApprovalVerdict::Refused(why.to_owned()),
         Asked::Unreadable(why) => ApprovalVerdict::Noted(why.to_owned()),
     }
 }
@@ -1002,6 +1023,38 @@ mod tests {
         assert_eq!(
             verdict(|file| (file == "a").then_some(ApprovalVerdict::Passed)),
             ApprovalVerdict::Noted("2 of its 3 files were not checked in time.".into())
+        );
+    }
+
+    #[test]
+    fn unreadable_request_is_noted_by_default_and_refused_when_fail_closed() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let unreadable = Asked::Unreadable("cannot parse tool payload");
+        let pass_cmd = |_: &str| ApprovalVerdict::Passed;
+        let pass_files = |_: &[String]| ApprovalVerdict::Passed;
+
+        // Default (`command_gate_fail_closed` unset / false): Noted.
+        assert_eq!(
+            answer(unreadable.clone(), &pass_cmd, &pass_files),
+            ApprovalVerdict::Noted("cannot parse tool payload".into())
+        );
+
+        // Strict fail-closed enabled in tools.json: Refused.
+        std::fs::write(
+            &cfg,
+            r#"{"version":1,"agent_launch":{"command_gate_fail_closed":true}}"#,
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+        assert_eq!(
+            answer(unreadable, &pass_cmd, &pass_files),
+            ApprovalVerdict::Refused("cannot parse tool payload".into())
         );
     }
 }

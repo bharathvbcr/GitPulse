@@ -926,7 +926,7 @@
     },
     "chat.approvals": {
       "status": "yes",
-      "note": "Claude Code, Codex and Manvi permission requests are allowed or denied on a card in the conversation, with no allow-for-session choice; custom ACP launchers and terminal agents use their own prompts.",
+      "note": "Claude Code, Codex and Manvi permission requests are allowed or denied on a card in the conversation; a Claude Code request can also be allowed for the session (listed and revocable via MaviSessionRulesPopover). Custom ACP launchers and terminal agents use their own prompts.",
       "sources": [
         "maviappr",
         "mavihost",
@@ -977,7 +977,7 @@
     },
     "chat.model": {
       "status": "yes",
-      "note": "The model is chosen when a thread is started; reasoning effort is set for terminal agents, not in the chat view.",
+      "note": "Claude Code threads support creation-time and live model and reasoning-effort selection in the chat view (and on resume cards), in addition to terminal agent defaults.",
       "sources": [
         "mavinew",
         "agentdef"

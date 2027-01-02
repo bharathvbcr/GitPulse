@@ -201,6 +201,7 @@
   import Download from "@lucide/svelte/icons/download";
   import Clock from "@lucide/svelte/icons/clock";
   import Bug from "@lucide/svelte/icons/bug";
+  import Settings from "@lucide/svelte/icons/settings";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
     createGraphFetchScheduler,
@@ -466,22 +467,23 @@
     });
   });
 
-  // Forward legacy repoStore.error to the centralized toast queue AND to the
-  // diagnostics ring.
+  // Forward transient repoStore.errorNotice events to the centralized toast
+  // queue AND to the diagnostics ring without clearing persistent
+  // $repoStore.error repository health states.
   //
   // The toast alone was the only record a failed git operation left. It used
   // to expire after eight seconds and take the message with it, so a user who
   // looked away had nothing to report and nothing to copy. Diagnostics already
   // captures uncaught errors, rejections and console output; a store error is
   // the same class of event and belongs in the same log.
-  const repoError = $derived($repoStore.error);
+  const repoErrorNotice = $derived($repoStore.errorNotice);
   $effect(() => {
-    const err = repoError;
-    if (err) {
+    const notice = repoErrorNotice;
+    if (notice) {
       untrack(() => {
-        mirrorUserFacingError("repo:operation", err);
-        toastStore.error(err);
-        repoStore.setError(null);
+        mirrorUserFacingError("repo:operation", notice.message);
+        toastStore.error(notice.message);
+        repoStore.clearErrorNotice(notice.id);
       });
     }
   });
@@ -1893,6 +1895,17 @@
           <LazyMount load={loadHarnessBadge} name="Manvi status" props={{ variant: "compact" }} />
         {/if}
       {/if}
+      <button
+        type="button"
+        onclick={() => (isSettingsModalOpen = true)}
+        title="Settings"
+        aria-label="Open Settings"
+        data-tour="settings"
+        data-waylode-protected="true"
+        class="gp-icon-btn"
+      >
+        <Settings size={14} />
+      </button>
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->
       {#if showsDiagnosticsButton($interfaceStore.diagnosticsButton, $diagnostics.length)}

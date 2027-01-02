@@ -24,11 +24,17 @@
   } from "../stores/keymapStore";
   import { validateKeybindingsJson } from "../keyboard/keybindingsBridge";
   import { validateScopedRebind } from "../keyboard/keymapEditing";
+  import type { KeyActionScope } from "../keyboard/keymap";
   import {
     exportWaylodeConfig,
     importWaylodeConfig,
     serializeWaylodeConfig,
   } from "../settings/configPortability";
+  import {
+    applyKeymapPresetWithUndo,
+    confirmResetKeybindingsFile,
+    resetKeymapWithUndo,
+  } from "../settings/bulkResetUndo";
   import { copyText } from "../desktop/clipboard";
   import { formatError } from "../ui/formatError";
   import SettingSegment from "./SettingSegment.svelte";
@@ -39,7 +45,7 @@
     mode?: "all" | "editor" | "portability";
   } = $props();
 
-  type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
+  type EditableScope = KeyActionScope;
   let selectedScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
   let recordError = $state<string | null>(null);
@@ -58,8 +64,12 @@
   const ALL_SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
     { value: "global", label: "Global" },
     { value: "diff", label: "Diff" },
-    { value: "terminal", label: "Terminal" },
+    { value: "view:code", label: "Code" },
     { value: "tasks", label: "Tasks" },
+    { value: "view:conflicts", label: "Conflicts" },
+    { value: "view:github", label: "GitHub" },
+    { value: "view:mavi", label: "Manvi" },
+    { value: "terminal", label: "Terminal" },
     { value: "leader", label: "Leader" },
   ];
 
@@ -144,7 +154,7 @@
       scope,
       actionId,
       chord,
-      $keymapStore.keys[scope],
+      effectiveScopeMap($keymapStore.keys, scope, currentPlatformId),
       $hostPlatform.os,
       canonicalAction,
     );
@@ -233,7 +243,7 @@
           data-size="sm"
           data-testid="keybindings-reset-all"
           onclick={() => {
-            keymapStore.resetToDefaults();
+            resetKeymapWithUndo();
             recordingAction = null;
             recordError = null;
           }}
@@ -251,7 +261,10 @@
             options={PRESET_OPTIONS}
             value={$keymapStore.preset}
             onselect={(preset) => {
-              keymapStore.applyPreset(preset);
+              applyKeymapPresetWithUndo(
+                preset,
+                PRESET_OPTIONS.find((option) => option.value === preset)?.label,
+              );
               recordingAction = null;
               recordError = null;
             }}
@@ -284,7 +297,7 @@
             class="gp-btn shrink-0"
             data-size="sm"
             data-testid="keybindings-reset-file"
-            onclick={() => keymapStore.resetToDefaults({ force: true })}
+            onclick={() => void confirmResetKeybindingsFile()}
           >
             <RotateCcw size={11} />
             <span>Reset file to defaults</span>

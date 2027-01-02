@@ -1270,6 +1270,14 @@ pub struct UpdaterChannelStatus {
     pub self_swap_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_version: Option<String>,
+    /// True when `swap-state.json` records a `"verified"` swap whose backup
+    /// still exists on disk and can be rolled back.
+    #[serde(default)]
+    pub rollback_available: bool,
+    /// Previous version that `rollback_last_swap` would restore when
+    /// `rollback_available` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_version: Option<String>,
 }
 
 /// Metadata persisted for a verified, privately staged update payload.
@@ -1796,26 +1804,59 @@ pub fn save_channel(channel: ReleaseChannel) -> Result<(), UpdaterError> {
     save_channel_with_policy(&path, channel, &load_enterprise_policy())
 }
 
-/// Returns the current channel status snapshot for UI/IPC, consulting
-/// enterprise `policy.json` before `channel.json`.
-pub fn channel_status() -> Result<UpdaterChannelStatus, UpdaterError> {
-    let path = default_channel_path()?;
-    let channel = load_channel_with_policy(&path, &load_enterprise_policy())?;
+/// Returns `(rollback_available, rollback_version)` for `staging_dir`.
+///
+/// Fails closed: missing, malformed, or already `rolled_back` swap journals, as
+/// well as journals whose `backup_path` no longer exists on disk, report
+/// `(false, None)`.
+pub fn rollback_availability(staging_dir: &Path) -> (bool, Option<String>) {
+    let Some(journal) = load_swap_journal(staging_dir).ok().flatten() else {
+        return (false, None);
+    };
+    if journal.state == "verified" && journal.backup_path.exists() {
+        let version =
+            (!journal.previous_version.trim().is_empty()).then_some(journal.previous_version);
+        (true, version)
+    } else {
+        (false, None)
+    }
+}
+
+/// Computes a channel status snapshot against explicit paths and policy so
+/// `channel_status()` and hermetic unit tests share identical logic.
+fn channel_status_in(
+    channel_path: &Path,
+    staging_dir: Option<&Path>,
+    policy: &PolicyLoadOutcome,
+) -> Result<UpdaterChannelStatus, UpdaterError> {
+    let channel = load_channel_with_policy(channel_path, policy)?;
     let install_kind = InstallKind::from_install_method(detect_install_method());
-    let staged_version = default_staging_dir()
-        .ok()
-        .and_then(|dir| load_staged_update(&dir).ok().flatten())
+    let staged_version = staging_dir
+        .and_then(|dir| load_staged_update(dir).ok().flatten())
         .map(|s| s.version);
+    let (rollback_available, rollback_version) = staging_dir
+        .map(rollback_availability)
+        .unwrap_or((false, None));
     Ok(UpdaterChannelStatus {
         current_version: CURRENT_VERSION.to_string(),
         channel,
         track: channel.track(),
-        config_path: path.to_string_lossy().into_owned(),
+        config_path: channel_path.to_string_lossy().into_owned(),
         ptyd_preserves_terminals: true,
         install_kind,
         self_swap_supported: install_kind.supports_self_swap(),
         staged_version,
+        rollback_available,
+        rollback_version,
     })
+}
+
+/// Returns the current channel status snapshot for UI/IPC, consulting
+/// enterprise `policy.json` before `channel.json`.
+pub fn channel_status() -> Result<UpdaterChannelStatus, UpdaterError> {
+    let path = default_channel_path()?;
+    let staging_dir = default_staging_dir().ok();
+    channel_status_in(&path, staging_dir.as_deref(), &load_enterprise_policy())
 }
 
 /// Deterministic local rollout bucket in `0..100`: `sha256(install_id || version) % 100`.
@@ -8685,5 +8726,82 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, UpdaterError::InvalidSignature(_)));
+    }
+
+    #[test]
+    fn channel_status_reports_rollback_availability_only_for_verified_existing_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel_path = dir.path().join("channel.json");
+        let staging_dir = dir.path().join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let policy = PolicyLoadOutcome::Absent;
+
+        // Missing swap-state.json -> rollback_available: false, rollback_version: None.
+        let status =
+            channel_status_in(&channel_path, Some(staging_dir.as_path()), &policy).unwrap();
+        assert!(!status.rollback_available);
+        assert_eq!(status.rollback_version, None);
+
+        // Malformed swap-state.json -> fail closed (false, None).
+        std::fs::write(staging_dir.join(SWAP_JOURNAL_FILE), b"{not valid json").unwrap();
+        let status =
+            channel_status_in(&channel_path, Some(staging_dir.as_path()), &policy).unwrap();
+        assert!(!status.rollback_available);
+        assert_eq!(status.rollback_version, None);
+
+        let backup_path = dir.path().join("backup-0.1.9");
+        let make_journal = |state: &str| SwapJournal {
+            schema_version: 1,
+            version: "0.2.0".to_string(),
+            previous_version: "0.1.9".to_string(),
+            channel: ReleaseChannel::OssStable,
+            install_kind: InstallKind::LinuxHeadlessSuite,
+            install_target: dir.path().join("bin"),
+            backup_path: backup_path.clone(),
+            staged_path: staging_dir.join("staged.tar.gz"),
+            state: state.to_string(),
+            gatekeeper_preserved: false,
+            windows_metadata: None,
+            suite_binaries: Vec::new(),
+            updated_at_unix: 1_700_000_000,
+        };
+
+        // Verified journal without backup on disk -> false, None.
+        write_swap_journal(&staging_dir, &make_journal("verified")).unwrap();
+        let status =
+            channel_status_in(&channel_path, Some(staging_dir.as_path()), &policy).unwrap();
+        assert!(!status.rollback_available);
+        assert_eq!(status.rollback_version, None);
+
+        // Verified journal with existing backup on disk -> true, Some("0.1.9").
+        std::fs::create_dir_all(&backup_path).unwrap();
+        let status =
+            channel_status_in(&channel_path, Some(staging_dir.as_path()), &policy).unwrap();
+        assert!(status.rollback_available);
+        assert_eq!(status.rollback_version.as_deref(), Some("0.1.9"));
+
+        // Already rolled_back journal (even if backup path still exists) -> false, None.
+        write_swap_journal(&staging_dir, &make_journal("rolled_back")).unwrap();
+        let status =
+            channel_status_in(&channel_path, Some(staging_dir.as_path()), &policy).unwrap();
+        assert!(!status.rollback_available);
+        assert_eq!(status.rollback_version, None);
+    }
+
+    #[test]
+    fn updater_channel_status_deserializes_legacy_json_without_rollback_fields() {
+        let legacy_json = r#"{
+            "current_version": "0.2.0-beta.2",
+            "channel": "oss-stable",
+            "track": "oss",
+            "config_path": "/tmp/channel.json",
+            "ptyd_preserves_terminals": true,
+            "install_kind": "linux_headless_suite",
+            "self_swap_supported": true
+        }"#;
+        let parsed: UpdaterChannelStatus =
+            serde_json::from_str(legacy_json).expect("legacy fixture must deserialize");
+        assert!(!parsed.rollback_available);
+        assert_eq!(parsed.rollback_version, None);
     }
 }

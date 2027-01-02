@@ -48,6 +48,9 @@ pub struct Lockable {
     unchanged: fn(&ToolConfig, &ToolConfig) -> bool,
     /// Puts what the person's own file says back into a config about to be saved.
     restore: fn(&mut ToolConfig, &ToolConfig, &Value),
+    /// Hardens the setting when the policy cannot be applied, never looser than
+    /// the person's own choice (`own`).
+    when_unknown: fn(&mut ToolConfig, &ToolConfig),
 }
 
 impl Lockable {
@@ -147,9 +150,16 @@ fn is_feature_list(value: &Value) -> Result<(), String> {
     validate_feature_ids(&ids)
 }
 
+fn stricter_guard_mode(own: SharedCheckoutGuardMode) -> SharedCheckoutGuardMode {
+    match own {
+        SharedCheckoutGuardMode::Enforce => SharedCheckoutGuardMode::Enforce,
+        SharedCheckoutGuardMode::Off | SharedCheckoutGuardMode::Ask => SharedCheckoutGuardMode::Ask,
+    }
+}
+
 /// A setting that is one plain field: locked to exactly the policy's value.
 macro_rules! field {
-    ($path:literal, $label:literal, $validate:ident, $($field:ident).+) => {
+    ($path:literal, $label:literal, $validate:ident, $($field:ident).+, $when_unknown:expr) => {
         Lockable {
             path: $path,
             label: $label,
@@ -161,6 +171,7 @@ macro_rules! field {
             },
             unchanged: |current, next| current.$($field).+ == next.$($field).+,
             restore: |next, own, _| next.$($field).+ = own.$($field).+,
+            when_unknown: $when_unknown,
         }
     };
 }
@@ -171,23 +182,61 @@ fn locked_ids(value: &Value) -> Vec<String> {
 
 /// Every setting a policy can lock.
 pub static LOCKABLE: &[Lockable] = &[
-    field!("mcp.devmap", "MCP DevMap tools", is_off, mcp.devmap),
-    field!("mcp.tasks", "MCP task tools", is_bool, mcp.tasks),
-    field!("mcp.terminal", "MCP terminal tools", is_bool, mcp.terminal),
+    field!(
+        "mcp.devmap",
+        "MCP DevMap tools",
+        is_off,
+        mcp.devmap,
+        |cfg, own| cfg.mcp.devmap &= own.mcp.devmap
+    ),
+    field!(
+        "mcp.tasks",
+        "MCP task tools",
+        is_bool,
+        mcp.tasks,
+        |cfg, own| cfg.mcp.tasks &= own.mcp.tasks
+    ),
+    field!(
+        "mcp.terminal",
+        "MCP terminal tools",
+        is_bool,
+        mcp.terminal,
+        |cfg, own| cfg.mcp.terminal &= own.mcp.terminal
+    ),
     field!(
         "mcp.worktrees",
         "MCP worktree tools",
         is_bool,
-        mcp.worktrees
+        mcp.worktrees,
+        |cfg, own| cfg.mcp.worktrees &= own.mcp.worktrees
     ),
-    field!("mcp.insights", "MCP insights tools", is_bool, mcp.insights),
-    field!("mcp.browser", "MCP browser tools", is_bool, mcp.browser),
-    field!("mcp.awake", "MCP Keep Awake tool", is_bool, mcp.awake),
+    field!(
+        "mcp.insights",
+        "MCP insights tools",
+        is_bool,
+        mcp.insights,
+        |cfg, own| cfg.mcp.insights &= own.mcp.insights
+    ),
+    field!(
+        "mcp.browser",
+        "MCP browser tools",
+        is_bool,
+        mcp.browser,
+        |cfg, own| cfg.mcp.browser &= own.mcp.browser
+    ),
+    field!(
+        "mcp.awake",
+        "MCP Keep Awake tool",
+        is_bool,
+        mcp.awake,
+        |cfg, _| cfg.mcp.awake = false
+    ),
     field!(
         "mcp.delegation",
         "Agents starting other threads",
         is_off,
-        mcp.delegation
+        mcp.delegation,
+        |cfg, _| cfg.mcp.delegation = false
     ),
     // A floor, not an exact list: the person can turn more features off.
     Lockable {
@@ -217,6 +266,7 @@ pub static LOCKABLE: &[Lockable] = &[
                 .disabled
                 .retain(|id| !locked.contains(id) || own.features.disabled.contains(id));
         },
+        when_unknown: |cfg, own| cfg.features = own.features.clone(),
     },
     // Repository overrides would undo the lock, so none is in force under it.
     Lockable {
@@ -234,42 +284,51 @@ pub static LOCKABLE: &[Lockable] = &[
                 && current.review_gate.repositories == next.review_gate.repositories
         },
         restore: |next, own, _| next.review_gate = own.review_gate.clone(),
+        when_unknown: |cfg, own| cfg.review_gate = own.review_gate.clone(),
     },
     field!(
         "browser.local_only",
         "Browser sessions limited to this machine",
         is_bool,
-        browser.local_only
+        browser.local_only,
+        |cfg, _| cfg.browser.local_only = true
     ),
     field!(
         "shared_checkout_guard",
         "Same-file guard in a shared checkout",
         is_guard_mode,
-        shared_checkout_guard
+        shared_checkout_guard,
+        |cfg, own| cfg.shared_checkout_guard = stricter_guard_mode(own.shared_checkout_guard)
     ),
     field!(
         "cross_worktree_claim_guard",
         "Same-file guard across worktrees",
         is_guard_mode,
-        cross_worktree_claim_guard
+        cross_worktree_claim_guard,
+        |cfg, own| {
+            cfg.cross_worktree_claim_guard = stricter_guard_mode(own.cross_worktree_claim_guard);
+        }
     ),
     field!(
         "cursor_command_gate",
         "Command check in Cursor",
         is_bool,
-        cursor_command_gate
+        cursor_command_gate,
+        |cfg, _| cfg.cursor_command_gate = true
     ),
     field!(
         "launch_guard",
         "Checks of races, campaigns and Codex threads against other agents' work",
         is_bool,
-        launch_guard
+        launch_guard,
+        |cfg, _| cfg.launch_guard = true
     ),
     field!(
         "manvi_pr_review",
         "Pull request reviews by Manvi",
         is_sending_off,
-        manvi_pr_review
+        manvi_pr_review,
+        |cfg, _| cfg.manvi_pr_review = false
     ),
     // The file has one entry for each repository it is on in, so `false` in a
     // policy is "in none".
@@ -280,6 +339,7 @@ pub static LOCKABLE: &[Lockable] = &[
         apply: |cfg, _| cfg.ai_review_ended_runs.clear(),
         unchanged: |current, next| current.ai_review_ended_runs == next.ai_review_ended_runs,
         restore: |next, own, _| next.ai_review_ended_runs = own.ai_review_ended_runs.clone(),
+        when_unknown: |cfg, _| cfg.ai_review_ended_runs.clear(),
     },
     Lockable {
         path: "agent_starts.hold_to_caller",
@@ -299,6 +359,13 @@ pub static LOCKABLE: &[Lockable] = &[
             } else {
                 next.agent_starts.hold_to_caller = own.agent_starts.hold_to_caller;
             }
+        },
+        when_unknown: |cfg, own| {
+            let limits = cfg.agent_starts.is_limited();
+            let mut starts = own.agent_starts.readable();
+            starts.hold_to_caller = true;
+            starts.limits |= limits;
+            cfg.agent_starts = starts;
         },
     },
     Lockable {
@@ -320,48 +387,65 @@ pub static LOCKABLE: &[Lockable] = &[
                 next.agent_starts.limits = own.agent_starts.limits;
             }
         },
+        when_unknown: |cfg, own| {
+            let hold_to_caller = cfg.agent_starts.holds_to_caller();
+            let mut starts = own.agent_starts.readable();
+            starts.hold_to_caller |= hold_to_caller;
+            starts.limits = true;
+            cfg.agent_starts = starts;
+        },
     },
     field!(
         "commit_trailers.assisted_by",
         "Assisted-by commit trailers",
         is_bool,
-        commit_trailers.assisted_by
+        commit_trailers.assisted_by,
+        |cfg, _| cfg.commit_trailers.assisted_by = false
     ),
     field!(
         "lappi.ask_on_ambiguous_commit_type",
         "Ask Lappi on ambiguous commit types",
         is_bool,
-        lappi.ask_on_ambiguous_commit_type
+        lappi.ask_on_ambiguous_commit_type,
+        |cfg, _| cfg.lappi.ask_on_ambiguous_commit_type = false
     ),
     field!(
         "lappi.ask_on_pr_triage",
         "Ask Lappi on PR triage",
         is_bool,
-        lappi.ask_on_pr_triage
+        lappi.ask_on_pr_triage,
+        |cfg, _| cfg.lappi.ask_on_pr_triage = false
     ),
     field!(
         "lappi.record_caller_data",
         "Record Lappi caller data",
         is_off,
-        lappi.record_caller_data
+        lappi.record_caller_data,
+        |cfg, _| cfg.lappi.record_caller_data = false
     ),
     field!(
         "turn_checkpoints.enabled",
         "Turn checkpoints",
         is_bool,
-        turn_checkpoints.enabled
+        turn_checkpoints.enabled,
+        |cfg, own| cfg.turn_checkpoints = own.turn_checkpoints.clone()
     ),
     field!(
         "land_queue.post_land_restack",
         "Restacking after a landing",
         is_restack_ceiling,
-        land_queue.post_land_restack
+        land_queue.post_land_restack,
+        |cfg, own| {
+            cfg.land_queue.post_land_restack =
+                PostLandRestackMode::Suggest.min(own.land_queue.post_land_restack);
+        }
     ),
     field!(
         "land_queue.auto_resolve_conflicts",
         "Settling conflicts by rule",
         is_settling_off,
-        land_queue.auto_resolve_conflicts
+        land_queue.auto_resolve_conflicts,
+        |cfg, _| cfg.land_queue.auto_resolve_conflicts = false
     ),
 ];
 
@@ -478,6 +562,15 @@ impl ActiveLocks {
         for (lockable, value) in &self.locks {
             (lockable.apply)(cfg, value);
         }
+    }
+
+    /// Hardens every lockable setting to its fail-closed fallback (never looser
+    /// than `own`) and then puts any valid locks that could be read in force.
+    pub(crate) fn apply_unknown(&self, cfg: &mut ToolConfig, own: &ToolConfig) {
+        for lockable in LOCKABLE {
+            (lockable.when_unknown)(cfg, own);
+        }
+        self.apply(cfg);
     }
 
     /// Why an edit from `current` (the config in force) to `next` is refused.

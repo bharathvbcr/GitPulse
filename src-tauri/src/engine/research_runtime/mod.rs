@@ -652,6 +652,161 @@ pub fn on_campaign_node_started(sup: &mut CampaignDagSupervisor, node_id: &str, 
     }
 }
 
+#[cfg(feature = "research-watchdog")]
+fn sync_campaign_node_telemetry_for(
+    sup: &mut CampaignDagSupervisor,
+    node_id: &str,
+    node_branch: Option<&str>,
+    bus_lanes: &BTreeMap<String, crate::engine::research_watchdog::LaneWatchdogTelemetry>,
+    now_ms: u64,
+) {
+    use crate::engine::research_watchdog::DEFAULT_HASH_WINDOW_SIZE;
+
+    let matching: Vec<&crate::engine::research_watchdog::LaneWatchdogTelemetry> = bus_lanes
+        .iter()
+        .filter(|(agent_id, tel)| {
+            agent_id.as_str() == node_id
+                || node_branch.is_some_and(|b| tel.branch.as_deref() == Some(b))
+        })
+        .map(|(_, tel)| tel)
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+
+    let mut max_hb = 0u64;
+    let mut target_retries = 0u32;
+    let mut newest_retry_hb = 0u64;
+    for tel in &matching {
+        max_hb = max_hb.max(tel.last_heartbeat_ms);
+        if tel.last_heartbeat_ms >= newest_retry_hb {
+            newest_retry_hb = tel.last_heartbeat_ms;
+            target_retries = tel.consecutive_retries;
+        }
+    }
+
+    let current_retries = sup
+        .watchdog_telemetry
+        .get(node_id)
+        .map_or(0, |t| t.consecutive_retries);
+    let retry_ts = max_hb.max(now_ms);
+    if target_retries < current_retries {
+        let _ = sup.record_node_retry(node_id, false, retry_ts);
+        for _ in 0..target_retries {
+            let _ = sup.record_node_retry(node_id, true, retry_ts);
+        }
+    } else if target_retries > current_retries {
+        for _ in current_retries..target_retries {
+            let _ = sup.record_node_retry(node_id, true, retry_ts);
+        }
+    }
+
+    for tel in &matching {
+        for (path, samples) in &tel.file_hash_history {
+            let existing_last_ts = sup
+                .watchdog_telemetry
+                .get(node_id)
+                .and_then(|t| t.file_hash_history.get(path))
+                .and_then(|hist| hist.back())
+                .map(|s| s.observed_at_ms);
+            for sample in samples {
+                if existing_last_ts.is_none_or(|last| sample.observed_at_ms > last) {
+                    let _ = sup.record_node_file_edit(
+                        node_id,
+                        path,
+                        &sample.sha256,
+                        sample.observed_at_ms,
+                        DEFAULT_HASH_WINDOW_SIZE,
+                    );
+                }
+            }
+        }
+        for path in &tel.touched_files {
+            if !tel.file_hash_history.contains_key(path) {
+                let already_tracked = sup
+                    .watchdog_telemetry
+                    .get(node_id)
+                    .is_some_and(|t| t.touched_files.contains(path));
+                if !already_tracked {
+                    let _ = sup.record_node_file_edit(
+                        node_id,
+                        path,
+                        "",
+                        tel.last_heartbeat_ms.max(now_ms),
+                        DEFAULT_HASH_WINDOW_SIZE,
+                    );
+                }
+            }
+        }
+    }
+
+    if max_hb > 0 {
+        let _ = sup.record_node_heartbeat(node_id, max_hb);
+    }
+}
+
+#[cfg(feature = "research-watchdog")]
+fn sync_campaign_node_telemetry_from_bus(sup: &mut CampaignDagSupervisor, now_ms: u64) {
+    let Ok(bus_lanes) =
+        crate::engine::agent_bus::watchdog::read_merged_telemetry(&sup.dag.repo_path)
+    else {
+        return;
+    };
+    if bus_lanes.is_empty() {
+        return;
+    }
+    let running_nodes: Vec<(String, Option<String>)> = sup
+        .dag
+        .nodes
+        .iter()
+        .filter(|n| n.status == crate::campaigns::dag::NodeStatus::Running)
+        .map(|n| (n.id.clone(), n.branch.clone()))
+        .collect();
+    for (node_id, branch) in running_nodes {
+        sync_campaign_node_telemetry_for(sup, &node_id, branch.as_deref(), &bus_lanes, now_ms);
+    }
+}
+
+/// Hook invoked by `CampaignRunner` when a running node completes or fails.
+///
+/// Double-gated behind `research-watchdog` + `WAYLODE_RESEARCH_WATCHDOG=1`.
+/// Bridges per-lane file edits from the agent bus into `CampaignDagSupervisor`
+/// and records the node's retry outcome before completion.
+#[inline]
+pub fn on_campaign_node_outcome(
+    sup: &mut CampaignDagSupervisor,
+    node_id: &str,
+    passed: bool,
+    now_ms: u64,
+) {
+    #[cfg(feature = "research-watchdog")]
+    {
+        if !is_watchdog_active() {
+            return;
+        }
+        let branch = sup
+            .dag
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .and_then(|n| n.branch.clone());
+        if let Ok(bus_lanes) =
+            crate::engine::agent_bus::watchdog::read_merged_telemetry(&sup.dag.repo_path)
+        {
+            sync_campaign_node_telemetry_for(sup, node_id, branch.as_deref(), &bus_lanes, now_ms);
+        }
+        let _ = sup.record_node_retry(node_id, !passed, now_ms);
+        let _ = sup.sweep_watchdog(
+            now_ms,
+            &crate::engine::research_watchdog::WatchdogConfig::default(),
+        );
+    }
+    #[cfg(not(feature = "research-watchdog"))]
+    {
+        let _ = (sup, node_id, passed, now_ms);
+    }
+}
+
 /// Hook invoked from campaign lifecycle commands (`campaigns/commands.rs`) to run
 /// a deterministic Study `008` watchdog sweep on persisted campaign supervisors.
 #[inline]
@@ -663,6 +818,7 @@ pub fn on_campaign_supervisor_tick(sup: &mut CampaignDagSupervisor, now_ms: u64)
         }
         let started = std::time::Instant::now();
         let repo_path = Path::new(&sup.dag.repo_path).to_path_buf();
+        sync_campaign_node_telemetry_from_bus(sup, now_ms);
         let mut detail = BTreeMap::new();
         detail.insert("campaign_id".to_string(), serde_json::json!(sup.dag.id));
         match sup.sweep_watchdog(

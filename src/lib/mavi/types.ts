@@ -48,6 +48,7 @@ export interface MaviSummary {
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
+  readonly effort: string | null;
   readonly phase: MaviPhase;
   readonly conversation_id: string | null;
   readonly pending: number;
@@ -74,6 +75,8 @@ export interface MaviSummary {
   readonly resume?: MaviResume;
   /** Runtime capabilities advertised by this thread's backend. */
   readonly capabilities?: MaviCapabilities;
+  /** True when pre-execution command gating could not be attached (e.g., SSH or failed shim injection). */
+  readonly commands_unchecked?: boolean;
 }
 
 /** `MaviResume` in usage_limit.rs. */
@@ -204,11 +207,28 @@ export interface MaviMcpWorkspaceServer {
   readonly transport: string;
 }
 
+/** One imported MCP server saved from another tool (`mavi/mcp.rs`). */
+export interface MaviImportedMcpServer {
+  readonly name: string;
+  readonly source: string;
+  /** `stdio` or `http`. The command stays in the host: it may hold a secret. */
+  readonly transport: string;
+  readonly enabled: boolean;
+}
+
+/** Control actions supported by `cmd_mavi_mcp_action`. */
+export type MaviMcpAction =
+  | "reconnect"
+  | "reload_plugins"
+  | "enable_imported"
+  | "disable_imported";
+
 /** What the MCP panel shows beside the agent's own report (`cmd_mavi_mcp_context`). */
 export interface MaviMcpContext {
   /** Whether reconnecting and reloading are turned on; the host checks again. */
   readonly actionsAllowed: boolean;
   readonly workspaceServers: MaviMcpWorkspaceServer[];
+  readonly importedServers?: MaviImportedMcpServer[];
 }
 
 /** Outcome of `cmd_mavi_mcp_action`. */

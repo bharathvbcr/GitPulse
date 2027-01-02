@@ -1198,6 +1198,47 @@ function persist(prefs: InterfacePrefs): boolean {
  */
 export const INTERFACE_PERSIST_DELAY_MS = 250;
 
+const USER_LIBRARY_FIELDS: ReadonlySet<keyof InterfacePrefs> = new Set([
+  "savedThemes",
+  "taskBoards",
+  "savedProfiles",
+]);
+
+const APPEARANCE_RESET_FIELDS: ReadonlyArray<keyof InterfacePrefs> = [
+  ...(Object.keys(APPEARANCE_DEFAULTS) as (keyof AppearancePrefs)[]).filter(
+    (key): key is Exclude<keyof AppearancePrefs, "savedThemes"> => key !== "savedThemes",
+  ),
+  "nativeGlass",
+  "highRefresh",
+];
+
+function clonePrefValue<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => clonePrefValue(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = clonePrefValue(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+/** Captures a deep-cloned snapshot of resettable fields so an Undo toast can restore them without touching user libraries. */
+function capturePrefsSnapshot(
+  prefs: InterfacePrefs,
+  fields: ReadonlyArray<keyof InterfacePrefs>,
+): Partial<InterfacePrefs> {
+  const snapshot: Partial<InterfacePrefs> = {};
+  for (const field of fields) {
+    if (USER_LIBRARY_FIELDS.has(field)) continue;
+    (snapshot as Record<string, unknown>)[field as string] = clonePrefValue(prefs[field]);
+  }
+  return snapshot;
+}
+
 function createInterfaceStore() {
   let current = readPrefs();
   setSignalledAsksForReader(current.bellAsksForReader);
@@ -1294,15 +1335,19 @@ function createInterfaceStore() {
     /**
      * Puts every Appearance preference back without touching the rest. The
      * reader's saved themes are a library, not a setting, so they stay.
+     * Returns a snapshot of the prior appearance values so callers can offer Undo.
      */
-    resetAppearance: () =>
+    resetAppearance: (): Partial<InterfacePrefs> => {
+      const snapshot = capturePrefsSnapshot(current, APPEARANCE_RESET_FIELDS);
       patch((prefs) => ({
         ...APPEARANCE_DEFAULTS,
         savedThemes: prefs.savedThemes,
         accent: DEFAULT_ACCENT,
         nativeGlass: false,
         highRefresh: false,
-      })),
+      }));
+      return snapshot;
+    },
     setBackdrop: (backdrop: BackdropId) => patch({ backdrop }),
     /** 0.1..1; held to the range, so a stray value can only fade, never brighten. */
     setWallpaperIntensity: (intensity: number) =>
@@ -1609,16 +1654,23 @@ function createInterfaceStore() {
         activeProfileId: prefs.activeProfileId === id ? null : prefs.activeProfileId,
       })),
     applySettingsPatch: (partial: Partial<InterfacePrefs>) => patch(partial),
-    /** Resets only the keys belonging to a Settings section without touching user libraries. */
-    resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>) =>
+    /**
+     * Resets only the keys belonging to a Settings section without touching user libraries.
+     * Returns a snapshot of the prior field values so callers can offer Undo.
+     */
+    resetSection: (fields: ReadonlyArray<keyof InterfacePrefs>): Partial<InterfacePrefs> => {
+      const snapshot = capturePrefsSnapshot(current, fields);
       patch(() => {
         const defaults = freshDefaults();
         const next: Partial<InterfacePrefs> = {};
         for (const field of fields) {
+          if (USER_LIBRARY_FIELDS.has(field)) continue;
           (next as Record<string, unknown>)[field as string] = defaults[field];
         }
         return next;
-      }),
+      });
+      return snapshot;
+    },
     /** User-facing "Restore defaults" in Settings: preserves saved themes, task boards, and profiles. */
     restoreUserDefaults: () => {
       const defaults = freshDefaults();

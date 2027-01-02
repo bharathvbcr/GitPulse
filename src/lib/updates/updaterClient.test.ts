@@ -22,10 +22,12 @@ import {
   getUpdaterReadiness,
   onUpdaterStatusChanged,
   resetUpdaterStateForTests,
+  resolveActiveUpdateChannel,
   rollbackLastUpdateSwap,
   setUpdaterChannel,
   stageVerifiedUpdate,
   updaterStatusEvent,
+  type UpdaterChannelStatus,
   type UpdaterStatusEvent,
 } from "./updaterClient";
 
@@ -114,5 +116,28 @@ describe("updaterClient", () => {
 
     unlisten();
     expect(unlistenSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves active channel from canonical Rust UpdaterChannelStatus before falling back to local preference", () => {
+    const baseStatus: UpdaterChannelStatus = {
+      current_version: "0.2.0-beta.2",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "linux_headless_suite",
+      self_swap_supported: true,
+      rollback_available: true,
+      rollback_version: "0.2.0-beta.1",
+    };
+
+    expect(resolveActiveUpdateChannel(baseStatus, true)).toBe("stable");
+    expect(resolveActiveUpdateChannel({ ...baseStatus, channel: "oss-beta" }, false)).toBe("beta");
+    expect(resolveActiveUpdateChannel({ ...baseStatus, channel: "labs-beta" }, false)).toBe("beta");
+    expect(resolveActiveUpdateChannel(null, false)).toBe("stable");
+    expect(resolveActiveUpdateChannel(null, true)).toBe("beta");
+    expect(resolveActiveUpdateChannel(undefined)).toBe("stable");
+    expect(baseStatus.rollback_available).toBe(true);
+    expect(baseStatus.rollback_version).toBe("0.2.0-beta.1");
   });
 });

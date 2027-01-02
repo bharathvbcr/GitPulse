@@ -305,7 +305,8 @@
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailure, failureLine } from "../ui/copy/describeFailure";
+  import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "../dom/virtualWindow";
   import {
     composerDraftStore,
     confirmDiscardDraft,
@@ -1042,6 +1043,250 @@
 
   const currentSection = $derived(sectionAt(outline, topLineIndex));
   const currentHunk = $derived(hunkAt(currentSection, topLineIndex));
+
+  // --- ARIA grid roving tabindex & live staging announcements --------------
+
+  let activeRowIndex = $state(0);
+  let activeControlKey = $state<string | null>(null);
+  let stagingAnnouncement = $state("");
+
+  function announceStaging(message: string): void {
+    if (stagingAnnouncement === message) {
+      stagingAnnouncement = "";
+      queueMicrotask(() => {
+        stagingAnnouncement = message;
+      });
+    } else {
+      stagingAnnouncement = message;
+    }
+  }
+
+  const effectiveActiveRow = $derived(
+    renderedRowCount > 0 ? Math.min(Math.max(0, activeRowIndex), renderedRowCount - 1) : 0,
+  );
+
+  const tabStopRow = $derived.by(() => {
+    if (renderedRowCount <= 0) return -1;
+    if (wrapping) return effectiveActiveRow;
+    const clamped = clampScrollTop(activeScroll, renderedRowCount, ROW_HEIGHT, viewportHeight);
+    const w = ensureNonEmptyWindow(
+      computeWindow(clamped, viewportHeight, renderedRowCount, ROW_HEIGHT, OVERSCAN),
+      renderedRowCount,
+      ROW_HEIGHT,
+      viewportHeight,
+    );
+    if (effectiveActiveRow >= w.start && effectiveActiveRow < w.end) return effectiveActiveRow;
+    const firstVisible = Math.min(renderedRowCount - 1, Math.max(0, Math.floor(clamped / ROW_HEIGHT)));
+    return firstVisible >= w.start && firstVisible < w.end ? firstVisible : w.start;
+  });
+
+  const diffGridLabel = $derived(
+    currentFilePath ? `Diff for ${currentFilePath}` : "Diff lines",
+  );
+
+  function hunkRangeLabel(headerContent: string): string {
+    const match = headerContent.match(/@@\s+([^@]+?)\s+@@/);
+    return match ? match[1].trim() : headerContent.trim();
+  }
+
+  function lineIdentityLabel(line: AnnotatedDiffLine | null | undefined, side?: "old" | "new"): string {
+    if (!line) return "line";
+    if (line.type === "add") {
+      return line.newNo != null ? `added line ${line.newNo}` : "added line";
+    }
+    if (line.type === "del") {
+      return line.oldNo != null ? `removed line ${line.oldNo}` : "removed line";
+    }
+    const num = (side === "old" ? line.oldNo : line.newNo) ?? line.newNo ?? line.oldNo;
+    return num != null ? `context line ${num}` : "context line";
+  }
+
+  function hasEnabledHeaderControl(line: AnnotatedDiffLine, lineIndex: number, key: string): boolean {
+    if (line.type === "hdr" && line.content.startsWith("@@")) {
+      const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(line);
+      if (key === "expand-above") {
+        return Boolean(canExpandContext && hunkMeta && hunkMeta.canExpandAbove > 0 && expandingHunkKey !== hunkMeta.key);
+      }
+      if (key === "expand-below") {
+        return Boolean(canExpandContext && hunkMeta && hunkMeta.canExpandBelow && expandingHunkKey !== hunkMeta.key);
+      }
+      if (key === "discard-hunk") {
+        return Boolean(isWorkingTreeFile && discardableId && !stagingBlocked);
+      }
+      if (key === "stage-hunk") {
+        return Boolean(isWorkingTreeFile && !stagingBlocked);
+      }
+      return false;
+    }
+    if (line.type === "meta" && line.content.startsWith("diff --git ")) {
+      return key === "viewed" && Boolean(sectionAt(outline, lineIndex)?.path);
+    }
+    return false;
+  }
+
+  function hasEnabledControl(rowIndex: number, key: string): boolean {
+    if (viewMode === "split") {
+      const row = splitRows[rowIndex];
+      if (!row) return false;
+      if (row.kind === "span") return hasEnabledHeaderControl(row.line, row.index, key);
+      if (key === "old-stage") {
+        return Boolean(isWorkingTreeFile && !whitespaceView && row.left && (row.left.type === "add" || row.left.type === "del") && row.leftIndex >= 0);
+      }
+      if (key === "old-comment") {
+        return Boolean(row.left && (row.left.type === "add" || row.left.type === "del" || row.left.type === "ctx") && row.leftIndex >= 0);
+      }
+      if (key === "new-stage") {
+        return Boolean(isWorkingTreeFile && !whitespaceView && row.right && (row.right.type === "add" || row.right.type === "del") && row.rightIndex >= 0);
+      }
+      if (key === "new-comment") {
+        return Boolean(row.right && (row.right.type === "add" || row.right.type === "del" || row.right.type === "ctx") && row.rightIndex >= 0);
+      }
+      return false;
+    }
+    const line = lines[rowIndex];
+    if (!line) return false;
+    if (key === "stage") {
+      return Boolean(isWorkingTreeFile && !whitespaceView && (line.type === "add" || line.type === "del"));
+    }
+    if (key === "comment") {
+      return line.type === "add" || line.type === "del" || line.type === "ctx";
+    }
+    return hasEnabledHeaderControl(line, rowIndex, key);
+  }
+
+  function effectiveRowControl(rowIndex: number): string | null {
+    if (rowIndex !== tabStopRow || !activeControlKey) return null;
+    return hasEnabledControl(rowIndex, activeControlKey) ? activeControlKey : null;
+  }
+
+  function rowTabIndex(rowIndex: number): 0 | -1 {
+    return rowIndex === tabStopRow && effectiveRowControl(rowIndex) === null ? 0 : -1;
+  }
+
+  function controlTabIndex(rowIndex: number, key: string): 0 | -1 {
+    return rowIndex === tabStopRow && effectiveRowControl(rowIndex) === key ? 0 : -1;
+  }
+
+  function ensureRowVisible(rowIndex: number): void {
+    if (wrapping || renderedRowCount <= 0) return;
+    const rowTop = rowIndex * ROW_HEIGHT;
+    const rowBottom = rowTop + ROW_HEIGHT;
+    const maxScroll = Math.max(0, renderedRowCount * ROW_HEIGHT - viewportHeight);
+    if (rowTop < activeScroll) {
+      setScroll(Math.min(rowTop, maxScroll));
+    } else if (viewportHeight > 0 && rowBottom > activeScroll + viewportHeight) {
+      setScroll(Math.min(Math.max(0, rowBottom - viewportHeight), maxScroll));
+    }
+  }
+
+  async function focusGridTarget(targetRow: number, controlKey: string | null = null): Promise<void> {
+    if (renderedRowCount <= 0) return;
+    const clamped = Math.min(Math.max(0, targetRow), renderedRowCount - 1);
+    activeRowIndex = clamped;
+    activeControlKey = controlKey;
+    ensureRowVisible(clamped);
+    await tick();
+    const rowEl = bodyEl?.querySelector<HTMLElement>(`[data-diff-row-index="${clamped}"]`);
+    if (!rowEl) return;
+    if (wrapping) {
+      rowEl.scrollIntoView({ block: "nearest" });
+    }
+    if (controlKey) {
+      const container = rowEl.querySelector<HTMLElement>(`[data-diff-cell-control="${controlKey}"]`);
+      const target =
+        container && (container.matches("button, input") ? container : container.querySelector<HTMLElement>("button, input"));
+      if (target && !target.hasAttribute("disabled")) {
+        target.focus({ preventScroll: true });
+        return;
+      }
+    }
+    rowEl.focus({ preventScroll: true });
+  }
+
+  function onRowFocusIn(rowIndex: number, event: FocusEvent): void {
+    activeRowIndex = rowIndex;
+    const target = event.target as HTMLElement | null;
+    const controlEl = target?.closest?.<HTMLElement>("[data-diff-cell-control]");
+    activeControlKey = controlEl?.dataset.diffCellControl ?? null;
+  }
+
+  function enabledRowControlKeys(rowEl: HTMLElement): string[] {
+    const keys: string[] = [];
+    for (const node of rowEl.querySelectorAll<HTMLElement>("[data-diff-cell-control]")) {
+      const key = node.dataset.diffCellControl;
+      if (!key) continue;
+      const focusable = node.matches("button, input") ? node : node.querySelector<HTMLElement>("button, input");
+      if (focusable && !focusable.hasAttribute("disabled")) {
+        keys.push(key);
+      }
+    }
+    return keys;
+  }
+
+  function onRowKeydown(rowIndex: number, event: KeyboardEvent): void {
+    if (event.metaKey || event.altKey) return;
+    if (event.ctrlKey && event.key !== "Home" && event.key !== "End") return;
+    const rowEl = event.currentTarget as HTMLElement | null;
+    if (!rowEl) return;
+
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      void focusGridTarget(rowIndex + 1, null);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      void focusGridTarget(rowIndex - 1, null);
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      if (!event.ctrlKey && effectiveRowControl(rowIndex) !== null) {
+        void focusGridTarget(rowIndex, null);
+      } else {
+        void focusGridTarget(0, null);
+      }
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      if (!event.ctrlKey && effectiveRowControl(rowIndex) !== null) {
+        const keys = enabledRowControlKeys(rowEl);
+        const lastKey = keys.at(-1) ?? null;
+        void focusGridTarget(rowIndex, lastKey);
+      } else {
+        void focusGridTarget(renderedRowCount - 1, null);
+      }
+      return;
+    }
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      const stops: (string | null)[] = [null, ...enabledRowControlKeys(rowEl)];
+      const currentKey = effectiveRowControl(rowIndex);
+      const currentPos = Math.max(0, stops.indexOf(currentKey));
+      const nextPos =
+        event.key === "ArrowRight"
+          ? Math.min(stops.length - 1, currentPos + 1)
+          : Math.max(0, currentPos - 1);
+      void focusGridTarget(rowIndex, stops[nextPos] ?? null);
+      return;
+    }
+    if (event.key === " " && event.target === rowEl) {
+      event.preventDefault();
+      if (!isWorkingTreeFile || whitespaceView) return;
+      if (viewMode === "split") {
+        const splitItem = splitRows[rowIndex];
+        if (splitItem?.kind === "code") {
+          const leftOk = splitItem.leftIndex >= 0 && lineSelectable(splitItem.leftIndex);
+          const rightOk = splitItem.rightIndex >= 0 && lineSelectable(splitItem.rightIndex);
+          if (leftOk) toggleLine(splitItem.leftIndex);
+          if (rightOk && splitItem.rightIndex !== splitItem.leftIndex) toggleLine(splitItem.rightIndex);
+        }
+      } else if (lineSelectable(rowIndex)) {
+        toggleLine(rowIndex);
+      }
+    }
+  }
 
   /**
    * Symbol labels for the current single-file diff, from `symbols_for_file`.
@@ -1992,16 +2237,40 @@
         if (!prevFile) return false;
         openRailEntry(prevFile);
         return true;
-      case "diff.stage_line":
+      case "diff.stage_line": {
         if (!isWorkingTreeFile || isStaged || stagingBlocked) return false;
-        if (selectedLines.size > 0) void stageSelected(true);
-        else if (currentHunk) void stageHunk(currentHunk.index);
+        if (selectedLines.size > 0) {
+          void stageSelected(true);
+        } else {
+          const activeLineIdx =
+            viewMode === "split" ? lineForSplitRow(splitModel, effectiveActiveRow) : effectiveActiveRow;
+          const activeInGrid =
+            typeof document !== "undefined" &&
+            document.activeElement instanceof Node &&
+            bodyEl?.contains(document.activeElement) === true;
+          const targetHunk =
+            (activeInGrid ? hunkAt(sectionAt(outline, activeLineIdx), activeLineIdx) : null) ?? currentHunk;
+          if (targetHunk) void stageHunk(targetHunk.index);
+        }
         return true;
-      case "diff.unstage_line":
+      }
+      case "diff.unstage_line": {
         if (!isWorkingTreeFile || !isStaged || stagingBlocked) return false;
-        if (selectedLines.size > 0) void stageSelected(false);
-        else if (currentHunk) void stageHunk(currentHunk.index);
+        if (selectedLines.size > 0) {
+          void stageSelected(false);
+        } else {
+          const activeLineIdx =
+            viewMode === "split" ? lineForSplitRow(splitModel, effectiveActiveRow) : effectiveActiveRow;
+          const activeInGrid =
+            typeof document !== "undefined" &&
+            document.activeElement instanceof Node &&
+            bodyEl?.contains(document.activeElement) === true;
+          const targetHunk =
+            (activeInGrid ? hunkAt(sectionAt(outline, activeLineIdx), activeLineIdx) : null) ?? currentHunk;
+          if (targetHunk) void stageHunk(targetHunk.index);
+        }
         return true;
+      }
       case "git.stage_file":
         if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
         if (isStaged || stagingBlocked) return true;
@@ -2072,6 +2341,29 @@
     const inPane = target instanceof Node && rootEl?.contains(target) === true;
     const onControl =
       target?.closest?.('button, a, input, textarea, select, [role="button"], [contenteditable="true"]') != null;
+    const onStageBox = target?.closest?.("[data-diff-stage-box]") != null;
+
+    // Allow diff line staging/unstaging shortcuts (s / u) directly from stageBox buttons.
+    if (
+      onStageBox &&
+      !typing &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      isSurfaceShortcutEligible(rootEl, target) &&
+      inPane
+    ) {
+      const stageHit = keymapStore.resolve(event, "diff", macos);
+      if (
+        stageHit?.kind === "action" &&
+        (stageHit.action === "diff.stage_line" || stageHit.action === "diff.unstage_line")
+      ) {
+        if (runDiffKeyAction(stageHit.action)) {
+          event.preventDefault();
+          return;
+        }
+      }
+    }
 
     // Diff search and match-stepping actions (allowed while typing when focused in diff).
     const diffInputHit = keymapStore.resolve(event, "diff", macos);
@@ -2398,9 +2690,15 @@
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged, shownIndexId(lines, !isStaged));
-    if (!outcome.ok) return;
+    const staging = !isStaged;
+    const outcome = await repoStore.stageSelectivePatch(patch, staging, shownIndexId(lines, staging));
+    const failurePrefix = staging ? "Couldn't stage the hunk" : "Couldn't unstage the hunk";
+    if (!reportFailure(outcome, failurePrefix)) {
+      announceStaging(failureLine(failurePrefix, outcome.error));
+      return;
+    }
     selectedLines = new Set();
+    announceStaging(staging ? "Staged hunk" : "Unstaged hunk");
   }
 
   /** How long the Undo of a discard is offered: longer than for work Git still names. */
@@ -2467,11 +2765,18 @@
 
   async function stageSelected(isStaging: boolean) {
     if (stagingBlocked || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
+    const count = selectedLines.size;
     const patch = buildFilePatchFromLines(lines, $repoStore.selectedFilePath, selectedLines);
     if (!patch) return;
     const outcome = await repoStore.stageSelectivePatch(patch, isStaging, shownIndexId(lines, isStaging));
-    if (!outcome.ok) return;
+    const what = `${count} line${count === 1 ? "" : "s"}`;
+    const failurePrefix = isStaging ? `Couldn't stage ${what}` : `Couldn't unstage ${what}`;
+    if (!reportFailure(outcome, failurePrefix)) {
+      announceStaging(failureLine(failurePrefix, outcome.error));
+      return;
+    }
     selectedLines = new Set();
+    announceStaging(isStaging ? `Staged ${what}` : `Unstaged ${what}`);
   }
 
   async function copyPatch(): Promise<void> {
@@ -2641,6 +2946,8 @@
       dragAnchor = null;
       unifiedScroll = 0;
       splitScroll = 0;
+      activeRowIndex = 0;
+      activeControlKey = null;
       forceWrapOverride = false;
       commentComposer = null;
       lfsShowRaw = false;
@@ -2684,7 +2991,11 @@
   function setViewMode(next: "unified" | "split"): void {
     if (next === viewMode) return;
     const anchor = topLineIndex;
+    const prevActiveLine =
+      viewMode === "split" ? lineForSplitRow(splitModel, effectiveActiveRow) : effectiveActiveRow;
     viewMode = next;
+    activeRowIndex = next === "split" ? splitRowForLine(splitModel, prevActiveLine) : prevActiveLine;
+    activeControlKey = null;
     const row = next === "split" ? splitRowForLine(splitModel, anchor) : anchor;
     const count = next === "split" ? splitRows.length : lines.length;
     const offset = Math.max(0, row * ROW_HEIGHT);
@@ -3947,8 +4258,24 @@
             overscan={OVERSCAN}
             contentWidth={!wrapping}
             bind:scrollTop={unifiedScroll}
+            listRole="grid"
+            listLabel={diffGridLabel}
+            ariaRowCount={lines.length + 1}
+            ariaColCount={5}
+            activeRowIndex={effectiveActiveRow}
             class="flex-1 min-h-0 font-mono"
           >
+            {#snippet header()}
+              <div role="rowgroup" class="sr-only select-none">
+                <div role="row" aria-rowindex={1}>
+                  <span role="columnheader" class="block">Actions</span>
+                  <span role="columnheader" class="block">Old line</span>
+                  <span role="columnheader" class="block">New line</span>
+                  <span role="columnheader" class="block">Change</span>
+                  <span role="columnheader" class="block">Code</span>
+                </div>
+              </div>
+            {/snippet}
             {#snippet row(_, index)}
               {@const line = unifiedRow(index)}
               {#if line}
@@ -3964,12 +4291,31 @@
             overscan={OVERSCAN}
             contentWidth={!wrapping}
             bind:scrollTop={splitScroll}
+            listRole="grid"
+            listLabel={diffGridLabel}
+            ariaRowCount={splitRows.length + 1}
+            ariaColCount={8}
+            activeRowIndex={effectiveActiveRow}
             class="flex-1 min-h-0 font-mono"
           >
+            {#snippet header()}
+              <div role="rowgroup" class="sr-only select-none">
+                <div role="row" aria-rowindex={1}>
+                  <span role="columnheader" class="block">Old actions</span>
+                  <span role="columnheader" class="block">Old line</span>
+                  <span role="columnheader" class="block">Old change</span>
+                  <span role="columnheader" class="block">Old code</span>
+                  <span role="columnheader" class="block">New actions</span>
+                  <span role="columnheader" class="block">New line</span>
+                  <span role="columnheader" class="block">New change</span>
+                  <span role="columnheader" class="block">New code</span>
+                </div>
+              </div>
+            {/snippet}
             {#snippet row(_, index)}
               {@const item = splitRow(index)}
               {#if item}
-                {@render splitLine(item)}
+                {@render splitLine(item, index)}
               {/if}
             {/snippet}
           </VirtualList>
@@ -4160,12 +4506,29 @@
     </div>
   {/if}
 
+  <div
+    class="sr-only select-none"
+    role="status"
+    aria-live="polite"
+    aria-atomic="true"
+    data-testid="diff-staging-status"
+  >
+    {stagingAnnouncement}
+  </div>
+
   <!-- Selection bar: only the action that applies to this side of the index. -->
   {#if selectedLines.size > 0 && (isWorkingTreeFile || !showingImage)}
     <div
+      role="toolbar"
+      aria-label="Selected diff lines"
       class="flex shrink-0 items-center justify-between bg-surface p-2.5 font-sans text-xs shadow-pop"
     >
-      <span class="font-mono text-meta text-textMuted">
+      <span
+        class="font-mono text-meta text-textMuted"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
         {selectedLines.size} line{selectedLines.size === 1 ? "" : "s"} selected
       </span>
       <div class="flex items-center gap-2">
@@ -4247,30 +4610,40 @@
   >
 {/snippet}
 
-{#snippet stageBox(index: number)}
+{#snippet stageBox(index: number, rowIndex: number, controlKey: string)}
+  {@const selected = selectedLines.has(index)}
+  {@const identity = lineIdentityLabel(lines[index])}
   <button
+    type="button"
     onclick={(e) => {
       e.stopPropagation();
       toggleLine(index);
     }}
     onpointerdown={(e) => e.stopPropagation()}
-    class="flex h-3.5 w-3.5 shrink-0 select-none items-center justify-center rounded border {selectedLines.has(
-      index,
-    )
+    class="flex h-3.5 w-3.5 shrink-0 select-none items-center justify-center rounded border {selected
       ? 'border-accent bg-accent text-onAccent'
       : 'border-edge hover:border-accent'}"
     disabled={whitespaceView}
+    data-diff-stage-box
+    data-diff-cell-control={controlKey}
+    tabindex={controlTabIndex(rowIndex, controlKey)}
+    aria-pressed={selected}
     title={whitespaceView
       ? stagingBlockedReason
-      : selectedLines.has(index)
-        ? "Deselect line"
-        : "Select line for patch staging"}
-    aria-label={selectedLines.has(index) ? "Deselect line" : "Select line for patch staging"}
+      : selected
+        ? `Deselect ${identity}`
+        : `Select ${identity} for patch staging`}
+    aria-label={selected
+      ? `Deselect ${identity} for patch staging`
+      : `Select ${identity} for patch staging`}
   ></button>
 {/snippet}
 
 {#snippet unifiedLine(line: AnnotatedDiffLine, index: number)}
   {@const selected = selectedLines.has(index)}
+  {@const signChar = line.type === "add" ? "+" : line.type === "del" ? "-" : " "}
+  {@const signLabel = line.type === "add" ? "added" : line.type === "del" ? "removed" : line.type === "ctx" ? "context" : ""}
+  {@const identity = lineIdentityLabel(line)}
   {@const tint =
     line.type === "add"
       ? "bg-ok/15"
@@ -4286,7 +4659,12 @@
       ? 'ring-1 ring-inset ring-accent/60'
       : ''} {line.type === 'add' ? 'hover:bg-ok/25' : line.type === 'del' ? 'hover:bg-danger/25' : 'hover:bg-surfaceHover/40'}"
     style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
-    role="presentation"
+    role="row"
+    aria-rowindex={index + 2}
+    data-diff-row-index={index}
+    tabindex={rowTabIndex(index)}
+    onfocusin={(e) => onRowFocusIn(index, e)}
+    onkeydown={(e) => onRowKeydown(index, e)}
     onpointerdown={(e) => onLinePointerDown(index, e)}
     onpointerenter={() => onLinePointerEnter(index)}
     onpointerup={onLinePointerUp}
@@ -4295,60 +4673,70 @@
          the line numbers with it. The outer span is opaque and the tint rides
          on top of it: a sticky layer with a 12%-alpha background lets the code
          scroll visibly underneath the numbers. -->
-    <span class="sticky left-0 flex shrink-0 self-stretch bg-background" style="z-index: {LAYERS.STICKY}">
-      <span class="flex select-none items-center gap-1 self-stretch px-2 {tint}">
-        {#if isWorkingTreeFile}
-          {#if line.type === "add" || line.type === "del"}
-            {@render stageBox(index)}
-          {:else}
-            <span class="w-3.5 shrink-0"></span>
-          {/if}
-        {/if}
-        {#if line.type === "add" || line.type === "del" || line.type === "ctx"}
-          {@const rowComments = lineCommentCount(index)}
-          <button
-            type="button"
-            onclick={(e) => {
-              e.stopPropagation();
-              void openCommentForLine(index);
-            }}
-            onpointerdown={(e) => e.stopPropagation()}
-            class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
-              ? 'bg-accent/20 text-accent opacity-100'
-              : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
-            data-testid="diff-line-comment-btn"
-            aria-label="Add review comment on line"
-            title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
-          >
-            {#if rowComments > 0}
-              <span class="font-mono text-micro leading-none">{rowComments}</span>
+    <span role="none" class="sticky left-0 flex shrink-0 self-stretch bg-background" style="z-index: {LAYERS.STICKY}">
+      <span role="none" class="flex select-none items-center gap-1 self-stretch px-2 {tint}">
+        <span role="gridcell" class="flex items-center gap-1">
+          {#if isWorkingTreeFile}
+            {#if line.type === "add" || line.type === "del"}
+              {@render stageBox(index, index, "stage")}
             {:else}
-              <MessageSquarePlus size={10} />
+              <span class="w-3.5 shrink-0"></span>
             {/if}
-          </button>
-        {/if}
+          {/if}
+          {#if line.type === "add" || line.type === "del" || line.type === "ctx"}
+            {@const rowComments = lineCommentCount(index)}
+            <button
+              type="button"
+              onclick={(e) => {
+                e.stopPropagation();
+                void openCommentForLine(index);
+              }}
+              onpointerdown={(e) => e.stopPropagation()}
+              class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
+                ? 'bg-accent/20 text-accent opacity-100'
+                : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
+              data-testid="diff-line-comment-btn"
+              data-diff-cell-control="comment"
+              tabindex={controlTabIndex(index, "comment")}
+              aria-label={rowComments > 0
+                ? `Add review comment on ${identity} (${rowComments} existing)`
+                : `Add review comment on ${identity}`}
+              title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : `Add review comment on ${identity}`}
+            >
+              {#if rowComments > 0}
+                <span class="font-mono text-micro leading-none">{rowComments}</span>
+              {:else}
+                <MessageSquarePlus size={10} />
+              {/if}
+            </button>
+          {/if}
+        </span>
         <span
+          role="gridcell"
           class="shrink-0 text-right text-micro tabular-nums text-faint"
           style="width: {gutterDigits}ch">{line.oldNo ?? ""}</span
         >
         <span
+          role="gridcell"
           class="shrink-0 text-right text-micro tabular-nums text-faint"
           style="width: {gutterDigits}ch">{line.newNo ?? ""}</span
         >
         <span
+          role="gridcell"
           class="w-2 shrink-0 text-center font-semibold {line.type === 'add'
             ? 'text-ok'
             : line.type === 'del'
               ? 'text-danger'
               : 'text-transparent'}"
-          >{line.type === "add" ? "+" : line.type === "del" ? "-" : " "}</span
+          ><span aria-hidden="true">{signChar}</span>{#if signLabel}<span class="sr-only select-none">{signLabel}</span>{/if}</span
         >
       </span>
     </span>
 
     {#if line.type === "hdr" && line.content.startsWith("@@")}
       {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(line)}
-      <span class="flex min-w-0 flex-1 items-center gap-2 pr-3 text-meta text-textMuted">
+      {@const hunkRange = hunkRangeLabel(line.content)}
+      <span role="gridcell" class="flex min-w-0 flex-1 items-center gap-2 pr-3 text-meta text-textMuted">
         <span class="truncate font-mono">{line.content}</span>
         {#if canExpandContext && hunkMeta}
           {#if hunkMeta.canExpandAbove > 0}
@@ -4357,7 +4745,9 @@
               onclick={() => void expandHunkContext(hunkMeta, "above")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
+              data-diff-cell-control="expand-above"
+              tabindex={controlTabIndex(index, "expand-above")}
+              aria-label={`Expand context above hunk ${hunkRange}`}
               title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
@@ -4372,7 +4762,9 @@
               onclick={() => void expandHunkContext(hunkMeta, "below")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
+              data-diff-cell-control="expand-below"
+              tabindex={controlTabIndex(index, "expand-below")}
+              aria-label={`Expand context below hunk ${hunkRange}`}
               title="Expand context lines below"
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
@@ -4390,6 +4782,9 @@
               disabled={stagingBlocked}
               title={stagingBlockedReason ?? "Take this hunk out of the file; you can undo it"}
               data-testid="diff-discard-hunk-btn"
+              data-diff-cell-control="discard-hunk"
+              tabindex={controlTabIndex(index, "discard-hunk")}
+              aria-label={`Discard hunk ${hunkRange}`}
               class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro text-danger"
               data-size="sm"
               data-variant="ghost"
@@ -4398,9 +4793,13 @@
             </button>
           {/if}
           <button
+            type="button"
             onclick={() => stageHunk(index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
+            data-diff-cell-control="stage-hunk"
+            tabindex={controlTabIndex(index, "stage-hunk")}
+            aria-label={`${isStaged ? "Unstage" : "Stage"} hunk ${hunkRange}`}
             class="gp-btn {discardableId ? '' : 'ml-auto'} shrink-0 px-2! font-sans text-micro" data-size="sm"
             data-variant="ghost"
           >
@@ -4410,7 +4809,7 @@
       </span>
     {:else if line.type === "meta" && line.content.startsWith("diff --git ")}
       {@const section = sectionAt(outline, index)}
-      <span class="flex min-w-0 flex-1 items-center gap-2 pr-3 font-sans text-meta">
+      <span role="gridcell" class="flex min-w-0 flex-1 items-center gap-2 pr-3 font-sans text-meta">
         {#if section?.path}
           <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
           <span class="truncate font-semibold text-textPrimary">{section.path}</span>
@@ -4418,11 +4817,16 @@
             <span class="shrink-0 text-micro text-textMuted">← {section.oldPath}</span>
           {/if}
           <span class="ml-auto flex shrink-0 items-center gap-2">
-            <label class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary" data-testid="diff-file-viewed-toggle">
+            <label
+              class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary"
+              data-testid="diff-file-viewed-toggle"
+              data-diff-cell-control="viewed"
+            >
               <Checkbox
                 checked={viewedFiles.has(section.path)}
                 onchange={(next) => setFileViewed(section.path, next)}
                 ariaLabel={`Mark ${section.path} as viewed`}
+                tabindex={controlTabIndex(index, "viewed")}
               />
               <span>Viewed</span>
             </label>
@@ -4435,16 +4839,17 @@
         {/if}
       </span>
     {:else if line.type === "meta"}
-      <span class="min-w-0 pr-3 text-micro italic text-faint whitespace-pre">{line.content}</span>
+      <span role="gridcell" class="min-w-0 pr-3 text-micro italic text-faint whitespace-pre">{line.content}</span>
     {:else if line.type === "binary"}
-      <span class="flex min-w-0 items-center gap-2 pr-3 text-meta text-warn">
+      <span role="gridcell" class="flex min-w-0 items-center gap-2 pr-3 text-meta text-warn">
         <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans">Binary</span>
         <span class="whitespace-pre">{line.content}</span>
       </span>
     {:else if line.type === "hdr"}
-      <span class="min-w-0 pr-3 text-meta text-textMuted whitespace-pre">{line.content}</span>
+      <span role="gridcell" class="min-w-0 pr-3 text-meta text-textMuted whitespace-pre">{line.content}</span>
     {:else}
       <span
+        role="gridcell"
         class="min-w-0 pr-3 {line.type === 'add'
           ? 'text-textPrimary'
           : line.type === 'del'
@@ -4461,8 +4866,14 @@
   line: AnnotatedDiffLine | null,
   index: number,
   side: "old" | "new",
+  rowIndex: number,
 )}
   {@const selected = index >= 0 && selectedLines.has(index)}
+  {@const signChar = line?.type === "add" ? "+" : line?.type === "del" ? "-" : " "}
+  {@const signLabel = line?.type === "add" ? "added" : line?.type === "del" ? "removed" : line?.type === "ctx" ? "context" : ""}
+  {@const identity = lineIdentityLabel(line, side)}
+  {@const stageKey = side === "old" ? "old-stage" : "new-stage"}
+  {@const commentKey = side === "old" ? "old-comment" : "new-comment"}
   <!-- No sticky gutter here, deliberately: both columns share one horizontal
        scrollbar (which is what keeps the two sides aligned), and two gutters
        pinned to the same scrollport edge would stack on top of each other.
@@ -4475,74 +4886,86 @@
         : line.type === "del"
           ? "bg-danger/15"
           : ""}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- Justified: pointer drag-selection belongs to each side of a split row;
+       keyboard interaction is handled on the parent role="row" element. -->
   <div
     class="group/diffrow flex min-w-0 flex-1 {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
       : ''}"
-    role="presentation"
+    role="none"
     onpointerdown={(e) => index >= 0 && onLinePointerDown(index, e)}
     onpointerenter={() => index >= 0 && onLinePointerEnter(index)}
     onpointerup={onLinePointerUp}
   >
-    <span class="flex shrink-0 select-none items-center gap-1 self-stretch bg-surfaceHover/30 px-2">
-      {#if isWorkingTreeFile}
-        {#if line && (line.type === "add" || line.type === "del") && index >= 0}
-          {@render stageBox(index)}
-        {:else}
-          <span class="w-3.5 shrink-0"></span>
-        {/if}
-      {/if}
-      {#if line && (line.type === "add" || line.type === "del" || line.type === "ctx") && index >= 0}
-        {@const rowComments = lineCommentCount(index)}
-        <button
-          type="button"
-          onclick={(e) => {
-            e.stopPropagation();
-            void openCommentForLine(index);
-          }}
-          onpointerdown={(e) => e.stopPropagation()}
-          class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
-            ? 'bg-accent/20 text-accent opacity-100'
-            : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
-          aria-label="Add review comment on line"
-          title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
-        >
-          {#if rowComments > 0}
-            <span class="font-mono text-micro leading-none">{rowComments}</span>
+    <span role="none" class="flex shrink-0 select-none items-center gap-1 self-stretch bg-surfaceHover/30 px-2">
+      <span role="gridcell" class="flex items-center gap-1">
+        {#if isWorkingTreeFile}
+          {#if line && (line.type === "add" || line.type === "del") && index >= 0}
+            {@render stageBox(index, rowIndex, stageKey)}
           {:else}
-            <MessageSquarePlus size={10} />
+            <span class="w-3.5 shrink-0"></span>
           {/if}
-        </button>
-      {/if}
+        {/if}
+        {#if line && (line.type === "add" || line.type === "del" || line.type === "ctx") && index >= 0}
+          {@const rowComments = lineCommentCount(index)}
+          <button
+            type="button"
+            onclick={(e) => {
+              e.stopPropagation();
+              void openCommentForLine(index);
+            }}
+            onpointerdown={(e) => e.stopPropagation()}
+            class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
+              ? 'bg-accent/20 text-accent opacity-100'
+              : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
+            data-diff-cell-control={commentKey}
+            tabindex={controlTabIndex(rowIndex, commentKey)}
+            aria-label={rowComments > 0
+              ? `Add review comment on ${identity} (${rowComments} existing)`
+              : `Add review comment on ${identity}`}
+            title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : `Add review comment on ${identity}`}
+          >
+            {#if rowComments > 0}
+              <span class="font-mono text-micro leading-none">{rowComments}</span>
+            {:else}
+              <MessageSquarePlus size={10} />
+            {/if}
+          </button>
+        {/if}
+      </span>
       <span
+        role="gridcell"
         class="shrink-0 text-right text-micro tabular-nums text-faint"
         style="width: {gutterDigits}ch"
         >{(side === "old" ? line?.oldNo : line?.newNo) ?? ""}</span
       >
       <span
+        role="gridcell"
         class="w-2 shrink-0 text-center font-semibold {line?.type === 'add'
           ? 'text-ok'
           : line?.type === 'del'
             ? 'text-danger'
             : 'text-transparent'}"
-        >{line?.type === "add" ? "+" : line?.type === "del" ? "-" : " "}</span
+        ><span aria-hidden="true">{signChar}</span>{#if signLabel}<span class="sr-only select-none">{signLabel}</span>{/if}</span
       >
     </span>
-    {#if line}
-      <span
-        class="min-w-0 flex-1 pr-2 {line.type === 'add'
+    <span
+      role="gridcell"
+      class="min-w-0 flex-1 pr-2 {line?.type === 'add'
+        ? 'text-textPrimary'
+        : line?.type === 'del'
           ? 'text-textPrimary'
-          : line.type === 'del'
-            ? 'text-textPrimary'
-            : 'text-textPrimary/80'}"
-      >
+          : 'text-textPrimary/80'}"
+    >
+      {#if line}
         {@render code(line, index)}
-      </span>
-    {/if}
+      {/if}
+    </span>
   </div>
 {/snippet}
 
-{#snippet splitLine(row: SplitRow)}
+{#snippet splitLine(row: SplitRow, rowIndex: number)}
   {#if row.kind === "span"}
     <!-- Chrome spans both columns. It used to fill the left and leave the
          right blank, which put a column-height hole beside every file header
@@ -4550,102 +4973,133 @@
     <div
       class="flex w-full items-center gap-2 bg-surfaceHover/70 px-3 {wrapping ? 'items-start' : ''}"
       style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
+      role="row"
+      aria-rowindex={rowIndex + 2}
+      data-diff-row-index={rowIndex}
+      tabindex={rowTabIndex(rowIndex)}
+      onfocusin={(e) => onRowFocusIn(rowIndex, e)}
+      onkeydown={(e) => onRowKeydown(rowIndex, e)}
     >
-      {#if row.line.type === "meta" && row.line.content.startsWith("diff --git ")}
-        {@const section = sectionAt(outline, row.index)}
-        {#if section?.path}
-          <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
-          <span class="truncate font-sans text-meta font-semibold text-textPrimary">{section.path}</span>
-          <span class="ml-auto flex shrink-0 items-center gap-2">
-            <label class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary" data-testid="diff-file-viewed-toggle">
-              <Checkbox
-                checked={viewedFiles.has(section.path)}
-                onchange={(next) => setFileViewed(section.path, next)}
-                ariaLabel={`Mark ${section.path} as viewed`}
-              />
-              <span>Viewed</span>
-            </label>
-            <span class="font-mono text-micro tabular-nums text-textMuted">
-              {churnSummary(section.additions, section.deletions)}
+      <span role="gridcell" aria-colspan={8} class="flex min-w-0 flex-1 items-center gap-2">
+        {#if row.line.type === "meta" && row.line.content.startsWith("diff --git ")}
+          {@const section = sectionAt(outline, row.index)}
+          {#if section?.path}
+            <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
+            <span class="truncate font-sans text-meta font-semibold text-textPrimary">{section.path}</span>
+            <span class="ml-auto flex shrink-0 items-center gap-2">
+              <label
+                class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary"
+                data-testid="diff-file-viewed-toggle"
+                data-diff-cell-control="viewed"
+              >
+                <Checkbox
+                  checked={viewedFiles.has(section.path)}
+                  onchange={(next) => setFileViewed(section.path, next)}
+                  ariaLabel={`Mark ${section.path} as viewed`}
+                  tabindex={controlTabIndex(rowIndex, "viewed")}
+                />
+                <span>Viewed</span>
+              </label>
+              <span class="font-mono text-micro tabular-nums text-textMuted">
+                {churnSummary(section.additions, section.deletions)}
+              </span>
             </span>
-          </span>
-        {:else}
+          {:else}
+            <span class="truncate text-meta text-textMuted">{row.line.content}</span>
+          {/if}
+        {:else if row.line.type === "hdr" && row.line.content.startsWith("@@")}
+          {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(row.line)}
+          {@const hunkRange = hunkRangeLabel(row.line.content)}
           <span class="truncate text-meta text-textMuted">{row.line.content}</span>
-        {/if}
-      {:else if row.line.type === "hdr" && row.line.content.startsWith("@@")}
-        {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(row.line)}
-        <span class="truncate text-meta text-textMuted">{row.line.content}</span>
-        {#if canExpandContext && hunkMeta}
-          {#if hunkMeta.canExpandAbove > 0}
-            <button
-              type="button"
-              onclick={() => void expandHunkContext(hunkMeta, "above")}
-              disabled={expandingHunkKey === hunkMeta.key}
-              data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
-              title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
-              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
-              data-size="sm"
-              data-variant="ghost"
-            >
-              ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
-            </button>
+          {#if canExpandContext && hunkMeta}
+            {#if hunkMeta.canExpandAbove > 0}
+              <button
+                type="button"
+                onclick={() => void expandHunkContext(hunkMeta, "above")}
+                disabled={expandingHunkKey === hunkMeta.key}
+                data-testid="diff-expand-above"
+                data-diff-cell-control="expand-above"
+                tabindex={controlTabIndex(rowIndex, "expand-above")}
+                aria-label={`Expand context above hunk ${hunkRange}`}
+                title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
+                class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+                data-size="sm"
+                data-variant="ghost"
+              >
+                ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
+              </button>
+            {/if}
+            {#if hunkMeta.canExpandBelow}
+              <button
+                type="button"
+                onclick={() => void expandHunkContext(hunkMeta, "below")}
+                disabled={expandingHunkKey === hunkMeta.key}
+                data-testid="diff-expand-below"
+                data-diff-cell-control="expand-below"
+                tabindex={controlTabIndex(rowIndex, "expand-below")}
+                aria-label={`Expand context below hunk ${hunkRange}`}
+                title="Expand context lines below"
+                class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+                data-size="sm"
+                data-variant="ghost"
+              >
+                ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+              </button>
+            {/if}
           {/if}
-          {#if hunkMeta.canExpandBelow}
+          {#if isWorkingTreeFile}
+            {#if discardableId}
+              <button
+                type="button"
+                onclick={() => void discardHunk(row.index)}
+                disabled={stagingBlocked}
+                title={stagingBlockedReason ?? "Take this hunk out of the file; you can undo it"}
+                data-testid="diff-discard-hunk-btn"
+                data-diff-cell-control="discard-hunk"
+                tabindex={controlTabIndex(rowIndex, "discard-hunk")}
+                aria-label={`Discard hunk ${hunkRange}`}
+                class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro text-danger"
+                data-size="sm"
+                data-variant="ghost"
+              >
+                Discard hunk
+              </button>
+            {/if}
             <button
               type="button"
-              onclick={() => void expandHunkContext(hunkMeta, "below")}
-              disabled={expandingHunkKey === hunkMeta.key}
-              data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
-              title="Expand context lines below"
-              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
-              data-size="sm"
-              data-variant="ghost"
-            >
-              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
-            </button>
-          {/if}
-        {/if}
-        {#if isWorkingTreeFile}
-          {#if discardableId}
-            <button
-              type="button"
-              onclick={() => void discardHunk(row.index)}
+              onclick={() => stageHunk(row.index)}
               disabled={stagingBlocked}
-              title={stagingBlockedReason ?? "Take this hunk out of the file; you can undo it"}
-              data-testid="diff-discard-hunk-btn"
-              class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro text-danger"
-              data-size="sm"
+              title={stagingBlockedReason}
+              data-diff-cell-control="stage-hunk"
+              tabindex={controlTabIndex(rowIndex, "stage-hunk")}
+              aria-label={`${isStaged ? "Unstage" : "Stage"} hunk ${hunkRange}`}
+              class="gp-btn {discardableId ? '' : 'ml-auto'} shrink-0 px-2! font-sans text-micro" data-size="sm"
               data-variant="ghost"
             >
-              Discard hunk
+              {isStaged ? "Unstage hunk" : "Stage hunk"}
             </button>
           {/if}
-          <button
-            onclick={() => stageHunk(row.index)}
-            disabled={stagingBlocked}
-            title={stagingBlockedReason}
-            class="gp-btn {discardableId ? '' : 'ml-auto'} shrink-0 px-2! font-sans text-micro" data-size="sm"
-            data-variant="ghost"
-          >
-            {isStaged ? "Unstage hunk" : "Stage hunk"}
-          </button>
+        {:else if row.line.type === "binary"}
+          <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans text-micro">Binary</span>
+          <span class="truncate text-meta text-warn">{row.line.content}</span>
+        {:else}
+          <span class="truncate text-micro italic text-faint">{row.line.content}</span>
         {/if}
-      {:else if row.line.type === "binary"}
-        <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans text-micro">Binary</span>
-        <span class="truncate text-meta text-warn">{row.line.content}</span>
-      {:else}
-        <span class="truncate text-micro italic text-faint">{row.line.content}</span>
-      {/if}
+      </span>
     </div>
   {:else}
     <div
       class="flex w-full"
       style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
+      role="row"
+      aria-rowindex={rowIndex + 2}
+      data-diff-row-index={rowIndex}
+      tabindex={rowTabIndex(rowIndex)}
+      onfocusin={(e) => onRowFocusIn(rowIndex, e)}
+      onkeydown={(e) => onRowKeydown(rowIndex, e)}
     >
-      {@render splitSide(row.left, row.leftIndex, "old")}
-      {@render splitSide(row.right, row.rightIndex, "new")}
+      {@render splitSide(row.left, row.leftIndex, "old", rowIndex)}
+      {@render splitSide(row.right, row.rightIndex, "new", rowIndex)}
     </div>
   {/if}
 {/snippet}

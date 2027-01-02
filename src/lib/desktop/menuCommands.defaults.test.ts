@@ -168,6 +168,42 @@ describe("Check for Updates from the menu", () => {
     }
   });
 
+  it("skips markUpdateChecked when canonical updaterChannelStatus changes mid-flight", async () => {
+    const { updaterChannelStatus } = await import("../updates/updaterClient");
+    const markChecked = vi.spyOn(interfaceStore, "markUpdateChecked");
+    const success = vi.spyOn(toastStore, "success").mockImplementation(() => "" as never);
+    updaterChannelStatus.set({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "linux_headless_suite",
+      self_swap_supported: true,
+      rollback_available: false,
+    });
+    checkMock.mockImplementationOnce(async () => {
+      updaterChannelStatus.set({
+        current_version: "1.0.0",
+        channel: "oss-beta",
+        track: "oss",
+        config_path: "/tmp/channel.json",
+        ptyd_preserves_terminals: true,
+        install_kind: "linux_headless_suite",
+        self_swap_supported: true,
+        rollback_available: false,
+      });
+      return result({ updateAvailable: false, latestVersion: "1.0.0" });
+    });
+    try {
+      await checkUpdatesFromMenu();
+      expect(markChecked).not.toHaveBeenCalled();
+      expect(success).toHaveBeenCalledTimes(1);
+    } finally {
+      updaterChannelStatus.set(null);
+    }
+  });
+
   it("says plainly when the build is current", async () => {
     const success = vi.spyOn(toastStore, "success").mockImplementation(() => "" as never);
     checkMock.mockResolvedValue(result({ updateAvailable: false, latestVersion: "1.0.0" }));

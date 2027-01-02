@@ -1170,6 +1170,22 @@ pub(crate) fn set_model(request_id: &str, model: Option<&str>) -> String {
     .to_string()
 }
 
+/// A live reasoning-effort update sent over the control channel via
+/// `apply_flag_settings`. A null effort resets to the agent's own default.
+/// Changes effort alone without resending `set_model` or writing persistent
+/// user settings.
+pub(crate) fn set_effort(request_id: &str, effort: Option<&str>) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {
+            "subtype": "apply_flag_settings",
+            "settings": { "effortLevel": effort }
+        }
+    })
+    .to_string()
+}
+
 /// Ask Claude Code to reload plugins (and refresh plugin-provided skills and
 /// MCP servers) over the control channel.
 pub(crate) fn reload_plugins(request_id: &str) -> String {

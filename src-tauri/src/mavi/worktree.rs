@@ -282,6 +282,83 @@ pub(crate) fn parse_remote_fingerprint(
     Ok((top, print))
 }
 
+/// Nanoseconds since the epoch, on the clock the local file system stamps with.
+pub(crate) fn now_ns() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// When `path` last changed, as far as the file system says: also a rename or a
+/// restored modification time, which leave the modification time old.
+fn changed_ns(path: &Path) -> Option<u128> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    #[cfg(unix)]
+    let modified = {
+        use std::os::unix::fs::MetadataExt;
+        let changed = u128::try_from(meta.ctime()).ok().map(|secs| {
+            secs * 1_000_000_000 + u128::try_from(meta.ctime_nsec()).unwrap_or_default()
+        });
+        modified.max(changed)
+    };
+    modified
+}
+
+/// Whether `path` of the worktree at `root` may have changed from `moment` on.
+/// A deleted one is dated by the nearest folder that is left.
+fn changed_since(root: &Path, path: &str, moment: u128) -> bool {
+    let file = root.join(path);
+    let at = changed_ns(&file).or_else(|| {
+        file.ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+            .find_map(changed_ns)
+    });
+    // A file system that stamps whole seconds rounds down.
+    at.is_some_and(|at| at >= moment || (at % 1_000_000_000 == 0 && at + 999_999_999 >= moment))
+}
+
+impl Fingerprint {
+    /// This fingerprint without the paths that changed from `moment` on: it was
+    /// read while the agent of a turn that began then was already at work, and
+    /// an edit of that turn must not count as there before it. A path that was
+    /// already changed before and changed again is left out too, so it shows as
+    /// moved. Costs one `stat` a path.
+    pub(crate) fn changed_before(mut self, root: &Path, moment: u128) -> Self {
+        self.paths
+            .retain(|path, _| !changed_since(root, path, moment));
+        self
+    }
+}
+
+/// `after`, the closing fingerprint of a turn, without the edits of the turn
+/// that began at `moment`, before it was read. Whether the closed turn changed
+/// those paths too cannot be told, so they count as it found them and the
+/// fingerprint is partial.
+pub(crate) fn without_later_edits(
+    before: &Fingerprint,
+    after: Fingerprint,
+    root: &Path,
+    moment: u128,
+) -> Fingerprint {
+    let mut kept = after.clone().changed_before(root, moment);
+    for path in after.paths.keys() {
+        if kept.paths.contains_key(path) {
+            continue;
+        }
+        kept.partial = true;
+        if let Some(state) = before.paths.get(path) {
+            kept.paths.insert(path.clone(), state.clone());
+        }
+    }
+    kept
+}
+
 /// Every path whose state differs between `before` and `after`, sorted.
 pub(crate) fn moved(before: &Fingerprint, after: &Fingerprint) -> Vec<Moved> {
     let mut out = Vec::new();
@@ -411,6 +488,48 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "git {args:?}");
+    }
+
+    /// An edit made while the baseline is being read is the turn's, not one it
+    /// started from, and not one of the turn before either.
+    #[test]
+    fn a_fingerprint_read_late_leaves_out_what_changed_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let state = |len| State {
+            code: " M".to_owned(),
+            len: Some(len),
+            mtime_ns: Some(1),
+        };
+        std::fs::create_dir(root.join("old")).unwrap();
+        for name in ["kept.txt", "again.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let began = now_ns();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(root.join("again.txt"), "again").unwrap();
+        std::fs::write(root.join("new.txt"), "new").unwrap();
+
+        // Read after the turn began: it saw that turn's edits.
+        let mut read = Fingerprint::default();
+        for path in ["kept.txt", "again.txt", "new.txt", "old/deleted.txt"] {
+            read.paths.insert(path.to_owned(), state(5));
+        }
+        let baseline = read.clone().changed_before(root, began);
+        let paths: Vec<&str> = baseline.paths.keys().map(String::as_str).collect();
+        assert_eq!(paths, ["kept.txt", "old/deleted.txt"]);
+
+        // The turn before that one had found `again.txt` changed already.
+        let mut before = Fingerprint::default();
+        before.paths.insert("again.txt".to_owned(), state(3));
+        let closing = without_later_edits(&before, read, root, began);
+        assert!(closing.partial);
+        let named: Vec<String> = moved(&before, &closing)
+            .into_iter()
+            .map(|m| m.path)
+            .collect();
+        assert_eq!(named, ["kept.txt", "old/deleted.txt"]);
     }
 
     #[test]

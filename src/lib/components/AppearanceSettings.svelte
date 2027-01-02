@@ -5,7 +5,9 @@
   import Check from "@lucide/svelte/icons/check";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
+  import { TOUR_STEPS } from "../tools/productTour";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { resetAppearanceWithUndo } from "../settings/bulkResetUndo";
   import { hostPlatform } from "../stores/platformStore";
   import { nativeRenderingBoot, nativeRenderingStatus, type FlagStatus } from "../desktop/nativeRendering";
   import { ACCENTS, accentSwatch } from "../ui/accents";
@@ -792,10 +794,10 @@
       <div class="min-w-0">
         <div class="text-meta font-medium text-textPrimary">Guided walkthrough</div>
         <div class="text-micro text-textMuted">
-          Replay the six-step tour. It starts from where you left off, or from the beginning once finished.
+          Replay the {TOUR_STEPS.length}-step tour. It starts from where you left off, or from the beginning once finished.
         </div>
       </div>
-      <button type="button" onclick={onReplayTour} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
+      <button type="button" data-tour="replay" onclick={onReplayTour} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
         Replay tour
       </button>
     </div>
@@ -808,7 +810,7 @@
       data-variant="ghost"
       data-size="sm"
       data-reset-appearance
-      onclick={() => interfaceStore.resetAppearance()}
+      onclick={() => resetAppearanceWithUndo()}
     >
       <RotateCcw size={12} />
       Reset appearance
