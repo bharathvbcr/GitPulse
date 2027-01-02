@@ -979,6 +979,7 @@ export function evaluateStage1Verdict(input) {
     flood_mb_per_s: compare("flood", (r) => r.mb_per_s),
     flood_dsr_p95_ms: compare("flood", (r) => r.dsr_p95_ms),
     rss_mib: compare("redraw", (r) => r.rss_mib),
+    flood_rss_mib: compare("flood", (r) => r.rss_mib),
     idle_cpu_pct: compare("idle", (r) =>
       typeof r.idle_cpu_pct === "number"
         ? r.idle_cpu_pct
@@ -1037,6 +1038,16 @@ export function evaluateStage1Verdict(input) {
       `GPUI redraw DSR p95 latency (${dsr.gpui_median.toFixed(2)} ms) is worse than xterm-webgl (${dsr.xterm_webgl_median.toFixed(2)} ms)`,
     );
   }
+  const mainCpu = comparisons.redraw_main_thread_cpu_s;
+  if (
+    mainCpu.gpui_median !== null &&
+    mainCpu.xterm_webgl_median !== null &&
+    mainCpu.gpui_median > mainCpu.xterm_webgl_median
+  ) {
+    regressions.push(
+      `GPUI redraw main-thread CPU (${mainCpu.gpui_median.toFixed(3)} s) exceeds xterm-webgl (${mainCpu.xterm_webgl_median.toFixed(3)} s)`,
+    );
+  }
   const flood = comparisons.flood_mb_per_s;
   if (
     flood.gpui_median !== null &&
@@ -1047,6 +1058,16 @@ export function evaluateStage1Verdict(input) {
       `GPUI flood throughput (${flood.gpui_median.toFixed(2)} MiB/s) is lower than xterm-webgl (${flood.xterm_webgl_median.toFixed(2)} MiB/s)`,
     );
   }
+  const floodDsr = comparisons.flood_dsr_p95_ms;
+  if (
+    floodDsr.gpui_median !== null &&
+    floodDsr.xterm_webgl_median !== null &&
+    floodDsr.gpui_median > floodDsr.xterm_webgl_median
+  ) {
+    regressions.push(
+      `GPUI flood DSR p95 latency (${floodDsr.gpui_median.toFixed(2)} ms) is worse than xterm-webgl (${floodDsr.xterm_webgl_median.toFixed(2)} ms)`,
+    );
+  }
   const rss = comparisons.rss_mib;
   if (
     rss.gpui_median !== null &&
@@ -1054,7 +1075,17 @@ export function evaluateStage1Verdict(input) {
     rss.gpui_median > rss.xterm_webgl_median
   ) {
     regressions.push(
-      `GPUI resident memory (${rss.gpui_median.toFixed(2)} MiB) exceeds xterm-webgl (${rss.xterm_webgl_median.toFixed(2)} MiB)`,
+      `GPUI redraw resident memory (${rss.gpui_median.toFixed(2)} MiB) exceeds xterm-webgl (${rss.xterm_webgl_median.toFixed(2)} MiB)`,
+    );
+  }
+  const floodRss = comparisons.flood_rss_mib;
+  if (
+    floodRss.gpui_median !== null &&
+    floodRss.xterm_webgl_median !== null &&
+    floodRss.gpui_median > floodRss.xterm_webgl_median
+  ) {
+    regressions.push(
+      `GPUI flood resident memory (${floodRss.gpui_median.toFixed(2)} MiB) exceeds xterm-webgl (${floodRss.xterm_webgl_median.toFixed(2)} MiB)`,
     );
   }
   const idle = comparisons.idle_cpu_pct;
@@ -1118,6 +1149,10 @@ export function buildUnifiedReport(input) {
     rss_mib: {
       gpui: spreadFor("redraw", "gpui", (r) => r.rss_mib),
       "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.rss_mib),
+    },
+    flood_rss_mib: {
+      gpui: spreadFor("flood", "gpui", (r) => r.rss_mib),
+      "xterm-webgl": spreadFor("flood", "xterm-webgl", (r) => r.rss_mib),
     },
     idle_cpu_pct: {
       gpui: spreadFor("idle", "gpui", (r) =>
@@ -1199,7 +1234,8 @@ export function renderMarkdownReport(report) {
     ["redraw_main_thread_cpu_s", "Redraw main-thread CPU (s)"],
     ["flood_mb_per_s", "Flood throughput (MiB/s)"],
     ["flood_dsr_p95_ms", "Flood input/DSR latency p95 (ms)"],
-    ["rss_mib", "Resident memory RSS (MiB)"],
+    ["rss_mib", "Redraw resident memory RSS (MiB)"],
+    ["flood_rss_mib", "Flood resident memory RSS (MiB)"],
     ["idle_cpu_pct", "Idle CPU (% of 1 core)"],
   ];
 
@@ -1267,34 +1303,63 @@ export function renderMarkdownReport(report) {
 // ---------------------------------------------------------------------------
 
 /**
- * @param {NodeJS.ReadStream} stdin
- * @param {NodeJS.WriteStream} stdout
+ * Periodically emits `DSR` (`CSI 6 n`) probes on `stdout` and measures round-trip
+ * latency from matching `CSI <row>;<col> R` replies arriving on `stdin`.
+ *
+ * Uses a bounded cross-chunk carry buffer (matching `waitForLiveDsrReady`) so
+ * replies split across arbitrary PTY read boundaries are never dropped and
+ * never shift `pending.shift()` timestamps for subsequent probes.
+ *
+ * @param {import("node:events").EventEmitter} stdin
+ * @param {{ write: (chunk: string) => unknown }} stdout
+ * @param {{ intervalMs?: number, drainMs?: number, now?: () => number }} [options]
  */
-function createDsrProbe(stdin, stdout) {
+export function createDsrProbe(stdin, stdout, options = {}) {
+  const intervalMs = options.intervalMs ?? DSR_EVERY_MS;
+  const drainMs = options.drainMs ?? DSR_DRAIN_MS;
+  const now = options.now ?? (() => performance.now());
   /** @type {number[]} */
   const pending = [];
   /** @type {number[]} */
   const samples = [];
-  /** @param {Buffer} chunk */
+  let buffer = "";
+  /** @param {Buffer | string} chunk */
   const onData = (chunk) => {
-    for (let n = countDsrReplies(chunk.toString("latin1")); n > 0; n -= 1) {
+    buffer += Buffer.isBuffer(chunk) ? chunk.toString("latin1") : String(chunk);
+    const re = /\u001b\[\d+;\d+R/g;
+    let lastEnd = 0;
+    let match;
+    while ((match = re.exec(buffer)) !== null) {
       const sent = pending.shift();
-      if (sent !== undefined) samples.push(performance.now() - sent);
+      if (sent !== undefined) samples.push(now() - sent);
+      lastEnd = match.index + match[0].length;
+    }
+    if (lastEnd > 0) {
+      buffer = buffer.slice(lastEnd);
+    }
+    if (buffer.length > 1024) {
+      const lastEsc = buffer.lastIndexOf("\u001b");
+      if (lastEsc >= 0 && buffer.length - lastEsc <= 128) {
+        buffer = buffer.slice(lastEsc);
+      } else {
+        buffer = buffer.slice(-128);
+      }
     }
   };
   stdin.on("data", onData);
   const send = () => {
-    pending.push(performance.now());
+    pending.push(now());
     stdout.write(DSR);
   };
-  const timer = setInterval(send, DSR_EVERY_MS);
+  const timer = intervalMs > 0 ? setInterval(send, intervalMs) : null;
   return {
     samples,
+    send,
     async drain() {
-      clearInterval(timer);
+      if (timer !== null) clearInterval(timer);
       send();
-      const deadline = performance.now() + DSR_DRAIN_MS;
-      while (pending.length > 0 && performance.now() < deadline) {
+      const deadline = now() + drainMs;
+      while (pending.length > 0 && now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       stdin.off("data", onData);

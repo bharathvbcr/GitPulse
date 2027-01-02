@@ -7,6 +7,7 @@
 //! - `--build-info` (prints JSON build profile & protocol metadata)
 
 use std::path::PathBuf;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext, WindowOptions};
@@ -18,6 +19,27 @@ use waylode_gpui_term::terminal::TerminalPaneState;
 use waylode_gpui_term::view::{
     PtyResizeCallback, PtyWriteCallback, RepaintSignal, TerminalFontConfig, TerminalPaneView,
 };
+
+/// Bounded capacity for outbound `waylode-ptyd` write operations so the GPUI UI
+/// thread never blocks if the daemon socket applies backpressure.
+const PTYD_WRITE_QUEUE_CAPACITY: usize = 4_096;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PtydWriteOp {
+    Write(Vec<u8>),
+    Resize { rows: u16, cols: u16 },
+    Ack(usize),
+    Shutdown,
+}
+
+/// Enqueues an outbound `waylode-ptyd` write operation without blocking the
+/// calling GPUI UI thread when the channel is full under daemon backpressure.
+fn try_enqueue_ptyd_op(tx: &SyncSender<PtydWriteOp>, op: PtydWriteOp) -> bool {
+    match tx.try_send(op) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+    }
+}
 
 struct CliArgs {
     build_info: bool,
@@ -289,16 +311,43 @@ fn main() {
                         }
                     };
 
-                    let client = Arc::new(Mutex::new(client));
-                    let writer_client = Arc::clone(&client);
+                    let (writer_tx, writer_rx) =
+                        mpsc::sync_channel::<PtydWriteOp>(PTYD_WRITE_QUEUE_CAPACITY);
+                    let writer_session = session_id.clone();
+
+                    // Dedicated writer thread owns `PtydClient` exclusively so GPUI UI-thread
+                    // callbacks (keyboard/IME input, resize, and post-paint DSR replies) never
+                    // block on Unix socket writes when `waylode-ptyd` applies backpressure.
+                    std::thread::spawn(move || {
+                        while let Ok(op) = writer_rx.recv() {
+                            match op {
+                                PtydWriteOp::Write(bytes) => {
+                                    let _ = client.write_pty(&writer_session, &bytes);
+                                }
+                                PtydWriteOp::Resize { rows, cols } => {
+                                    let _ = client.resize(&writer_session, rows, cols);
+                                }
+                                PtydWriteOp::Ack(bytes) => {
+                                    let _ = client.ack(&writer_session, bytes);
+                                }
+                                PtydWriteOp::Shutdown => {
+                                    let _ = client.shutdown();
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+                    let reader_writer_tx = writer_tx.clone();
                     let reader_state = Arc::clone(&state);
                     let reader_repaint = Arc::clone(&repaint_signal);
                     let reader_session = session_id.clone();
 
                     // Dedicated reader thread owns its cloned UnixStream so blocking reads
-                    // never hold the writer mutex needed by interactive keyboard callbacks.
-                    // Every PTY state mutation notifies `reader_repaint` so the live GPUI
-                    // Metal/Vulkan window repaints incoming frames and populates `FrameProbe`.
+                    // never contend with outbound PTY writes. VT query replies (including DSR)
+                    // are queued onto `TerminalPaneState` and flushed by `TerminalGridElement`
+                    // after the GPUI UI thread paints the frame, keeping DSR latency aligned
+                    // with the UI/paint loop.
                     std::thread::spawn(move || {
                         loop {
                             let next = match read_frame(&mut reader_stream) {
@@ -312,18 +361,16 @@ fn main() {
                                 Ok(Some((HostFrame::Output { session }, payload)))
                                     if session == reader_session =>
                                 {
-                                    let replies = {
+                                    {
                                         let mut st =
                                             reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                                        st.feed(&payload)
-                                    };
-                                    reader_repaint.notify();
-                                    let mut c =
-                                        writer_client.lock().unwrap_or_else(|p| p.into_inner());
-                                    for reply in replies {
-                                        let _ = c.write_pty(&reader_session, &reply);
+                                        let replies = st.feed(&payload);
+                                        if !replies.is_empty() {
+                                            st.enqueue_post_paint_replies(replies);
+                                        }
                                     }
-                                    let _ = c.ack(&reader_session, payload.len());
+                                    reader_repaint.notify();
+                                    let _ = reader_writer_tx.send(PtydWriteOp::Ack(payload.len()));
                                 }
                                 Ok(Some((HostFrame::Loss { loss }, _)))
                                     if loss.id == reader_session =>
@@ -390,8 +437,10 @@ fn main() {
                                         }
                                     }
                                     reader_repaint.notify();
-                                    let c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
-                                    let _ = c.shutdown();
+                                    let _ = try_enqueue_ptyd_op(
+                                        &reader_writer_tx,
+                                        PtydWriteOp::Shutdown,
+                                    );
                                     break;
                                 }
                             }
@@ -399,9 +448,8 @@ fn main() {
                         reader_repaint.close();
                     });
 
-                    let write_client = Arc::clone(&client);
+                    let write_tx = writer_tx.clone();
                     let write_state = Arc::clone(&state);
-                    let write_session = session_id.clone();
                     let write_cb: PtyWriteCallback = Arc::new(move |bytes: &[u8]| {
                         if write_state
                             .lock()
@@ -410,10 +458,10 @@ fn main() {
                         {
                             return;
                         }
-                        let mut c = write_client.lock().unwrap_or_else(|p| p.into_inner());
-                        let _ = c.write_pty(&write_session, bytes);
+                        let _ = try_enqueue_ptyd_op(&write_tx, PtydWriteOp::Write(bytes.to_vec()));
                     });
 
+                    let resize_tx = writer_tx;
                     let resize_state = Arc::clone(&state);
                     let resize_cb: PtyResizeCallback = Arc::new(move |rows: u16, cols: u16| {
                         if resize_state
@@ -423,8 +471,7 @@ fn main() {
                         {
                             return;
                         }
-                        let mut c = client.lock().unwrap_or_else(|p| p.into_inner());
-                        let _ = c.resize(&session_id, rows, cols);
+                        let _ = try_enqueue_ptyd_op(&resize_tx, PtydWriteOp::Resize { rows, cols });
                     });
 
                     (write_cb, resize_cb)
@@ -500,5 +547,25 @@ mod tests {
         assert!(parse_args_from(["--font-size", "-12"].into_iter().map(str::to_owned)).is_err());
         assert!(parse_args_from(["--font-size", "abc"].into_iter().map(str::to_owned)).is_err());
         assert!(parse_args_from(["--font-family", "   "].into_iter().map(str::to_owned)).is_err());
+    }
+
+    #[test]
+    fn try_enqueue_ptyd_op_never_blocks_when_writer_queue_is_full() {
+        let (tx, rx) = mpsc::sync_channel::<PtydWriteOp>(2);
+        assert!(try_enqueue_ptyd_op(&tx, PtydWriteOp::Write(b"a".to_vec())));
+        assert!(try_enqueue_ptyd_op(
+            &tx,
+            PtydWriteOp::Resize { rows: 24, cols: 80 }
+        ));
+        // Third enqueue returns false immediately instead of blocking the UI thread.
+        assert!(!try_enqueue_ptyd_op(&tx, PtydWriteOp::Write(b"b".to_vec())));
+
+        assert_eq!(rx.recv().unwrap(), PtydWriteOp::Write(b"a".to_vec()));
+        assert_eq!(
+            rx.recv().unwrap(),
+            PtydWriteOp::Resize { rows: 24, cols: 80 }
+        );
+        assert!(try_enqueue_ptyd_op(&tx, PtydWriteOp::Shutdown));
+        assert_eq!(rx.recv().unwrap(), PtydWriteOp::Shutdown);
     }
 }

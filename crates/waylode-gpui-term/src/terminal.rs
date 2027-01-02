@@ -8,6 +8,7 @@
 //! - Unicode 11 wide/combining cell inspection
 //! - Manual IME composition state & baseline AccessKit accessibility metadata
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -916,6 +917,10 @@ pub fn grapheme_cluster_width(cluster: &str, mode_2027: bool) -> u8 {
     waylode_vt::grapheme_width(cluster, true)
 }
 
+/// Maximum queued post-paint PTY query replies retained per pane before dropping
+/// the oldest entry so an unpainted/occluded window cannot grow memory without bound.
+pub const MAX_PENDING_POST_PAINT_REPLIES: usize = 4_096;
+
 /// Full Stage 1 terminal pane state wrapping `waylode_vt::VtCore`.
 pub struct TerminalPaneState {
     core: VtCore,
@@ -932,6 +937,7 @@ pub struct TerminalPaneState {
     replay_sync_held: bool,
     scanner: ReplyScanner,
     pub frame_probe: FrameProbe,
+    pending_post_paint_replies: VecDeque<Vec<u8>>,
     pub cell_width_px: f32,
     pub cell_height_px: f32,
     /// Optional status banner (e.g. attach output-loss or session-ended notice).
@@ -963,6 +969,7 @@ impl TerminalPaneState {
             replay_sync_held: false,
             scanner: ReplyScanner::default(),
             frame_probe: FrameProbe::default(),
+            pending_post_paint_replies: VecDeque::new(),
             cell_width_px: DEFAULT_CELL_WIDTH_PX,
             cell_height_px: DEFAULT_CELL_HEIGHT_PX,
             session_status: None,
@@ -1240,6 +1247,40 @@ impl TerminalPaneState {
         self.finish_feed(scrolled_before, epoch_before);
         self.route_clipboard_writes();
         replies
+    }
+
+    /// Buffers PTY query replies (such as DSR `CSI 6 n` cursor position reports)
+    /// so the GPUI UI thread flushes them only after the corresponding frame paints.
+    ///
+    /// Routing replies through the paint turn aligns GPUI's DSR latency with the
+    /// UI/render loop instead of answering immediately on the background reader thread.
+    pub fn enqueue_post_paint_replies<I>(&mut self, replies: I)
+    where
+        I: IntoIterator<Item = Vec<u8>>,
+    {
+        for reply in replies {
+            if reply.is_empty() {
+                continue;
+            }
+            if self.pending_post_paint_replies.len() >= MAX_PENDING_POST_PAINT_REPLIES {
+                self.pending_post_paint_replies.pop_front();
+            }
+            self.pending_post_paint_replies.push_back(reply);
+        }
+    }
+
+    /// Drains all buffered post-paint PTY query replies in FIFO order.
+    ///
+    /// Called during `TerminalGridElement::prepaint` alongside snapshotting the
+    /// viewport so only replies whose terminal output is included in the current
+    /// painted frame are flushed at the end of `paint`.
+    pub fn drain_post_paint_replies(&mut self) -> Vec<Vec<u8>> {
+        self.pending_post_paint_replies.drain(..).collect()
+    }
+
+    /// Returns the number of PTY query replies currently waiting for a paint turn.
+    pub fn pending_post_paint_reply_count(&self) -> usize {
+        self.pending_post_paint_replies.len()
     }
 
     /// Feeds historical attach-replay bytes into `VtCore` without running the
@@ -3290,5 +3331,33 @@ mod tests {
             assert_eq!(flushed.dirty_row_count, 1);
             assert!(flushed.dirty_rows[1]);
         }
+    }
+
+    #[test]
+    fn post_paint_reply_queue_preserves_fifo_order_and_enforces_bound() {
+        let mut pane = TerminalPaneState::new(24, 80, true, None);
+        let replies = pane.feed(b"\x1b[2;3H\x1b[6n\x1b[4;5H\x1b[6n");
+        assert_eq!(replies, vec![b"\x1b[2;3R".to_vec(), b"\x1b[4;5R".to_vec()]);
+        pane.enqueue_post_paint_replies(replies);
+        assert_eq!(pane.pending_post_paint_reply_count(), 2);
+
+        let drained = pane.drain_post_paint_replies();
+        assert_eq!(drained, vec![b"\x1b[2;3R".to_vec(), b"\x1b[4;5R".to_vec()]);
+        assert_eq!(pane.pending_post_paint_reply_count(), 0);
+
+        // Exceeding MAX_PENDING_POST_PAINT_REPLIES drops the oldest replies.
+        for idx in 0..(MAX_PENDING_POST_PAINT_REPLIES + 3) {
+            pane.enqueue_post_paint_replies([format!("r{idx}").into_bytes()]);
+        }
+        assert_eq!(
+            pane.pending_post_paint_reply_count(),
+            MAX_PENDING_POST_PAINT_REPLIES
+        );
+        let bounded = pane.drain_post_paint_replies();
+        assert_eq!(bounded.first().map(Vec::as_slice), Some(b"r3".as_slice()));
+        assert_eq!(
+            bounded.last().map(Vec::as_slice),
+            Some(format!("r{}", MAX_PENDING_POST_PAINT_REPLIES + 2).as_bytes())
+        );
     }
 }

@@ -3187,6 +3187,7 @@ impl Render for TerminalPaneView {
             last_bounds: self.last_bounds,
             shaped_row_cache: Rc::clone(&self.shaped_row_cache),
             focus_handle: self.focus_handle.clone(),
+            pty_write: Arc::clone(&self.pty_write),
         };
 
         let grid_wrapper = div()
@@ -3419,6 +3420,7 @@ pub struct TerminalGridElement {
     last_bounds: Bounds<Pixels>,
     shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     focus_handle: FocusHandle,
+    pty_write: PtyWriteCallback,
 }
 
 pub struct TerminalGridPrepaint {
@@ -3426,6 +3428,37 @@ pub struct TerminalGridPrepaint {
     base_font: Font,
     metrics: MeasuredCellMetrics,
     ime_preedit: String,
+    post_paint_replies: Vec<Vec<u8>>,
+}
+
+/// Captures any queued post-paint PTY replies alongside a viewport snapshot.
+///
+/// Draining replies during `prepaint` ensures `paint` only flushes replies for
+/// terminal output that was actually included in this frame's snapshot.
+fn take_prepaint_replies(state: &mut TerminalPaneState) -> Vec<Vec<u8>> {
+    if state.session_ended {
+        let _ = state.drain_post_paint_replies();
+        Vec::new()
+    } else {
+        state.drain_post_paint_replies()
+    }
+}
+
+/// Flushes replies captured in `prepaint` to the PTY writer after `paint` finishes.
+///
+/// Suppressed if the session ended between `prepaint` and `paint`.
+fn flush_post_paint_replies(
+    replies: &mut Vec<Vec<u8>>,
+    session_ended: bool,
+    pty_write: &PtyWriteCallback,
+) {
+    if session_ended {
+        replies.clear();
+        return;
+    }
+    for reply in replies.drain(..) {
+        (pty_write)(&reply);
+    }
 }
 
 impl Element for TerminalGridElement {
@@ -3489,6 +3522,9 @@ impl Element for TerminalGridElement {
         }
 
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // Drained under the same lock as the snapshot so only replies whose output is in
+        // this frame are flushed after it paints.
+        let post_paint_replies = take_prepaint_replies(&mut state);
         let snapshot = state.cached_viewport_snapshot();
         let ime_preedit = state.ime.preedit.clone();
         TerminalGridPrepaint {
@@ -3496,6 +3532,7 @@ impl Element for TerminalGridElement {
             base_font: self.base_font.clone(),
             metrics,
             ime_preedit,
+            post_paint_replies,
         }
     }
 
@@ -3646,11 +3683,16 @@ impl Element for TerminalGridElement {
         //    and request the next vsync animation frame while probing so both idle
         //    calibration and active redraws populate real GPU paint intervals.
         let now = Instant::now();
-        let probe_running = {
+        let (probe_running, session_ended) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.frame_probe.record_paint_at(now);
-            state.frame_probe.is_running()
+            (state.frame_probe.is_running(), state.session_ended)
         };
+        flush_post_paint_replies(
+            &mut prepaint.post_paint_replies,
+            session_ended,
+            &self.pty_write,
+        );
         if probe_running {
             window.request_animation_frame();
         }
@@ -5424,5 +5466,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn post_paint_dsr_replies_wait_for_paint_turn_and_reflect_ui_thread_stall() {
+        type RecordedReply = (Instant, Vec<u8>);
+        let state = Arc::new(Mutex::new(TerminalPaneState::new(24, 80, true, None)));
+        let sent: Arc<Mutex<Vec<RecordedReply>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_cb = Arc::clone(&sent);
+        let pty_write: PtyWriteCallback = Arc::new(move |bytes: &[u8]| {
+            sent_cb
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((Instant::now(), bytes.to_vec()));
+        });
+
+        // Reader thread parses PTY output and enqueues DSR reply without writing to PTY.
+        let dsr_arrived_at = Instant::now();
+        {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let replies = st.feed(b"\x1b[2;3H\x1b[6n");
+            st.enqueue_post_paint_replies(replies);
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "DSR reply must not be emitted before the GPUI paint turn"
+        );
+
+        // Simulate a 40ms GPUI UI-thread stall before prepaint + paint runs.
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Prepaint drains only replies already present in the frame snapshot.
+        let mut frame1_replies = {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            take_prepaint_replies(&mut st)
+        };
+        assert_eq!(frame1_replies, vec![b"\x1b[2;3R".to_vec()]);
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "DSR reply must not be emitted until paint finishes"
+        );
+
+        // A second DSR arriving after prepaint must wait for the next paint turn.
+        {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let replies = st.feed(b"\x1b[5;6H\x1b[6n");
+            st.enqueue_post_paint_replies(replies);
+        }
+
+        // Frame 1 paint finishes and flushes only frame 1's reply.
+        flush_post_paint_replies(&mut frame1_replies, false, &pty_write);
+        {
+            let recorded = sent.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1, b"\x1b[2;3R");
+            assert!(
+                recorded[0].0.saturating_duration_since(dsr_arrived_at)
+                    >= Duration::from_millis(35),
+                "post-paint DSR latency must include the simulated UI-thread stall"
+            );
+        }
+
+        // Frame 2 prepaint + paint flushes the second DSR reply.
+        let mut frame2_replies = {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            take_prepaint_replies(&mut st)
+        };
+        flush_post_paint_replies(&mut frame2_replies, false, &pty_write);
+        {
+            let recorded = sent.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[1].1, b"\x1b[5;6R");
+        }
+
+        // Replies are suppressed if the session ended before paint flushes.
+        {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let replies = st.feed(b"\x1b[6n");
+            st.enqueue_post_paint_replies(replies);
+        }
+        let mut frame3_replies = {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            take_prepaint_replies(&mut st)
+        };
+        flush_post_paint_replies(&mut frame3_replies, true, &pty_write);
+        assert_eq!(sent.lock().unwrap().len(), 2);
     }
 }
