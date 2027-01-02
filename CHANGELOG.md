@@ -36,7 +36,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `passt`. The Git it had was too old for Waylode to clone with.
 - **`WAYLODE_HOME` moves caches, logs and container lanes too**, and `WAYLODE_CACHE_DIR`
   moves the caches alone.
-
 - **The answer form is shown only for an ask that still waits**, so a second click no
   longer answers an ended one or, instead, what an agent asked another. The app also
   says when no session of an agent was seen running, since that agent may read a reply
@@ -44,6 +43,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **Page Down, End and the arrow keys scroll a diff after you click into it** in the main
+  window, as they do in the diff's own window. The same goes for the other lists and
+  files in a view.
+- **Verify says why a check could not start**, for example in a repository with a single
+  commit, where there is nothing to compare with. The reason used to disappear as soon
+  as the verdict was read again, and on a card an agent finished it was folded away
+  under "0 criteria".
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried
   again.** It could fail with "index.lock: File exists", because Windows gave another
   place for the file being deleted.

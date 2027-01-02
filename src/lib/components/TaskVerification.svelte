@@ -35,7 +35,10 @@
   const availability = $derived(postAvailability(optedIn, optInError, repositoryPath));
   let verification = $state<Verification | null>(null);
   let busy = $state(false);
+  /** Why the last thing asked for here failed. It stays until something else is asked for. */
   let error = $state("");
+  /** Why the last read of the verdict failed. Apart from `error`, because a read follows every press and every poll. */
+  let readError = $state("");
   /** A press was answered with "ask them first". */
   let pressAsks = $state(false);
   /** Answered here; the card may still say it waits until the next sweep. */
@@ -53,9 +56,9 @@
   async function refresh(targetTask = taskId) {
     try {
       const next = await getVerification(targetTask);
-      if (targetTask === taskId) { verification = next; error = ""; }
+      if (targetTask === taskId) { verification = next; readError = ""; }
     } catch (e) {
-      if (targetTask === taskId) error = failure("read", "the verification", e);
+      if (targetTask === taskId) readError = failure("read", "the verification", e);
     }
   }
   async function verify() {
@@ -129,6 +132,7 @@
       verification = null;
       posted = "";
       error = "";
+      readError = "";
       pressAsks = false;
       answered = false;
     }
@@ -188,6 +192,7 @@
   {#if asks}<AutoVerifyQuestion focus={pressAsks} onanswered={(allowed) => void onAnswer(allowed)} />{/if}
   {#if posted}<div class="gp-notice" data-tone="ok" role="status" data-testid="task-verify-posted">{posted}</div>{/if}
   {#if error}<div class="gp-notice" data-tone="danger" role="alert" data-testid="task-verify-error">{error}</div>{/if}
+  {#if readError}<div class="gp-notice" data-tone="unknown" role="alert" data-testid="task-verify-read-error">{readError}</div>{/if}
 </section>
 
 <style>

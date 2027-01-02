@@ -32,7 +32,10 @@
   {/if}
   <span class="text-xs text-textMuted">{VERDICT_HINTS[state]}</span>
   {/if}
-  {#if record && (record.criteria.length || record.degraded.length)}
+  {#if record && state === "could_not_run"}
+    <!-- It judged no criterion, so there is nothing to fold: the reason is all there is. -->
+    {#each record.degraded as why, i (i)}<p class="why" data-testid="verification-reason">{why}</p>{/each}
+  {:else if record && (record.criteria.length || record.degraded.length)}
     <details class="detail" data-testid="verification-detail">
       <summary>{record.criteria.length} criteri{record.criteria.length === 1 ? "on" : "a"}{unmet ? `, ${unmet} not met` : ""}</summary>
       <ul class="criteria">
@@ -56,6 +59,7 @@
 <style>
   .verdict{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
   .detail{flex-basis:100%;font-size:var(--text-xs)}
+  .why{flex-basis:100%;margin:0;font-size:var(--text-xs);overflow-wrap:anywhere}
   .criteria,.findings{margin:.25rem 0 0 1rem;padding:0}
   .unchecked{margin:.4rem 0 0;font-weight:600}
 </style>
