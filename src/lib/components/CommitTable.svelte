@@ -50,6 +50,7 @@
     computeCommitRowLayout,
     createTextMeasureCache,
     hitTestCommitRow,
+    paintBranchChipOverlay,
     paintCommitRowOverlay,
     paintCommitRowStatic,
     paintCommitSkeletonRow,
@@ -99,13 +100,36 @@
     ensureNonEmptyWindow,
   } from "../dom/virtualWindow";
   import { LAYERS } from "../ui/layers";
+  import { popover, popoverExit } from "../ui/popover";
   import GitCommit from "@lucide/svelte/icons/git-commit";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
   import Loader from "@lucide/svelte/icons/loader";
   import CommitContextMenu from "./CommitContextMenu.svelte";
   import EmptyState from "./EmptyState.svelte";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadMergeBranchDialog } from "./lazyLoaders";
   import ScrollCue from "./ScrollCue.svelte";
   import GraphClipNotice from "./GraphClipNotice.svelte";
+  import type { MergeRequest } from "../branches/mergeSelection";
+  import {
+    GRAPH_DRAG_MIME,
+    dropTargetKey,
+    graphDragState,
+    isDraggableBranchRef,
+    parseGraphDragPayload,
+    serializeGraphDragPayload,
+    type GraphBranchPayload,
+    type GraphDragPayload,
+    type GraphDropAction,
+    type GraphDropTarget,
+  } from "../graph/graphDragState.svelte";
+  import {
+    routeBranchMergeDrop,
+    routeBranchRebaseDrop,
+    routeCommitCherryPickDrop,
+  } from "../graph/graphDropActions";
 
   /** Rows drawn beyond the viewport on each side. */
   const COMMIT_OVERSCAN = 8;
@@ -113,6 +137,66 @@
   const ROW_LEFT_PADDING = 8;
 
   let isLoadingMore = $state(false);
+  let dropChooser = $state<{
+    source: GraphBranchPayload;
+    target: GraphDropTarget;
+    anchor: { x: number; y: number };
+  } | null>(null);
+  let mergeRequest = $state<MergeRequest | null>(null);
+
+  function closeDropChooser() {
+    dropChooser = null;
+  }
+
+  function dispatchRebaseDialog(initialOnto: string) {
+    if (typeof window === "undefined") return;
+    window.dispatchEvent(new CustomEvent("gitpulse:rebase", { detail: { initialOnto } }));
+  }
+
+  function handleGraphDrop(action: GraphDropAction, anchor: { x: number; y: number }) {
+    if (action.kind === "branch-onto-branch") {
+      dropChooser = { source: action.source, target: action.target, anchor };
+      return;
+    }
+    closeDropChooser();
+    void routeCommitCherryPickDrop(action.commit, action.target);
+  }
+
+  function chooseDropMerge() {
+    const current = dropChooser;
+    if (!current) return;
+    closeDropChooser();
+    void routeBranchMergeDrop(current.source, current.target, {
+      openMergeDialog: (req) => {
+        mergeRequest = req;
+      },
+      openRebaseDialog: dispatchRebaseDialog,
+    });
+  }
+
+  function chooseDropRebase() {
+    const current = dropChooser;
+    if (!current) return;
+    closeDropChooser();
+    void routeBranchRebaseDrop(current.source, current.target, {
+      openMergeDialog: (req) => {
+        mergeRequest = req;
+      },
+      openRebaseDialog: dispatchRebaseDialog,
+    });
+  }
+
+  const dropChooserDismissal = $derived({
+    anchor: {
+      kind: "point" as const,
+      x: dropChooser?.anchor.x ?? 0,
+      y: dropChooser?.anchor.y ?? 0,
+    },
+    estimate: { width: 240, height: 112 },
+    dismiss: { pointer: "click" as const, escape: "capture" as const },
+    menuKeyboard: true,
+    onDismiss: closeDropChooser,
+  });
 
   let loadMoreLabel = $derived.by(() => {
     const next = nextLoadLimit($graphStore.maxCommits);
@@ -603,6 +687,200 @@
     activeRow ? (closeTargetById.get(activeRow.id) ?? null) : null,
   );
 
+  /** The branch chip the keyboard is on, within the active row. */
+  let chipCursor = $state<{ commitId: string; key: string } | null>(null);
+
+  /** The active row's branches, "+N" ones included: the keyboard reaches what the strip hides. */
+  let activeBranches = $derived(activeRow ? branchesOf(activeRow) : []);
+  let activeChip = $derived(
+    activeBranches.find(
+      (b) => b.commitId === chipCursor?.commitId && branchKey(b) === chipCursor?.key,
+    ) ?? null,
+  );
+
+  function branchesOf(row: VisualCommitRow): GraphBranchPayload[] {
+    return (refsByCommit.get(row.id) ?? []).flatMap((ref) =>
+      isDraggableBranchRef(ref)
+        ? [{ kind: "branch" as const, name: ref.name, branchKind: ref.kind, commitId: row.id }]
+        : [],
+    );
+  }
+
+  function branchKey(b: GraphBranchPayload): string {
+    return dropTargetKey(b.commitId, { name: b.name, kind: b.branchKind });
+  }
+
+  function isPicked(b: GraphBranchPayload): boolean {
+    const active = graphDragState.payload;
+    return active?.kind === "branch" && active.commitId === b.commitId && branchKey(active) === branchKey(b);
+  }
+
+  function chipLabel(b: GraphBranchPayload): string {
+    if (isPicked(b)) {
+      return `Branch ${b.name}, picked. Move to a target branch and press Enter to drop, or Escape to cancel.`;
+    }
+    if (graphDragState.canDropOn(b)) {
+      return `Branch ${b.name}, valid drop target. Press Enter to drop here.`;
+    }
+    if (graphDragState.isActive) return `Branch ${b.name}, not a drop target.`;
+    return `Branch ${b.name}. Press G or Space to pick for merge or rebase.`;
+  }
+
+  /** What a press on this row lifts: the branch chip under it, or else the commit. */
+  function payloadFor(hit: CommitRowHit): GraphDragPayload | null {
+    if (hit.row.supernode) return null;
+    const ref = hit.kind === "ref" ? hit.ref : undefined;
+    if (ref && isDraggableBranchRef(ref)) {
+      return { kind: "branch", name: ref.name, branchKind: ref.kind, commitId: hit.row.id };
+    }
+    return { kind: "commit", commitId: hit.row.id, summary: hit.row.summary || "" };
+  }
+
+  function dropTargetAt(clientX: number, clientY: number): GraphBranchPayload | null {
+    const hit = hitRowAt(clientX, clientY);
+    const payload = hit ? payloadFor(hit) : null;
+    return payload?.kind === "branch" ? payload : null;
+  }
+
+  /**
+   * The rows are pixels, so the list is the one draggable element and the hit
+   * test says what was lifted. In the gutter a press pans the lanes instead.
+   */
+  function handleTableDragStart(e: DragEvent) {
+    const hit = hitRowAt(e.clientX, e.clientY);
+    const payload = hit ? payloadFor(hit) : null;
+    if (!payload) {
+      e.preventDefault();
+      return;
+    }
+    const label = payload.kind === "branch" ? payload.name : payload.commitId.slice(0, 7);
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "copyMove";
+      e.dataTransfer.setData(GRAPH_DRAG_MIME, serializeGraphDragPayload(payload));
+      e.dataTransfer.setData("text/plain", label);
+      // The list itself would be the image: a full pane with no text in it.
+      const image = document.createElement("span");
+      image.className = "gp-chip font-mono";
+      image.dataset.tone = "accent";
+      image.style.cssText = "position: fixed; left: 0; top: -100px;";
+      image.textContent = label;
+      document.body.append(image);
+      e.dataTransfer.setDragImage(image, -10, -8);
+      setTimeout(() => image.remove(), 0);
+    }
+    closeDropChooser();
+    handleTablePointerLeave();
+    graphDragState.startPointerDrag(payload);
+  }
+
+  function handleTableDragOver(e: DragEvent) {
+    if (!graphDragState.isActive) return;
+    const target = dropTargetAt(e.clientX, e.clientY);
+    if (!target || !graphDragState.canDropOn(target)) {
+      if (graphDragState.hoveredTargetKey !== null) graphDragState.setHoveredTarget(null);
+      return;
+    }
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = graphDragState.payload?.kind === "commit" ? "copy" : "move";
+    }
+    const key = branchKey(target);
+    if (graphDragState.hoveredTargetKey !== key) graphDragState.setHoveredTarget(key);
+  }
+
+  function handleTableDragLeave(e: DragEvent) {
+    const next = e.relatedTarget;
+    if (next instanceof Node && container?.contains(next)) return;
+    graphDragState.setHoveredTarget(null);
+  }
+
+  function handleTableDrop(e: DragEvent) {
+    const target = dropTargetAt(e.clientX, e.clientY);
+    if (!target) return;
+    const action = graphDragState.resolveDrop(
+      target,
+      parseGraphDragPayload(e.dataTransfer?.getData(GRAPH_DRAG_MIME)),
+    );
+    if (!action) return;
+    e.preventDefault();
+    graphDragState.cancel("complete");
+    handleGraphDrop(action, { x: e.clientX, y: e.clientY });
+  }
+
+  function handleTableDragEnd() {
+    graphDragState.cancel("dragend");
+  }
+
+  function setChipCursor(b: GraphBranchPayload | null) {
+    chipCursor = b ? { commitId: b.commitId, key: branchKey(b) } : null;
+    if (b) focusAnnouncement = chipLabel(b);
+    else if (activeRow) focusAnnouncement = composeFocusAnnouncement(activeRow);
+    schedulePaint();
+  }
+
+  /** Left and Right walk the active row's branch chips; the row itself comes before the first. */
+  function stepChip(delta: 1 | -1): boolean {
+    const at = activeChip ? activeBranches.indexOf(activeChip) : -1;
+    const next = at + delta;
+    if (next < -1 || next >= activeBranches.length) return false;
+    setChipCursor(next < 0 ? null : activeBranches[next]);
+    return true;
+  }
+
+  /** Under the chip the keyboard is on, or under the row when the strip hides it. */
+  function activeChipAnchor(): { x: number; y: number } {
+    const rect = getContainerRect();
+    if (!rect || !activeRow) return { x: 0, y: 0 };
+    const rowY = activeRowAbsIndex * rowHeight - scrollTop;
+    const chip = activeChip;
+    const layout = layoutForRow(ensureContext(), activeRow, rowY, currentTheme());
+    const box = chip
+      ? (layout.chips.find((c) => c.ref?.name === chip.name && c.ref.kind === chip.branchKind)?.rect ??
+        layout.hiddenRefsChip?.rect)
+      : undefined;
+    return {
+      x: rect.left + (box ? box.x + box.w / 2 : rowContentX + 32),
+      y: rect.top + (box ? box.y + box.h : rowY + rowHeight),
+    };
+  }
+
+  /** The keyboard's pick and drop. True when the key was spent on it. */
+  function handlePickKeydown(e: KeyboardEvent): boolean {
+    if (e.metaKey || e.ctrlKey || e.altKey) return false;
+    if (e.key === "Escape") {
+      if (graphDragState.isActive) graphDragState.cancel("escape");
+      else if (activeChip) setChipCursor(null);
+      else return false;
+      return true;
+    }
+    if (e.key === "ArrowLeft") return stepChip(-1);
+    if (e.key === "ArrowRight") return stepChip(1);
+    if (graphDragState.isKeyboardPicking) {
+      if (e.key !== "Enter" && e.key !== " ") return false;
+      const target = activeChip;
+      const action = target ? graphDragState.resolveDrop(target) : null;
+      if (!target || !action) {
+        graphDragState.announce(
+          target
+            ? `Cannot drop onto ${target.name}. Choose a different branch or press Escape to cancel.`
+            : "No branch here to drop onto. Move to a row with a branch, or press Escape to cancel.",
+        );
+        return true;
+      }
+      const anchor = activeChipAnchor();
+      graphDragState.cancel("complete");
+      graphDragState.announce(`Dropped onto branch ${target.name}.`);
+      handleGraphDrop(action, anchor);
+      return true;
+    }
+    const picks = e.key === "g" || e.key === "G" || (e.key === " " && activeChip !== null);
+    if (!picks || !activeRow || activeRow.supernode) return false;
+    graphDragState.startKeyboardPick(
+      activeChip ?? { kind: "commit", commitId: activeRow.id, summary: activeRow.summary || "" },
+    );
+    return true;
+  }
+
   function clearMultiSelection() {
     if (selectedCommitIds.size > 0 || selectionAnchorId !== null) {
       selectedCommitIds = new Set();
@@ -627,6 +905,8 @@
     const curSel = selectedId();
     const multiCount = selectedCommitIds.size;
     const hoverId = paintState.displayHoverId;
+    const picked = graphDragState.payload;
+    const overKey = graphDragState.hoveredTargetKey;
 
     for (let absIdx = firstVis; absIdx < lastVis; absIdx++) {
       const rowY = absIdx * rowHeight - scrollTop;
@@ -677,6 +957,41 @@
           isShaHovered,
           isShaCopied,
         });
+      }
+
+      const isPickedCommit = picked?.kind === "commit" && picked.commitId === row.id;
+      if (isPickedCommit) {
+        const rect = { x: rowContentX + 1, y: rowY + 2, w: rowContentWidth - 2, h: rowHeight - 4 };
+        paintBranchChipOverlay(ctx, rect, "picked", theme);
+      }
+      const onChip = isFocused && activeChip !== null;
+      if ((picked || onChip) && refsByCommit.has(row.id)) {
+        const layout = layoutForRow(ctx, row, rowY, theme);
+        const painted = new Set<string>();
+        for (const chip of layout.chips) {
+          if (!chip.ref || !isDraggableBranchRef(chip.ref)) continue;
+          const branch: GraphBranchPayload = {
+            kind: "branch",
+            name: chip.ref.name,
+            branchKind: chip.ref.kind,
+            commitId: row.id,
+          };
+          const key = branchKey(branch);
+          painted.add(key);
+          const state =
+            key === overKey || (onChip && key === chipCursor?.key)
+              ? "active"
+              : isPicked(branch)
+                ? "picked"
+                : graphDragState.canDropOn(branch)
+                  ? "valid"
+                  : null;
+          if (state) paintBranchChipOverlay(ctx, chip.rect, state, theme);
+        }
+        // The keyboard is on a branch the strip folded into "+N".
+        if (onChip && layout.hiddenRefsChip && chipCursor && !painted.has(chipCursor.key)) {
+          paintBranchChipOverlay(ctx, layout.hiddenRefsChip.rect, "active", theme);
+        }
       }
     }
 
@@ -929,6 +1244,7 @@
     const rowHit = hitRowAt(e.clientX, e.clientY);
     if (!rowHit) return;
     activeCursorIndex = rowHit.rowIndex;
+    chipCursor = null;
 
     if (rowHit.kind === "sha") {
       void copyRowSha(rowHit.row);
@@ -1135,7 +1451,12 @@
     }
     const row = rowAt(clamped);
     if (row) handleRowFocus(row, clamped, keyboardVisible);
-    schedulePaint();
+    // With something picked, a row is a stop on the way to a branch it can land on.
+    const target =
+      row && graphDragState.isKeyboardPicking
+        ? branchesOf(row).find((b) => graphDragState.canDropOn(b))
+        : undefined;
+    setChipCursor(target ?? null);
     return true;
   }
 
@@ -1143,6 +1464,10 @@
     // "Load older history" and "Clear filters" sit in the scroll box: their keys
     // are theirs, and a prevented Enter would never press them.
     if (e.target !== e.currentTarget) return;
+    if (handlePickKeydown(e)) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       const row = activeRow;
       const rect = getContainerRect();
@@ -1292,6 +1617,8 @@
     timestampStyle;
     refsByCommit;
     suspectByCommit;
+    graphDragState.payload;
+    graphDragState.hoveredTargetKey;
     schedulePaint();
   });
 
@@ -1343,6 +1670,16 @@
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName;
       if (target?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.key === "Escape" && graphDragState.isActive) {
+        graphDragState.cancel("escape");
+        event.preventDefault();
+        return;
+      }
+      if (event.key === "Escape" && dropChooser) {
+        closeDropChooser();
+        event.preventDefault();
+        return;
+      }
       if (event.key === "Escape" && selectedCommitIds.size > 1) {
         clearMultiSelection();
         event.preventDefault();
@@ -1465,6 +1802,11 @@
         (path !== selectionRepoPath || signature !== selectionFilterSignature)
       ) {
         clearMultiSelection();
+        if (path !== selectionRepoPath) {
+          graphDragState.cancel("repo-switch");
+          dropChooser = null;
+          mergeRequest = null;
+        }
       }
       selectionRepoPath = path;
       selectionFilterSignature = signature;
@@ -1543,7 +1885,19 @@
 
     schedulePaint();
 
+    const onWindowBlur = () => {
+      if (graphDragState.isActive) {
+        graphDragState.cancel("blur");
+      }
+      if (dropChooser) {
+        dropChooser = null;
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
+
     return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      graphDragState.cancel("blur");
       if (copiedShaTimer) clearTimeout(copiedShaTimer);
       detachDpr();
       canvas?.removeEventListener("contextlost", onContextLost);
@@ -1635,12 +1989,19 @@
     onpointerup={handleTablePointerUp}
     onpointercancel={handleTablePointerUp}
     onpointerleave={handleTablePointerLeave}
+    draggable="true"
+    ondragstart={handleTableDragStart}
+    ondragover={handleTableDragOver}
+    ondragleave={handleTableDragLeave}
+    ondrop={handleTableDrop}
+    ondragend={handleTableDragEnd}
     onkeydown={handleListboxKeydown}
     onfocus={handleListboxFocus}
     onblur={handleListboxBlur}
     role="listbox"
     tabindex="0"
     aria-label="Commit history"
+    aria-describedby="commit-graph-keys"
     aria-multiselectable="true"
     aria-activedescendant={activeRow ? `commit-row-${activeRow.id}` : undefined}
     aria-busy={$graphStore.isLoading}
@@ -1656,6 +2017,8 @@
           aria-label={composeAccessibleRowLabel(activeRow)}
           data-active-commit-row
           data-commit-id={activeRow.id}
+          data-drag-picked={graphDragState.payload?.commitId === activeRow.id ? "true" : undefined}
+          data-active-branch={activeChip?.name}
           data-multi-selected={selectedCommitIds.size > 1 && selectedCommitIds.has(activeRow.id) ? "true" : undefined}
           class="sr-only"
           style="position: absolute; top: {activeRowAbsIndex * rowHeight}px; left: 0; height: {rowHeight}px; width: 1px;"
@@ -1758,4 +2121,63 @@
   {/if}
 
   <div class="sr-only" role="status" aria-live="polite">{focusAnnouncement}</div>
+  <p class="sr-only" id="commit-graph-keys">
+    Press G to pick the commit. Left and Right move through its branches, where G or Space picks the
+    branch instead. Then move to a target branch and press Enter to drop.
+  </p>
+  <div class="sr-only" role="status" aria-live="polite" data-testid="graph-drag-live-region">{graphDragState.announcement}</div>
+
+  {#if dropChooser}
+    {@const mergeDisabled = dropChooser.target.branchKind === "remote-branch"}
+    {@const rebaseDisabled = dropChooser.source.branchKind === "remote-branch"}
+    <div
+      use:portal={"body"}
+      use:popover={dropChooserDismissal}
+      out:popoverExit
+      class="fixed min-w-56 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
+      style="z-index: {LAYERS.MENU};"
+      role="menu"
+      aria-label="Branch drop actions"
+      aria-orientation="vertical"
+      data-testid="graph-drop-chooser"
+      tabindex="-1"
+    >
+      <div class="px-2.5 py-1.5 text-micro text-textMuted font-mono truncate">
+        {dropChooser.source.name} → {dropChooser.target.name}
+      </div>
+      <div class="gp-menu-sep" role="separator"></div>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item disabled:opacity-50 disabled:cursor-not-allowed"
+        data-testid="graph-drop-merge"
+        disabled={mergeDisabled}
+        title={mergeDisabled ? "Remote branches cannot be merge targets directly." : undefined}
+        onclick={chooseDropMerge}
+      >
+        <GitMerge size={12} class="text-accent shrink-0" />
+        <span class="truncate">Merge {dropChooser.source.name} into {dropChooser.target.name}…</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item disabled:opacity-50 disabled:cursor-not-allowed"
+        data-testid="graph-drop-rebase"
+        disabled={rebaseDisabled}
+        title={rebaseDisabled ? "Remote branches cannot be rebased directly." : undefined}
+        onclick={chooseDropRebase}
+      >
+        <GitBranch size={12} class="text-accent shrink-0" />
+        <span class="truncate">Rebase {dropChooser.source.name} onto {dropChooser.target.name}…</span>
+      </button>
+    </div>
+  {/if}
+
+  {#if mergeRequest}
+    <LazyMount
+      load={loadMergeBranchDialog}
+      name="The merge dialog"
+      props={{ request: mergeRequest, onClose: () => { mergeRequest = null; } }}
+    />
+  {/if}
 </div>

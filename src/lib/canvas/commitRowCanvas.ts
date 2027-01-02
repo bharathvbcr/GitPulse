@@ -1130,6 +1130,34 @@ export interface PaintCommitRowOverlayOptions {
 }
 
 /**
+ * Rings a branch chip (or a picked row) during graph drag-and-drop: what was
+ * picked, where it may land, and the one under the pointer or keyboard.
+ */
+export function paintBranchChipOverlay(
+  ctx: CanvasRenderingContext2D,
+  rect: Rect,
+  state: "picked" | "valid" | "active",
+  theme: GraphTheme,
+): void {
+  ctx.save();
+  try {
+    const alpha = ctx.globalAlpha ?? 1;
+    traceRoundedRect(ctx, rect.x, rect.y, Math.max(0, rect.w), Math.max(0, rect.h), 6);
+    if (state !== "valid") {
+      ctx.fillStyle = theme.selection;
+      ctx.globalAlpha = alpha * 0.2;
+      ctx.fill();
+    }
+    ctx.strokeStyle = theme.selection;
+    ctx.globalAlpha = alpha * (state === "valid" ? 0.55 : 1);
+    ctx.lineWidth = state === "valid" ? 1 : 2;
+    ctx.stroke();
+  } finally {
+    ctx.restore();
+  }
+}
+
+/**
  * Paints dynamic per-frame highlights (selection, multi-selection, hover,
  * focus ring, SHA underline / copied check) on top of blitted static strips.
  */

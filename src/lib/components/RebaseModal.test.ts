@@ -114,3 +114,11 @@ describe("RebaseModal autosquash and update-refs controls", () => {
     expect(body).toContain("Update stacked branch refs");
   });
 });
+
+describe("RebaseModal initialOnto pre-fill", () => {
+  it("accepts an optional initialOnto prop and prefers it over defaultBranch on open", () => {
+    expect(source).toContain("initialOnto = null");
+    expect(source).toContain("initialOnto?: string | null");
+    expect(source).toContain('const resolvedOnto = initialOnto?.trim() || defaultBranch || "main";');
+  });
+});

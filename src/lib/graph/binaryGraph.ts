@@ -383,7 +383,7 @@ async function inflateRawBounded(
         total += value.byteLength;
         if (total >= limit) {
           overflowed = true;
-          await reader.cancel("GPBG inflated summary_bytes exceeded expected length");
+          await reader.cancel("GPBG summaries inflated past their expected length");
           break;
         }
         chunks.push(value);
