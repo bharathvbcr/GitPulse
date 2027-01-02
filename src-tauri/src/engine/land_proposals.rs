@@ -1021,6 +1021,43 @@ fn verify_commit_oid(repo: &Path, oid: &str, label: &str) -> Result<(), CommandE
     Ok(())
 }
 
+/// Returns whether any proposal refs currently exist for `branch` under
+/// `refs/gitpulse/proposals/<hash16>/`.
+///
+/// Uses in-process `gix` ref prefix iteration when `gix` is active (spawning
+/// zero Git subprocesses), and falls back to a single `git for-each-ref --count=1`
+/// probe when `has_quarantine_gix_blockers` or reftables disable `gix`.
+pub(crate) fn has_any_proposals_for_branch(
+    repo: &Path,
+    branch: &str,
+) -> Result<bool, CommandError> {
+    let prefix = format!("{PROPOSAL_REF_PREFIX}{}/", branch_proposal_hash(branch)?);
+    #[cfg(test)]
+    let skip_gix = crate::engine::process::forced_failure_matches_arg("for-each-ref");
+    #[cfg(not(test))]
+    let skip_gix = false;
+    if !skip_gix {
+        if let Ok(Some(gix_repo)) = crate::engine::gix_pool::open_repo(repo, "gix proposal prefix")
+        {
+            if !crate::engine::land_queue::has_quarantine_gix_blockers(
+                &gix_repo,
+                gix_repo.common_dir(),
+            ) {
+                if let Ok(refs) = gix_repo.references() {
+                    if let Ok(mut iter) = refs.prefixed(prefix.as_str()) {
+                        return Ok(iter.next().is_some());
+                    }
+                }
+            }
+        }
+    }
+    let raw = git_text(
+        repo,
+        &["for-each-ref", "--count=1", "--format=%(refname)", &prefix],
+    )?;
+    Ok(raw.lines().any(|line| !line.trim().is_empty()))
+}
+
 /// Reads an exact ref target without Git DWIM fallback. Returns `None` if absent.
 /// Rejects symbolic refs and non-commit targets.
 fn read_exact_proposal_ref(
@@ -1028,9 +1065,19 @@ fn read_exact_proposal_ref(
     ref_name: &str,
 ) -> Result<Option<(String, i64)>, CommandError> {
     validate_proposal_ref(ref_name)?;
-    if let Ok(Some(gix_repo)) = crate::engine::gix_pool::open_repo(repo, "gix proposal ref") {
-        if matches!(gix_repo.try_find_reference(ref_name), Ok(None)) {
-            return Ok(None);
+    #[cfg(test)]
+    let skip_gix = crate::engine::process::forced_failure_matches_arg("for-each-ref");
+    #[cfg(not(test))]
+    let skip_gix = false;
+    if !skip_gix {
+        if let Ok(Some(gix_repo)) = crate::engine::gix_pool::open_repo(repo, "gix proposal ref") {
+            if !crate::engine::land_queue::has_quarantine_gix_blockers(
+                &gix_repo,
+                gix_repo.common_dir(),
+            ) && matches!(gix_repo.try_find_reference(ref_name), Ok(None))
+            {
+                return Ok(None);
+            }
         }
     }
     let raw = git_text(

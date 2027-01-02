@@ -2755,32 +2755,7 @@ impl LandQueueRegistry {
             });
         }
 
-        let verified_tree_run = git_captured(
-            &req.repo,
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("{candidate_commit_oid}^{{tree}}"),
-            ],
-        )
-        .map_err(|e| LandError::Failed {
-            message: e.into_message(),
-        })?
-        .require_complete("git rev-parse")
-        .map_err(|e| LandError::Failed {
-            message: e.into_message(),
-        })?;
-        if !verified_tree_run.success {
-            return Err(LandError::Failed {
-                message: format!(
-                    "failed to resolve verified tree for {candidate_commit_oid}: {}",
-                    String::from_utf8_lossy(&verified_tree_run.stderr).trim()
-                ),
-            });
-        }
-        let verified_tree_oid = String::from_utf8_lossy(&verified_tree_run.stdout)
-            .trim()
-            .to_string();
+        let verified_tree_oid = read_commit_tree_oid(&req.repo, &candidate_commit_oid)?;
 
         let decision = decide_land(&LandDecisionInput {
             answer: Some(&req.answer),
@@ -5508,30 +5483,6 @@ impl LandQueueRegistry {
             });
         }
 
-        // Publish our candidate tip + quarantine chain so a successor slot
-        // (effective_speculative_depth >= 3) can chain on top of this candidate
-        // while we run scratch verification.
-        if !attempt.members.is_empty() && attempt.cur_tip != spec_base_tip {
-            if let Some((reg_ref, pipeline, generation, candidate_chain)) = pipeline_ctx {
-                let chain = attempt.quarantine.quarantine_chain();
-                {
-                    let mut slot_tip = candidate_chain
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *slot_tip = Some((attempt.cur_tip.clone(), chain.clone()));
-                }
-                SpeculativeTrainPipeline::try_spawn_successor_shared(
-                    pipeline,
-                    reg_ref,
-                    lane,
-                    &repo,
-                    generation,
-                    &attempt.cur_tip,
-                    chain,
-                );
-            }
-        }
-
         let has_auto_resolved = !attempt.auto_resolved_verdicts.is_empty();
         let candidate_tree_oid = attempt
             .cur_tree_oid
@@ -5757,6 +5708,30 @@ impl LandQueueRegistry {
                     base_tip: spec_base_tip.to_string(),
                     prepared: SpeculativePrepOutcome::NeedsFullExecution("resolution_not_verified"),
                 });
+            }
+        }
+
+        // Only publish our candidate tip + quarantine chain and spawn a
+        // successor slot after scratch verification and `decide_land` have both
+        // succeeded, so doomed slots never burn SpawnGate tokens or worktree I/O.
+        if !attempt.members.is_empty() && attempt.cur_tip != spec_base_tip {
+            if let Some((reg_ref, pipeline, generation, candidate_chain)) = pipeline_ctx {
+                let chain = attempt.quarantine.quarantine_chain();
+                {
+                    let mut slot_tip = candidate_chain
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *slot_tip = Some((attempt.cur_tip.clone(), chain.clone()));
+                }
+                SpeculativeTrainPipeline::try_spawn_successor_shared(
+                    pipeline,
+                    reg_ref,
+                    lane,
+                    &repo,
+                    generation,
+                    &attempt.cur_tip,
+                    chain,
+                );
             }
         }
 
@@ -8277,7 +8252,9 @@ impl SpeculativeTrainPipeline {
         match prepared {
             Ok(Some(spec)) => {
                 if spec.base_tip == published_tip && head.base_tip == published_tip {
-                    self.try_top_up_from_tail(reg_ref, lane, repo, &spec);
+                    if matches!(spec.prepared, SpeculativePrepOutcome::Ready(_)) {
+                        self.try_top_up_from_tail(reg_ref, lane, repo, &spec);
+                    }
                     BatchExecutionNext::PromotedSpeculative(Box::new(spec))
                 } else {
                     reg_ref.report_reclaimed_slot(
@@ -8314,6 +8291,9 @@ impl SpeculativeTrainPipeline {
         repo: &Path,
         promoted_head: &SpeculativePrepared,
     ) {
+        if !matches!(promoted_head.prepared, SpeculativePrepOutcome::Ready(_)) {
+            return;
+        }
         if !self.reclaimed_batches.is_empty() {
             return;
         }
@@ -8417,6 +8397,15 @@ fn deliver_batch_outcomes(
     mut lane_plan_meta: Vec<LandPlanMeta>,
     #[cfg(test)] verdict_cache_hits: &std::sync::atomic::AtomicUsize,
 ) {
+    let any_clean_land = final_outcomes
+        .iter()
+        .any(|slot| matches!(slot, Some(Ok(outcome)) if outcome.reverted_by.is_none()));
+    let branch_has_proposals = if any_clean_land {
+        crate::engine::land_proposals::has_any_proposals_for_branch(repo, target_branch)
+            .unwrap_or(true)
+    } else {
+        false
+    };
     for (idx, entry) in batch.into_iter().enumerate() {
         let res = final_outcomes[idx]
             .clone()
@@ -8425,7 +8414,9 @@ fn deliver_batch_outcomes(
             }));
         let proposal_ref = match &res {
             Ok(outcome) if outcome.reverted_by.is_none() => {
-                drop_proposal_best_effort(repo, target_branch, &entry.req.source_oid);
+                if branch_has_proposals {
+                    drop_proposal_best_effort(repo, target_branch, &entry.req.source_oid);
+                }
                 None
             }
             Err(LandError::Conflict { .. }) => create_conflict_proposal_best_effort(
@@ -8463,19 +8454,7 @@ fn query_branch_impact_devmap(repo: &Path, tip: &str, source_oid: &str) -> Optio
     if !is_full_oid(source_oid) {
         return None;
     }
-    let range = format!("{tip}...{source_oid}");
-    let diff = git_captured(repo, &["diff", "--name-only", &range])
-        .and_then(|out| out.require_complete("git diff"))
-        .ok()?;
-    if !diff.success {
-        return None;
-    }
-    let seeds: Vec<String> = String::from_utf8_lossy(&diff.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.replace('\\', "/"))
-        .collect();
+    let seeds = diff_three_dot_name_only(repo, tip, source_oid)?;
     if seeds.is_empty() {
         return None;
     }
@@ -8803,8 +8782,42 @@ fn jittered_cas_backoff(attempt: usize) -> Duration {
     Duration::from_millis(CAS_BACKOFF_MIN_MS + (rand_val % span))
 }
 
+fn read_target_tip_gix(repo: &Path, full_ref: &str) -> Result<Option<String>, LandError> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("for-each-ref") {
+        return Ok(None);
+    }
+    let Ok(Some(gix_repo)) = crate::engine::gix_pool::open_repo(repo, "gix target tip") else {
+        return Ok(None);
+    };
+    if has_quarantine_gix_blockers(&gix_repo, gix_repo.common_dir()) {
+        return Ok(None);
+    }
+    let result = match gix_repo.try_find_reference(full_ref) {
+        Ok(Some(mut reference)) => {
+            let Ok(id) = reference.peel_to_id() else {
+                return Ok(None);
+            };
+            let oid = id.detach().to_hex().to_string();
+            if is_full_oid(&oid) {
+                Ok(Some(oid))
+            } else {
+                Ok(None)
+            }
+        }
+        Ok(None) => Err(LandError::InvalidArgument {
+            message: format!("target branch {full_ref} does not exist"),
+        }),
+        Err(_) => Ok(None),
+    };
+    result
+}
+
 fn read_target_tip(repo: &Path, target_branch: &str) -> Result<String, LandError> {
     let full_ref = format!("refs/heads/{target_branch}");
+    if let Some(oid) = read_target_tip_gix(repo, &full_ref)? {
+        return Ok(oid);
+    }
     let run = git_captured(
         repo,
         &[
@@ -8874,7 +8887,37 @@ fn drop_proposal_best_effort(repo: &Path, target_branch: &str, source_oid: &str)
     }
 }
 
+fn read_commit_tree_oid_gix(repo: &Path, commit_oid: &str) -> Option<String> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("rev-parse") {
+        return None;
+    }
+    let gix_repo = crate::engine::gix_pool::open_repo(repo, "gix commit tree")
+        .ok()
+        .flatten()?;
+    if has_quarantine_gix_blockers(&gix_repo, gix_repo.common_dir()) {
+        return None;
+    }
+    let oid = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
+    let obj = gix_repo.try_find_object(oid).ok()??;
+    if obj.kind != gix::object::Kind::Commit {
+        return None;
+    }
+    let tree = obj
+        .try_into_commit()
+        .ok()?
+        .tree_id()
+        .ok()?
+        .detach()
+        .to_hex()
+        .to_string();
+    crate::engine::land_proposals::is_full_lowercase_oid(&tree).then_some(tree)
+}
+
 fn read_commit_tree_oid(repo: &Path, commit_oid: &str) -> Result<String, LandError> {
+    if let Some(tree) = read_commit_tree_oid_gix(repo, commit_oid) {
+        return Ok(tree);
+    }
     let spec = format!("{commit_oid}^{{tree}}");
     let run = git_captured(repo, &["rev-parse", "--verify", &spec])
         .map_err(|e| LandError::Failed {
@@ -9786,9 +9829,184 @@ pub(super) fn process_git_env_diverges_from_git_children() -> bool {
     std::env::var_os("GIT_CONFIG_SYSTEM").is_some() && !nosystem
 }
 
+const MAX_GIX_TREE_DIFF_ENTRIES: usize = 100_000;
+const MAX_GIX_TREE_DIFF_DEPTH: usize = 128;
+
+fn collect_tree_leaf_paths_gix(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Option<()> {
+    if depth > MAX_GIX_TREE_DIFF_DEPTH || out.len() > MAX_GIX_TREE_DIFF_ENTRIES {
+        return None;
+    }
+    let tree = repo.find_tree(tree_id).ok()?;
+    for entry in tree.iter() {
+        let entry = entry.ok()?;
+        let name = std::str::from_utf8(entry.filename()).ok()?;
+        let path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if entry.mode().is_tree() {
+            collect_tree_leaf_paths_gix(repo, entry.oid().to_owned(), &path, depth + 1, out)?;
+        } else {
+            out.push(path);
+            if out.len() > MAX_GIX_TREE_DIFF_ENTRIES {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn diff_trees_name_only_gix(
+    repo: &gix::Repository,
+    base_tree_id: gix::ObjectId,
+    source_tree_id: gix::ObjectId,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Option<()> {
+    if base_tree_id == source_tree_id {
+        return Some(());
+    }
+    if depth > MAX_GIX_TREE_DIFF_DEPTH || out.len() > MAX_GIX_TREE_DIFF_ENTRIES {
+        return None;
+    }
+    let base_tree = repo.find_tree(base_tree_id).ok()?;
+    let source_tree = repo.find_tree(source_tree_id).ok()?;
+    let mut base_entries: HashMap<String, (gix::objs::tree::EntryMode, gix::ObjectId)> =
+        HashMap::new();
+    for entry in base_tree.iter() {
+        let entry = entry.ok()?;
+        let name = std::str::from_utf8(entry.filename()).ok()?.to_string();
+        base_entries.insert(name, (entry.mode(), entry.oid().to_owned()));
+    }
+    for entry in source_tree.iter() {
+        let entry = entry.ok()?;
+        let name = std::str::from_utf8(entry.filename()).ok()?;
+        let src_mode = entry.mode();
+        let src_oid = entry.oid().to_owned();
+        let path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match base_entries.remove(name) {
+            Some((base_mode, base_oid)) => {
+                if base_mode == src_mode && base_oid == src_oid {
+                    continue;
+                }
+                if base_mode.is_tree() && src_mode.is_tree() {
+                    diff_trees_name_only_gix(repo, base_oid, src_oid, &path, depth + 1, out)?;
+                } else if base_mode.is_tree() {
+                    collect_tree_leaf_paths_gix(repo, base_oid, &path, depth + 1, out)?;
+                    out.push(path);
+                } else if src_mode.is_tree() {
+                    out.push(path.clone());
+                    collect_tree_leaf_paths_gix(repo, src_oid, &path, depth + 1, out)?;
+                } else {
+                    out.push(path);
+                }
+            }
+            None => {
+                if src_mode.is_tree() {
+                    collect_tree_leaf_paths_gix(repo, src_oid, &path, depth + 1, out)?;
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        if out.len() > MAX_GIX_TREE_DIFF_ENTRIES {
+            return None;
+        }
+    }
+    for (name, (base_mode, base_oid)) in base_entries {
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if base_mode.is_tree() {
+            collect_tree_leaf_paths_gix(repo, base_oid, &path, depth + 1, out)?;
+        } else {
+            out.push(path);
+        }
+        if out.len() > MAX_GIX_TREE_DIFF_ENTRIES {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn diff_three_dot_name_only_gix(repo: &Path, tip: &str, source_oid: &str) -> Option<Vec<String>> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("diff") {
+        return None;
+    }
+    let gix_repo = crate::engine::gix_pool::open_repo(repo, "gix branch impact diff")
+        .ok()
+        .flatten()?;
+    if has_quarantine_gix_blockers(&gix_repo, gix_repo.common_dir()) {
+        return None;
+    }
+    let bases = crate::engine::gix_pool::merge_bases_against(repo, tip, &[source_oid])
+        .ok()
+        .flatten()?;
+    let base_hex = bases.get(source_oid)?.as_deref()?;
+    let base_oid = gix::ObjectId::from_hex(base_hex.as_bytes()).ok()?;
+    let src_oid = gix::ObjectId::from_hex(source_oid.as_bytes()).ok()?;
+    let base_tree_id = gix_repo
+        .try_find_object(base_oid)
+        .ok()??
+        .try_into_commit()
+        .ok()?
+        .tree_id()
+        .ok()?
+        .detach();
+    let src_tree_id = gix_repo
+        .try_find_object(src_oid)
+        .ok()??
+        .try_into_commit()
+        .ok()?
+        .tree_id()
+        .ok()?
+        .detach();
+    let mut changed = Vec::new();
+    diff_trees_name_only_gix(&gix_repo, base_tree_id, src_tree_id, "", 0, &mut changed)?;
+    changed.sort();
+    changed.dedup();
+    Some(changed)
+}
+
+fn diff_three_dot_name_only(repo: &Path, tip: &str, source_oid: &str) -> Option<Vec<String>> {
+    if let Some(paths) = diff_three_dot_name_only_gix(repo, tip, source_oid) {
+        return Some(paths);
+    }
+    let range = format!("{tip}...{source_oid}");
+    let diff = git_captured(repo, &["diff", "--name-only", &range])
+        .and_then(|out| out.require_complete("git diff"))
+        .ok()?;
+    if !diff.success {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&diff.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.replace('\\', "/"))
+            .collect(),
+    )
+}
+
 /// Whether the in-process reader could answer differently from git here, so
 /// the whole session goes to git. Anything it cannot read counts as a blocker.
-fn has_quarantine_gix_blockers(repo: &gix::Repository, common_dir: &Path) -> bool {
+pub(crate) fn has_quarantine_gix_blockers(repo: &gix::Repository, common_dir: &Path) -> bool {
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return true;
     }
@@ -25423,6 +25641,302 @@ exit {code}
         assert!(
             verify_calls.load(Ordering::SeqCst) >= 1,
             "speculative slot should pre-verify the compatible batch"
+        );
+    }
+
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn speculative_slot_verification_failure_spawns_zero_successor_slots() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid1 = make_branch_commit(repo, "sf-b1", "sf_1.txt", "one\n", &base);
+        let oid2 = make_branch_commit(repo, "sf-b2", "sf_2.txt", "two\n", &base);
+
+        // Case 1: check_failed during scratch verification must spawn zero successor slots.
+        let failing_verifier: ScratchVerifier =
+            Arc::new(|_scratch, _candidate| Err("intentional check failure".to_string()));
+        let reg = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(1),
+                initial_max_size: 1,
+                hard_cap: 1,
+                speculative_train_enabled: true,
+                speculative_train_depth: 3,
+                ..LandQueueConfig::default()
+            },
+            failing_verifier,
+        )));
+
+        let lane = Arc::new(Lane {
+            key: LaneKey {
+                repo_common_dir: repo.join(".git"),
+                target_branch: "main".to_string(),
+            },
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            max_size: Mutex::new(1),
+            conflict_cache: Mutex::new(ConflictVerdictCache::new()),
+            active_speculation: Mutex::new(ActiveSpeculationState::default()),
+        });
+        {
+            let mut q = lane.queue.lock().unwrap();
+            let past = Instant::now() - Duration::from_secs(1);
+            for (id, (branch, oid)) in [("sf-b1", &oid1), ("sf-b2", &oid2)].into_iter().enumerate()
+            {
+                let mut req = app_request(repo, branch, "main", oid);
+                req.verify_in_scratch = true;
+                q.push_back(Arc::new(QueueEntry {
+                    id: (id + 1) as u64,
+                    req,
+                    enqueued: past,
+                    state: Mutex::new(EntryState::Queued),
+                    outcome: Mutex::new(None),
+                    plan_meta: Mutex::new(LandPlanMeta::default()),
+                    secret_refusal: OnceLock::new(),
+                    done_cv: Condvar::new(),
+                }));
+            }
+        }
+
+        let mut pipeline = SpeculativeTrainPipeline::new();
+        let candidate_chain: SpeculativeCandidateChain = Arc::new(Mutex::new(None));
+        let reg_ref = RegistryRef::Arc(Arc::clone(&reg));
+        let abort_flag = AtomicBool::new(false);
+        let stop_waiting = AtomicBool::new(false);
+        let holds_batch = AtomicBool::new(false);
+
+        let prepared = reg
+            .run_speculative_slot_in_pipeline(
+                Some((&reg_ref, &pipeline.shared, 0, &candidate_chain)),
+                &lane,
+                &base,
+                1,
+                Vec::new(),
+                &abort_flag,
+                &stop_waiting,
+                &holds_batch,
+            )
+            .expect("slot 1 must return a SpeculativePrepared outcome");
+
+        let spawned_slots = pipeline.shared.lock().unwrap().slots.len();
+        let published_chain = candidate_chain.lock().unwrap().is_some();
+        pipeline.abort_and_drain(&reg, &lane);
+
+        assert!(
+            matches!(
+                prepared.prepared,
+                SpeculativePrepOutcome::NeedsFullExecution("check_failed")
+            ),
+            "slot 1 must return NeedsFullExecution(\"check_failed\")"
+        );
+        assert_eq!(
+            spawned_slots, 0,
+            "a slot failing with check_failed must spawn zero successor slots"
+        );
+        assert!(
+            !published_chain,
+            "a slot failing with check_failed must not publish a candidate_chain"
+        );
+    }
+
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn promote_needs_full_execution_head_spawns_zero_tail_top_up_slots() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid1 = make_branch_commit(repo, "tu-b1", "tu_1.txt", "one\n", &base);
+        let oid2 = make_branch_commit(repo, "tu-b2", "tu_2.txt", "two\n", &base);
+        let oid3 = make_branch_commit(repo, "tu-b3", "tu_3.txt", "three\n", &base);
+
+        let reg = Arc::new(speculation_unthrottled(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(1),
+                initial_max_size: 1,
+                hard_cap: 1,
+                speculative_train_enabled: true,
+                speculative_train_depth: 3,
+                ..LandQueueConfig::default()
+            },
+            Arc::new(|_scratch, _candidate| Ok(())),
+        )));
+        let reg_ref = RegistryRef::Arc(Arc::clone(&reg));
+
+        let lane = Arc::new(Lane {
+            key: LaneKey {
+                repo_common_dir: repo.join(".git"),
+                target_branch: "main".to_string(),
+            },
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            max_size: Mutex::new(1),
+            conflict_cache: Mutex::new(ConflictVerdictCache::new()),
+            active_speculation: Mutex::new(ActiveSpeculationState::default()),
+        });
+        let mk_entry = |id: u64, branch: &str, oid: &str| {
+            Arc::new(QueueEntry {
+                id,
+                req: app_request(repo, branch, "main", oid),
+                enqueued: Instant::now() - Duration::from_secs(1),
+                state: Mutex::new(EntryState::Queued),
+                outcome: Mutex::new(None),
+                plan_meta: Mutex::new(LandPlanMeta::default()),
+                secret_refusal: OnceLock::new(),
+                done_cv: Condvar::new(),
+            })
+        };
+        let head_entry = mk_entry(1, "tu-b1", &oid1);
+        lane.queue
+            .lock()
+            .unwrap()
+            .push_back(mk_entry(3, "tu-b3", &oid3));
+
+        // Slot 1 (head): already finished with NeedsFullExecution("check_failed").
+        let (head_tx, head_rx) = std::sync::mpsc::sync_channel(1);
+        let _ = head_tx.send(Some(SpeculativePrepared {
+            batch: vec![head_entry],
+            base_tip: base.clone(),
+            prepared: SpeculativePrepOutcome::NeedsFullExecution("check_failed"),
+        }));
+        let head_abort = Arc::new(AtomicBool::new(false));
+        let head_handle = SpeculativeSlotHandle {
+            slot_index: 1,
+            base_tip: base.clone(),
+            repo: repo.to_path_buf(),
+            abort_flag: Arc::clone(&head_abort),
+            stop_waiting: Arc::new(AtomicBool::new(false)),
+            candidate_chain: Arc::new(Mutex::new(None)),
+            holds_batch: Arc::new(AtomicBool::new(true)),
+            handle: std::thread::spawn(|| {}),
+            result: head_rx,
+        };
+
+        // Slot 2 (trailing): has published a tail_chain and waits until aborted.
+        let tail_abort = Arc::new(AtomicBool::new(false));
+        let tail_abort_wait = Arc::clone(&tail_abort);
+        let (_tail_tx, tail_rx) = std::sync::mpsc::sync_channel(1);
+        let tail_handle = SpeculativeSlotHandle {
+            slot_index: 2,
+            base_tip: oid1.clone(),
+            repo: repo.to_path_buf(),
+            abort_flag: tail_abort,
+            stop_waiting: Arc::new(AtomicBool::new(false)),
+            candidate_chain: Arc::new(Mutex::new(Some((oid2.clone(), Vec::new())))),
+            holds_batch: Arc::new(AtomicBool::new(true)),
+            handle: std::thread::spawn(move || {
+                crate::test_support::wait_until(Duration::from_secs(5), || {
+                    tail_abort_wait.load(Ordering::Acquire)
+                });
+            }),
+            result: tail_rx,
+        };
+
+        let mut pipeline = SpeculativeTrainPipeline::new();
+        {
+            let mut shared = pipeline.shared.lock().unwrap();
+            shared.slots.push_back(head_handle);
+            shared.slots.push_back(tail_handle);
+        }
+
+        let promoted = pipeline.promote_head_or_invalidate(&reg_ref, &lane, repo, Some(&base));
+        let slots_after_promote = pipeline.shared.lock().unwrap().slots.len();
+        pipeline.abort_and_drain(&reg, &lane);
+
+        assert!(
+            matches!(
+                promoted,
+                BatchExecutionNext::PromotedSpeculative(ref spec)
+                    if matches!(spec.prepared, SpeculativePrepOutcome::NeedsFullExecution("check_failed"))
+            ),
+            "head slot must still be returned for execute_speculative_or_rebuild to abort_and_drain"
+        );
+        assert_eq!(
+            slots_after_promote, 1,
+            "promoting a NeedsFullExecution head must spawn zero tail top-up slots (only the existing trailing slot should remain before abort_and_drain)"
+        );
+    }
+
+    #[test]
+    fn clean_batch_landing_spawns_zero_per_branch_read_subprocesses_with_gix() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let mut branch_oids = Vec::new();
+        for i in 0..5 {
+            let branch = format!("gix-read-{i}");
+            let file = format!("gix_read_{i}.txt");
+            let oid = make_branch_commit(repo, &branch, &file, &format!("val {i}\n"), &base);
+            branch_oids.push((branch, oid));
+        }
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(10),
+                initial_max_size: 5,
+                hard_cap: 5,
+                ..LandQueueConfig::default()
+            },
+            Arc::new(|_scratch, _candidate| Ok(())),
+        ));
+
+        let spawns_before = crate::engine::process::spawn_log::spawns_in(repo).len();
+
+        let requests: Vec<LandRequest> = branch_oids
+            .iter()
+            .map(|(branch, oid)| {
+                let mut req = app_request(repo, branch, "main", oid);
+                req.verify_in_scratch = true;
+                req
+            })
+            .collect();
+        let outcomes = registry.submit_batch(requests);
+        for outcome in &outcomes {
+            assert!(outcome.is_ok(), "clean branch must land: {outcome:?}");
+        }
+
+        // Also directly exercise the per-branch read helpers that must run in-process with gix.
+        let tip = read_target_tip(repo, "main").expect("read_target_tip must succeed");
+        let _tree = read_commit_tree_oid(repo, &tip).expect("read_commit_tree_oid must succeed");
+        let _already = check_already_landed(repo, "refs/heads/main", &branch_oids[0].1, &tip)
+            .expect("check_already_landed must succeed");
+        let _impact = query_branch_impact_devmap(repo, &base, &branch_oids[0].1);
+        let _dropped =
+            crate::engine::land_proposals::drop_proposal(repo, "main", &branch_oids[0].1)
+                .expect("drop_proposal must succeed");
+
+        let new_spawns: Vec<Vec<String>> = crate::engine::process::spawn_log::spawns_in(repo)
+            .into_iter()
+            .skip(spawns_before)
+            .collect();
+
+        let forbidden = |subcmd: &str| {
+            new_spawns
+                .iter()
+                .filter(|args| args.iter().any(|a| a == subcmd))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        assert!(
+            forbidden("rev-parse").is_empty(),
+            "expected zero git rev-parse subprocesses with gix active, saw: {:?}",
+            forbidden("rev-parse")
+        );
+        assert!(
+            forbidden("diff").is_empty(),
+            "expected zero git diff subprocesses with gix active, saw: {:?}",
+            forbidden("diff")
+        );
+        assert!(
+            forbidden("for-each-ref").is_empty(),
+            "expected zero git for-each-ref subprocesses with gix active, saw: {:?}",
+            forbidden("for-each-ref")
+        );
+        assert!(
+            forbidden("merge-base").is_empty(),
+            "expected zero git merge-base subprocesses with gix active, saw: {:?}",
+            forbidden("merge-base")
         );
     }
 }
