@@ -130,6 +130,62 @@ impl PeerPolicy {
         Ok(())
     }
 
+    /// Verifies that the peer's executable is not in [`DENIED_BINARIES`]
+    /// (including Linux `" (deleted)"` variants).
+    pub fn check_not_denied(&self, peer: &PeerIdentity) -> Result<(), String> {
+        if let Some(denied) = denied_binary_name(peer) {
+            return Err(format!("binary '{denied}' is explicitly denied access"));
+        }
+        Ok(())
+    }
+
+    /// Authorizes a request over a pre-connected `socketpair` connection bound
+    /// to an immutable set of allowed scopes.
+    ///
+    /// Rules (fail-closed):
+    /// 1. Peer UID must equal `self.expected_uid`.
+    /// 2. If the peer's binary name (including unlinked `" (deleted)"` variants)
+    ///    is in [`DENIED_BINARIES`], ALWAYS reject.
+    /// 3. `scope` MUST be present in `allowed_scopes`.
+    pub fn authorize_bound_scope(
+        &self,
+        peer: &PeerIdentity,
+        scope: Scope,
+        allowed_scopes: &std::collections::BTreeSet<Scope>,
+    ) -> Result<(), String> {
+        self.check_uid(peer)?;
+        if let Some(denied) = denied_binary_name(peer) {
+            return Err(format!(
+                "binary '{denied}' is explicitly denied access to scope '{}'",
+                scope.as_str()
+            ));
+        }
+        if !allowed_scopes.contains(&scope) {
+            return Err(format!(
+                "connection is not bound for scope '{}'",
+                scope.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Authorizes an in-memory rotation request over a pre-connected `socketpair`
+    /// connection bound with `admin` privileges.
+    pub fn authorize_bound_rotate(
+        &self,
+        peer: &PeerIdentity,
+        allow_rotate: bool,
+    ) -> Result<(), String> {
+        self.check_uid(peer)?;
+        if let Some(denied) = denied_binary_name(peer) {
+            return Err(format!("binary '{denied}' is denied rotation privileges"));
+        }
+        if !allow_rotate {
+            return Err("connection is not bound with admin rotation privileges".into());
+        }
+        Ok(())
+    }
+
     /// Verifies whether `peer` is allowed to access `scope`.
     ///
     /// Rules (fail-closed):

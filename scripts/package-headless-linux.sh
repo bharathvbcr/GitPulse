@@ -84,9 +84,16 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     --bin waylode-hook \
     --bin waylode-ptyd \
     --bin waylode-rustc
+  cargo build \
+    --manifest-path "$REPO_ROOT/crates/waylode-cred-broker/Cargo.toml" \
+    --locked \
+    --release \
+    --target "$TARGET" \
+    --bin waylode-cred-broker
 fi
 
 BIN_DIR="$REPO_ROOT/src-tauri/target/$TARGET/release"
+BROKER_BIN="$REPO_ROOT/crates/waylode-cred-broker/target/$TARGET/release/waylode-cred-broker"
 SAFE_VERSION="$(printf '%s' "$VERSION" | sed 's/[^A-Za-z0-9._+-]/-/g')"
 STAGE_NAME="waylode-headless-${SAFE_VERSION}-${TARGET}"
 ARCHIVE_NAME="${STAGE_NAME}.tar.gz"
@@ -103,6 +110,11 @@ for bin in "${BINS[@]}"; do
   fi
   install -m 0755 "$BIN_DIR/$bin" "$TMP_DIR/$STAGE_NAME/$bin"
 done
+if [ ! -x "$BROKER_BIN" ]; then
+  echo "Error: expected executable $BROKER_BIN" >&2
+  exit 1
+fi
+install -m 0755 "$BROKER_BIN" "$TMP_DIR/$STAGE_NAME/waylode-cred-broker"
 
 tar -C "$TMP_DIR" -czf "$OUT_DIR/$ARCHIVE_NAME" "$STAGE_NAME"
 (
