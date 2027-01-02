@@ -3,27 +3,39 @@
 
 //! Centralized Waylode directory layout (`PathLayout`) with Linux XDG separation.
 //!
-//! Three distinct roots separate user configuration, durable mutable state, and
-//! ephemeral runtime locks/sockets:
+//! Five distinct roots separate user configuration, durable mutable state,
+//! ephemeral runtime locks/sockets, rebuildable caches, and durable logs:
 //!
-//! - [`PathLayout::config_dir`]: `tools.json`, Tier-A user config, `spend-breakers.json`.
+//! - [`PathLayout::config_dir`]: `tools.json`, Tier-A user config, `spend-breakers.json`,
+//!   `labs-entitlement.token`.
 //! - [`PathLayout::state_dir`]: `workbench.sqlite`, `repository-trust-v1/`,
 //!   `terminal-sessions.v1.jsonl`, `agy-workspaces/`, `spend-snapshot.json`,
-//!   `spend-live.jsonl`, and other durable per-user state.
+//!   `spend-live.jsonl`, `container-lanes/`, and other durable per-user state.
 //! - [`PathLayout::runtime_dir`]: `wayloded/`, `pty-host/`, `manvi-host/serve.sock`,
 //!   `agent-notify.sock`, `approval-broker.sock`.
+//! - [`PathLayout::cache_dir`]: rebuildable indexes and caches (turn checkpoints,
+//!   churn stores).
+//! - [`PathLayout::log_dir`]: durable rotating logs, crash markers, and awake
+//!   handoff logs.
 //! - [`lock_dir`]: the locks of the one app, daemon and terminal host of a
 //!   profile, in one place whatever the environment of the process.
 //!
 //! Precedence (deterministic, rejecting relative paths):
-//! 1. Explicit category override (`WAYLODE_CONFIG_DIR`, `WAYLODE_STATE_DIR`, `WAYLODE_RUNTIME_DIR`).
-//! 2. `WAYLODE_HOME` (`<home>/config`, `<home>/state`, `<home>/runtime`).
+//! 1. Explicit category override (`WAYLODE_CONFIG_DIR`, `WAYLODE_STATE_DIR`,
+//!    `WAYLODE_RUNTIME_DIR`, `WAYLODE_CACHE_DIR`, `WAYLODE_LOG_DIR` / `GITPULSE_LOG_DIR`).
+//!    For logs, `<WAYLODE_STATE_DIR>/logs` is checked after `WAYLODE_LOG_DIR` /
+//!    `GITPULSE_LOG_DIR` and before `<WAYLODE_HOME>/logs`.
+//! 2. `WAYLODE_HOME` (`<home>/config`, `<home>/state`, `<home>/runtime`,
+//!    `<home>/cache`, `<home>/logs`).
 //! 3. Platform defaults:
-//!    - macOS: `~/Library/Application Support/Waylode` (unified)
-//!    - Windows: `%APPDATA%\Waylode` (unified)
+//!    - macOS: `~/Library/Application Support/Waylode` (config/state/runtime),
+//!      `~/Library/Caches/Waylode` (cache), `~/Library/Logs/Waylode` (logs)
+//!    - Windows: `%APPDATA%\Waylode` (config/state/runtime),
+//!      `%LOCALAPPDATA%\Waylode\Cache` (cache), `%LOCALAPPDATA%\Waylode\logs` (logs)
 //!    - Linux: `$XDG_CONFIG_HOME/waylode`, `$XDG_STATE_HOME/waylode`,
 //!      `$XDG_RUNTIME_DIR/waylode` (falling back to `<state_dir>/run` when
-//!      `XDG_RUNTIME_DIR` is unset/empty/relative).
+//!      `XDG_RUNTIME_DIR` is unset/empty/relative), `$XDG_CACHE_HOME/waylode`,
+//!      `$XDG_STATE_HOME/waylode` (logs).
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use crate::env_compat::xdg_base;
@@ -38,6 +50,9 @@ pub const WAYLODE_HOME_ENV: &str = "WAYLODE_HOME";
 pub const WAYLODE_CONFIG_DIR_ENV: &str = "WAYLODE_CONFIG_DIR";
 pub const WAYLODE_STATE_DIR_ENV: &str = "WAYLODE_STATE_DIR";
 pub const WAYLODE_RUNTIME_DIR_ENV: &str = "WAYLODE_RUNTIME_DIR";
+pub const WAYLODE_CACHE_DIR_ENV: &str = "WAYLODE_CACHE_DIR";
+pub const WAYLODE_LOG_DIR_ENV: &str = "WAYLODE_LOG_DIR";
+pub const LEGACY_LOG_DIR_ENV: &str = "GITPULSE_LOG_DIR";
 
 /// Channel subdirectory names separating OSS and Labs profile databases.
 pub const CHANNEL_OSS: &str = "oss";
@@ -52,12 +67,15 @@ pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 #[cfg(not(target_os = "macos"))]
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 
-/// Resolved Waylode root directories for configuration, durable state, and runtime files.
+/// Resolved Waylode root directories for configuration, durable state, runtime
+/// files, rebuildable caches, and durable logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathLayout {
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub log_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +173,57 @@ pub(crate) fn platform_runtime_dir(app_name: &str, linux_name: &str) -> Option<P
     }
 }
 
+/// Platform default cache directory for `app_name` / `linux_name` (ignoring `WAYLODE_*` overrides).
+pub(crate) fn platform_cache_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = linux_name;
+        absolute_base(std::env::var_os("HOME"))
+            .map(|home| home.join("Library").join("Caches").join(app_name))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = linux_name;
+        absolute_base(std::env::var_os("LOCALAPPDATA"))
+            .map(|base| base.join(app_name).join("Cache"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app_name;
+        xdg_base(
+            std::env::var_os("XDG_CACHE_HOME"),
+            std::env::var_os("HOME"),
+            ".cache",
+        )
+        .map(|base| base.join(linux_name))
+    }
+}
+
+/// Platform default log directory for `app_name` / `linux_name` (ignoring `WAYLODE_*` overrides).
+pub(crate) fn platform_log_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = linux_name;
+        absolute_base(std::env::var_os("HOME"))
+            .map(|home| home.join("Library").join("Logs").join(app_name))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = linux_name;
+        absolute_base(std::env::var_os("LOCALAPPDATA")).map(|base| base.join(app_name).join("logs"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app_name;
+        xdg_base(
+            std::env::var_os("XDG_STATE_HOME"),
+            std::env::var_os("HOME"),
+            ".local/state",
+        )
+        .map(|base| base.join(linux_name))
+    }
+}
+
 /// Returns `true` when any Waylode path/config override environment variable is
 /// set and non-empty. Legacy `GitPulse` fallbacks and automatic Linux state
 /// migrations are suppressed whenever this returns `true` so hermetic tests and
@@ -165,6 +234,9 @@ pub fn any_override_active() -> bool {
         WAYLODE_CONFIG_DIR_ENV,
         WAYLODE_STATE_DIR_ENV,
         WAYLODE_RUNTIME_DIR_ENV,
+        WAYLODE_CACHE_DIR_ENV,
+        WAYLODE_LOG_DIR_ENV,
+        LEGACY_LOG_DIR_ENV,
     ]
     .into_iter()
     .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
@@ -237,6 +309,55 @@ pub fn runtime_dir() -> Option<PathBuf> {
         EnvOverride::Set(dir) => Some(dir),
         EnvOverride::Invalid => None,
         EnvOverride::Unset => platform_runtime_dir("Waylode", "waylode"),
+    }
+}
+
+/// Resolves Waylode's rebuildable cache directory (turn checkpoint indexes,
+/// churn stores).
+///
+/// Precedence (rejecting relative paths):
+/// 1. `WAYLODE_CACHE_DIR`
+/// 2. `<WAYLODE_HOME>/cache`
+/// 3. Platform cache defaults (`~/Library/Caches/Waylode` on macOS,
+///    `%LOCALAPPDATA%\Waylode\Cache` on Windows, `$XDG_CACHE_HOME/waylode` or
+///    `~/.cache/waylode` on Linux).
+pub fn cache_dir() -> Option<PathBuf> {
+    match resolve_category_override(
+        std::env::var_os(WAYLODE_CACHE_DIR_ENV),
+        std::env::var_os(WAYLODE_HOME_ENV),
+        "cache",
+    ) {
+        EnvOverride::Set(dir) => Some(dir),
+        EnvOverride::Invalid => None,
+        EnvOverride::Unset => platform_cache_dir("Waylode", "waylode"),
+    }
+}
+
+/// Resolves Waylode's durable log directory (rotating process logs, crash
+/// markers, awake handoff logs).
+///
+/// Precedence (rejecting relative paths):
+/// 1. `WAYLODE_LOG_DIR` or legacy `GITPULSE_LOG_DIR`
+/// 2. `<WAYLODE_STATE_DIR>/logs`
+/// 3. `<WAYLODE_HOME>/logs`
+/// 4. Platform log defaults (`~/Library/Logs/Waylode` on macOS,
+///    `%LOCALAPPDATA%\Waylode\logs` on Windows, `$XDG_STATE_HOME/waylode` or
+///    `~/.local/state/waylode` on Linux).
+pub fn log_dir() -> Option<PathBuf> {
+    match read_abs_override(var_os_compat(WAYLODE_LOG_DIR_ENV, LEGACY_LOG_DIR_ENV)) {
+        EnvOverride::Set(dir) => return Some(dir),
+        EnvOverride::Invalid => return None,
+        EnvOverride::Unset => {}
+    }
+    match read_abs_override(std::env::var_os(WAYLODE_STATE_DIR_ENV)) {
+        EnvOverride::Set(state) => return Some(state.join("logs")),
+        EnvOverride::Invalid => return None,
+        EnvOverride::Unset => {}
+    }
+    match read_abs_override(std::env::var_os(WAYLODE_HOME_ENV)) {
+        EnvOverride::Set(home) => Some(home.join("logs")),
+        EnvOverride::Invalid => None,
+        EnvOverride::Unset => platform_log_dir("Waylode", "waylode"),
     }
 }
 
@@ -333,12 +454,14 @@ pub(crate) fn push_folder(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
 }
 
 impl PathLayout {
-    /// Resolves all three roots from the current process environment.
+    /// Resolves all five roots from the current process environment.
     pub fn resolve() -> Option<Self> {
         Some(Self {
             config_dir: config_dir()?,
             state_dir: state_dir()?,
             runtime_dir: runtime_dir()?,
+            cache_dir: cache_dir()?,
+            log_dir: log_dir()?,
         })
     }
 
@@ -621,17 +744,46 @@ mod tests {
         let wl_cfg = root.path().join("custom-cfg");
         let wl_state = root.path().join("custom-state");
         let wl_run = root.path().join("custom-run");
+        let wl_cache = root.path().join("custom-cache");
+        let wl_logs = root.path().join("custom-logs");
+        let gp_logs = root.path().join("legacy-logs");
 
         {
             let _env = bind_env(&serial)
                 .set(WAYLODE_HOME_ENV, &wl_home)
                 .remove(WAYLODE_CONFIG_DIR_ENV)
                 .remove(WAYLODE_STATE_DIR_ENV)
-                .remove(WAYLODE_RUNTIME_DIR_ENV);
+                .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .remove(WAYLODE_CACHE_DIR_ENV)
+                .remove(WAYLODE_LOG_DIR_ENV)
+                .remove(LEGACY_LOG_DIR_ENV);
             let layout = PathLayout::resolve().expect("layout from WAYLODE_HOME");
             assert_eq!(layout.config_dir, wl_home.join("config"));
             assert_eq!(layout.state_dir, wl_home.join("state"));
             assert_eq!(layout.runtime_dir, wl_home.join("runtime"));
+            assert_eq!(layout.cache_dir, wl_home.join("cache"));
+            assert_eq!(layout.log_dir, wl_home.join("logs"));
+            assert!(any_override_active());
+        }
+
+        // WAYLODE_STATE_DIR wins over WAYLODE_HOME for log_dir (<state>/logs).
+        {
+            let _env = bind_env(&serial)
+                .set(WAYLODE_HOME_ENV, &wl_home)
+                .set(WAYLODE_STATE_DIR_ENV, &wl_state)
+                .remove(WAYLODE_LOG_DIR_ENV)
+                .remove(LEGACY_LOG_DIR_ENV);
+            assert_eq!(log_dir(), Some(wl_state.join("logs")));
+        }
+
+        // GITPULSE_LOG_DIR wins over WAYLODE_STATE_DIR and WAYLODE_HOME.
+        {
+            let _env = bind_env(&serial)
+                .set(WAYLODE_HOME_ENV, &wl_home)
+                .set(WAYLODE_STATE_DIR_ENV, &wl_state)
+                .remove(WAYLODE_LOG_DIR_ENV)
+                .set(LEGACY_LOG_DIR_ENV, &gp_logs);
+            assert_eq!(log_dir(), Some(gp_logs.clone()));
             assert!(any_override_active());
         }
 
@@ -640,11 +792,16 @@ mod tests {
                 .set(WAYLODE_HOME_ENV, &wl_home)
                 .set(WAYLODE_CONFIG_DIR_ENV, &wl_cfg)
                 .set(WAYLODE_STATE_DIR_ENV, &wl_state)
-                .set(WAYLODE_RUNTIME_DIR_ENV, &wl_run);
+                .set(WAYLODE_RUNTIME_DIR_ENV, &wl_run)
+                .set(WAYLODE_CACHE_DIR_ENV, &wl_cache)
+                .set(WAYLODE_LOG_DIR_ENV, &wl_logs)
+                .set(LEGACY_LOG_DIR_ENV, &gp_logs);
             let layout = PathLayout::resolve().expect("layout from category overrides");
             assert_eq!(layout.config_dir, wl_cfg);
             assert_eq!(layout.state_dir, wl_state);
             assert_eq!(layout.runtime_dir, wl_run);
+            assert_eq!(layout.cache_dir, wl_cache);
+            assert_eq!(layout.log_dir, wl_logs);
             assert!(any_override_active());
         }
     }
@@ -657,12 +814,18 @@ mod tests {
             WAYLODE_CONFIG_DIR_ENV,
             WAYLODE_STATE_DIR_ENV,
             WAYLODE_RUNTIME_DIR_ENV,
+            WAYLODE_CACHE_DIR_ENV,
+            WAYLODE_LOG_DIR_ENV,
+            LEGACY_LOG_DIR_ENV,
         ] {
             let _env = bind_env(&serial)
                 .remove(WAYLODE_HOME_ENV)
                 .remove(WAYLODE_CONFIG_DIR_ENV)
                 .remove(WAYLODE_STATE_DIR_ENV)
                 .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .remove(WAYLODE_CACHE_DIR_ENV)
+                .remove(WAYLODE_LOG_DIR_ENV)
+                .remove(LEGACY_LOG_DIR_ENV)
                 .set(var, "relative/waylode/dir");
             assert_eq!(
                 PathLayout::resolve(),
@@ -684,6 +847,7 @@ mod tests {
         let xdg_cfg = root.path().join("xdg-cfg");
         let xdg_state = root.path().join("xdg-state");
         let xdg_run = root.path().join("xdg-run");
+        let xdg_cache = root.path().join("xdg-cache");
 
         {
             let _env = bind_env(&serial)
@@ -691,13 +855,19 @@ mod tests {
                 .remove(WAYLODE_CONFIG_DIR_ENV)
                 .remove(WAYLODE_STATE_DIR_ENV)
                 .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .remove(WAYLODE_CACHE_DIR_ENV)
+                .remove(WAYLODE_LOG_DIR_ENV)
+                .remove(LEGACY_LOG_DIR_ENV)
                 .set("XDG_CONFIG_HOME", &xdg_cfg)
                 .set("XDG_STATE_HOME", &xdg_state)
-                .set("XDG_RUNTIME_DIR", &xdg_run);
+                .set("XDG_RUNTIME_DIR", &xdg_run)
+                .set("XDG_CACHE_HOME", &xdg_cache);
             let layout = PathLayout::resolve().expect("linux xdg layout");
             assert_eq!(layout.config_dir, xdg_cfg.join("waylode"));
             assert_eq!(layout.state_dir, xdg_state.join("waylode"));
             assert_eq!(layout.runtime_dir, xdg_run.join("waylode"));
+            assert_eq!(layout.cache_dir, xdg_cache.join("waylode"));
+            assert_eq!(layout.log_dir, xdg_state.join("waylode"));
         }
 
         // Unset XDG_RUNTIME_DIR falls back to <state_dir>/run.
@@ -707,8 +877,12 @@ mod tests {
                 .remove(WAYLODE_CONFIG_DIR_ENV)
                 .remove(WAYLODE_STATE_DIR_ENV)
                 .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .remove(WAYLODE_CACHE_DIR_ENV)
+                .remove(WAYLODE_LOG_DIR_ENV)
+                .remove(LEGACY_LOG_DIR_ENV)
                 .set("XDG_CONFIG_HOME", &xdg_cfg)
                 .set("XDG_STATE_HOME", &xdg_state)
+                .set("XDG_CACHE_HOME", &xdg_cache)
                 .remove("XDG_RUNTIME_DIR");
             let layout = PathLayout::resolve().expect("linux xdg fallback layout");
             assert_eq!(layout.runtime_dir, xdg_state.join("waylode").join("run"));
@@ -727,10 +901,15 @@ mod tests {
             .remove(WAYLODE_CONFIG_DIR_ENV)
             .remove(WAYLODE_STATE_DIR_ENV)
             .remove(WAYLODE_RUNTIME_DIR_ENV)
+            .remove(WAYLODE_CACHE_DIR_ENV)
+            .remove(WAYLODE_LOG_DIR_ENV)
+            .remove(LEGACY_LOG_DIR_ENV)
             .set("HOME", root.path())
             .set("APPDATA", root.path())
+            .set("LOCALAPPDATA", root.path())
             .set("XDG_CONFIG_HOME", root.path().join("ignored"))
             .set("XDG_STATE_HOME", root.path().join("ignored"))
+            .set("XDG_CACHE_HOME", root.path().join("ignored"))
             .set("XDG_RUNTIME_DIR", root.path().join("ignored"));
         let base = if cfg!(target_os = "macos") {
             root.path().join("Library").join("Application Support")
@@ -741,6 +920,18 @@ mod tests {
         for dir in [config_dir(), state_dir(), runtime_dir(), lock_dir()] {
             assert_eq!(dir.as_deref(), Some(profile.as_path()));
         }
+        let expected_cache = if cfg!(target_os = "macos") {
+            root.path().join("Library").join("Caches").join("Waylode")
+        } else {
+            root.path().join("Waylode").join("Cache")
+        };
+        let expected_logs = if cfg!(target_os = "macos") {
+            root.path().join("Library").join("Logs").join("Waylode")
+        } else {
+            root.path().join("Waylode").join("logs")
+        };
+        assert_eq!(cache_dir().as_deref(), Some(expected_cache.as_path()));
+        assert_eq!(log_dir().as_deref(), Some(expected_logs.as_path()));
         assert_eq!(
             crate::tool_config::legacy_config_dir(),
             Some(base.join("GitPulse"))

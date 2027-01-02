@@ -503,9 +503,11 @@ fn prune_pass(now_secs: u64) -> PruneReport {
         }
         absorb(prune_log_dir(&dir, now_secs, &LogPolicy::standard(&stems)));
     }
-    // An explicit directory is a developer or test choice; the legacy
-    // directory is a different host's concern then.
-    if crate::env_compat::var_os_compat(super::LOG_DIR_ENV, super::LEGACY_LOG_DIR_ENV).is_none() {
+    // An explicit directory or Waylode profile override is a developer, test,
+    // or portable-volume choice; the legacy host directory is not touched then.
+    if !crate::path_layout::any_override_active()
+        && crate::env_compat::var_os_compat(super::LOG_DIR_ENV, super::LEGACY_LOG_DIR_ENV).is_none()
+    {
         if let Some(dir) = super::legacy_log_dir() {
             absorb(prune_log_dir(
                 &dir,
