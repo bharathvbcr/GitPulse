@@ -11,6 +11,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- Each of your messages and each finished reply in a Mavi conversation has a Copy button, and text can be selected across the whole conversation.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried

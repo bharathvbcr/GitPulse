@@ -106,6 +106,25 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
   const closed = (id: string) => until(() => !document.getElementById(id), `${id} to close`);
 
   try {
+    // ---- Copy on a message ----------------------------------------------------
+    {
+      const copied: string[] = [];
+      const stubs = (window as unknown as { __gpStubs: { set(key: string, value: unknown): void; clear(key: string): void } }).__gpStubs;
+      stubs.set("clipboard", { writeText: async (text: string) => { copied.push(text); } });
+      try {
+        const prompt = await until(() => byId("mavi-copy-message"), "a prompt's Copy button");
+        const reply = await until(() => byId("mavi-copy-reply"), "a reply's Copy button");
+        check("The conversation can be selected as a whole", () => getComputedStyle(document.querySelector(".mavi-lane")!).userSelect !== "none");
+        prompt.click();
+        reply.click();
+        await until(() => copied.length === 2, "both copies");
+        check("Copy takes a message's own text, and a reply's Markdown source", () => copied[0] === "Why is the nightly build slow?" && copied[1] === "Most of the time is the uncached Docker layer for `node_modules`.", () => copied);
+        await until(() => byLabel("Copied reply"), "the copied mark");
+      } finally {
+        stubs.clear("clipboard");
+      }
+    }
+
     // ---- /delegate from a draft ----------------------------------------------
     await run("Add a changelog entry /delegate");
     await until(form, "the delegate form");

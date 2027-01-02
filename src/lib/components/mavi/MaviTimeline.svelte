@@ -32,6 +32,7 @@
   import MaviApproval from "./MaviApproval.svelte";
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
+  import MaviCopyMessage from "./MaviCopyMessage.svelte";
   import { answerHandle } from "../../mavi/answerHandle";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
   import { findMatchingRows, stepMatchIndex } from "../../mavi/find";
@@ -479,7 +480,9 @@
     aria-live="off"
     aria-label="Conversation"
   >
-    <div class="mavi-lane" bind:this={lane}>
+    <!-- The body is `select-none` and that inherits, so the whole lane opts
+         back in: a drag can cross the gaps between messages. -->
+    <div class="mavi-lane select-text" bind:this={lane}>
       {#if rows.length === 0}
         {#if readOnly}
           <div class="mavi-row gp-notice text-center" data-tone="info" role="status" data-testid="mavi-empty-readonly">
@@ -559,6 +562,9 @@
                 <div class="whitespace-pre-wrap select-text"><PullRequestText text={parts.body} repoPath={root} /></div>
               {/if}
             </div>
+            {#if parts.body}
+              <div class="mavi-msg-actions"><MaviCopyMessage text={parts.body} what="message" /></div>
+            {/if}
           {:else}
             <div class="mavi-row mavi-user-row">
               <div class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary">
@@ -571,6 +577,9 @@
                 {/if}
               </div>
             </div>
+            {#if parts.body}
+              <div class="mavi-msg-actions mavi-msg-actions-end"><MaviCopyMessage text={parts.body} what="message" /></div>
+            {/if}
           {/if}
         {:else if row.item.kind === "delegation_results"}
           <div class="mavi-row"><MaviDelegationResults text={row.item.text} /></div>
@@ -578,6 +587,9 @@
           <div class="mavi-row {textClass} text-textPrimary">
             {#if row.item.final && !row.item.streaming}
               <MarkdownBody source={row.item.text} repoPath={root} class="{textClass} text-textPrimary select-text" />
+              {#if row.item.text.trim()}
+                <div class="mavi-msg-actions"><MaviCopyMessage text={row.item.text} what="reply" /></div>
+              {/if}
             {:else}
               <div class="whitespace-pre-wrap select-text">{row.item.text}<span class="mavi-caret animate-pulse" aria-hidden="true"></span></div>
             {/if}
@@ -714,6 +726,32 @@
     border-radius: var(--gp-r-lg);
     background: rgb(var(--c-surface) / 0.9);
     border: 1px solid var(--gp-edge);
+  }
+  /* A message's own actions sit under it and stay out of the way until the
+     reader points at the message or tabs to the button. */
+  .mavi-msg-actions {
+    display: flex;
+    margin-top: 2px;
+  }
+  .mavi-msg-actions-end {
+    justify-content: flex-end;
+  }
+  .mavi-msg-actions :global(.mavi-copy) {
+    opacity: 0;
+    transition: opacity var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-row:hover .mavi-msg-actions :global(.mavi-copy),
+  .mavi-row:hover + .mavi-msg-actions :global(.mavi-copy),
+  .mavi-msg-actions:hover :global(.mavi-copy),
+  .mavi-msg-actions :global(.mavi-copy:focus-visible),
+  .mavi-msg-actions :global(.mavi-copy-done) {
+    opacity: 1;
+  }
+  /* A touch screen has no pointer to rest on a message. */
+  @media (hover: none) {
+    .mavi-msg-actions :global(.mavi-copy) {
+      opacity: 1;
+    }
   }
   .mavi-user-editorial {
     margin-top: var(--mavi-turn-gap, 24px);
