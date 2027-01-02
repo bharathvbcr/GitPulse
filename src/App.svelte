@@ -105,7 +105,6 @@
   import { modsFailureMessage } from "./lib/mods/failure";
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
-  import FileDropTargets from "./lib/components/FileDropTargets.svelte";
   import {
     dismissFirstRun,
     onboardingStore,
@@ -124,6 +123,7 @@
   // lives there.
   import {
     loadCrashReportDialog,
+    loadFileDropTargets,
     loadHarnessBadge,
     loadInterruptedAgentsNotice,
     loadMaviBridge,
@@ -2232,7 +2232,7 @@
   {#if dropActive}
     <DropOverlay />
   {/if}
-  <FileDropTargets page={pageEl} workspace={workspaceEl} dockOpen={terminalDockOpen} />
+  <LazyMount load={loadFileDropTargets} name="Dropping files on the page" props={{ page: pageEl, workspace: workspaceEl, dockOpen: terminalDockOpen }} />
 
   <!-- Overlay widgets: repo views stay in the pane boundaries above. Prompt
        and Diagnostics are isolated so a PromptModal render crash cannot take

@@ -34,8 +34,7 @@
   import { deferUntilMainReadyIdle } from "../boot/postReady";
   import LazyMount from "./LazyMount.svelte";
   import ExtensionSlot from "./ExtensionSlot.svelte";
-  import { loadHarnessBadge, loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
-  import LiveSpendHud from "./LiveSpendHud.svelte";
+  import { loadHarnessBadge, loadHostLoadSegment, loadLanguageSegment, loadLiveSpendHud, loadSlotHost } from "./lazyLoaders";
   import RemoteOpCancelPill from "./RemoteOpCancelPill.svelte";
   import type { UIExtensionSlotId } from "../ui/slotRegistry";
 
@@ -397,7 +396,7 @@
          stays mounted at zero height, and a pill left in it would be a second,
          invisible but focusable Manvi chip beside the title bar's. -->
     {#if $interfaceStore.globalSurface === "repository"}
-      <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
+      <LazyMount load={loadLiveSpendHud} name="The AI spend pill" props={{ variant: "statusbar", repoPath: $currentRepoPath }} />
       {#if $interfaceStore.statusBarWidgets.host_load && !elementHidden("host-load", $featureStore.disabled)}
         <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
              as a static import they pushed the entry chunk past its 640 KB budget.

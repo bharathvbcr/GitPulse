@@ -286,6 +286,20 @@ describe("entry-chunk budget: deferred boot and CSS partitioning", () => {
     expect(appCss).not.toContain('@source "../harness"');
   });
 
+  it("keeps utilities that only a test file names out of the shipped sheet", () => {
+    expect(appCss).toContain('@source not "./**/*.test.ts";');
+  });
+
+  it("loads the spend pill and the page's drop targets after first paint, and no task deletion for a tab title", () => {
+    const app = readFileSync(join(src, "App.svelte"), "utf8");
+    const bar = readFileSync(join(src, "lib/components/StatusBar.svelte"), "utf8");
+    expect(app).not.toMatch(/import FileDropTargets from/);
+    expect(app).toContain("load={loadFileDropTargets}");
+    expect(bar).not.toMatch(/import LiveSpendHud from/);
+    expect(bar).toContain("load={loadLiveSpendHud}");
+    expect(readFileSync(join(src, "lib/workbench/taskTabs.ts"), "utf8")).not.toContain('"./taskDelete"');
+  });
+
   it("blocks static mavi/store.svelte imports from eager shell modules", () => {
     // Only modules behind lazy view/mount boundaries (MaviView, MaviBridge,
     // AgentsView, CodeView/LivePulseDashboard, WorkView/Dashboard, CommandPalette) or mavi/navigate

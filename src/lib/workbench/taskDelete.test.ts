@@ -8,7 +8,6 @@ import {
   classifyDeleteError,
   deleteAttempt,
   deleteConfirmCopy,
-  displayTitle,
   isRevision,
   isTaskId,
   MAX_CONFIRM_TITLES,
@@ -20,6 +19,7 @@ import {
   uniqueDeletable,
   type DeletableTask,
 } from "./taskDelete";
+import { displayTitle } from "./taskTitle";
 import type { Page, TaskCard } from "./client";
 
 function task(over: Partial<DeletableTask> = {}): DeletableTask {

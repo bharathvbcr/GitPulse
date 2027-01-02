@@ -5,12 +5,12 @@ import { describe, expect, it } from "vitest";
 import { WorkbenchError } from "./client";
 import {
   deleteConfirmCopy,
-  displayTitle,
   MAX_DELETE_BATCH,
   removeFromColumns,
   restoreTasks,
   uniqueDeletable,
 } from "./taskDelete";
+import { displayTitle } from "./taskTitle";
 import { contextMenuAnchor, duplicateTitle, flattenVisibleIds, rangeSelect, taskMenuItems, toggleSelection } from "./taskMenu";
 import { MAX_TASK_LABELS, nextLabels, TaskBatch } from "./taskActions";
 import { cardMatchesFacet, collectFacetOptions, dueState, emptyFacet, hiddenTaskDetails } from "./taskOrganize";
