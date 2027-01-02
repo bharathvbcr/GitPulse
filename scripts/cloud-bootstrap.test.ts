@@ -797,6 +797,56 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(refused.stderr).toMatch(/refusing to seed repository trust inside an agent session/);
   });
 
+  it("bootstrap.sh prints all of its usage and nothing after it", () => {
+    const help = spawnSync("/bin/sh", [bootstrap, "--help"], { encoding: "utf8" });
+    expect(help.status).toBe(0);
+    for (const option of ["--bin-dir", "--waylode-version", "--gpg-key", "--trust-folder", "--from-source", "--skip-manvi"]) {
+      expect(help.stdout).toContain(option);
+    }
+    expect(help.stdout.trimEnd().split("\n").every((line) => line.startsWith("#"))).toBe(true);
+  });
+
+  it("bootstrap.sh names each missing containment program on stderr and still succeeds", () => {
+    const s = sandbox();
+    const binDir = path.join(s.dir, "out-bin");
+    const tools = path.join(s.dir, "tools");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(tools, { recursive: true });
+    // Every program of the host but the two asked about.
+    for (const dir of ["/bin", "/usr/bin"]) {
+      for (const name of readdirSync(dir)) {
+        if (name === "bwrap" || name === "pasta") continue;
+        try {
+          symlinkSync(path.join(dir, name), path.join(tools, name));
+        } catch {
+          // Already linked from the other directory.
+        }
+      }
+    }
+    const run = () =>
+      spawnSync("/bin/sh", [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap", "--skip-manvi"], {
+        encoding: "utf8",
+        env: { PATH: tools, HOME: s.home },
+      });
+    const none = run();
+    expect(none.status, none.stderr).toBe(0);
+    expect(none.stderr).toContain("bwrap missing");
+    expect(none.stderr).toContain("pasta missing");
+
+    for (const [name, rest] of [["bwrap", "pasta missing"], ["pasta", ""]]) {
+      writeFileSync(path.join(tools, name), "#!/bin/sh\nexit 0\n");
+      chmodSync(path.join(tools, name), 0o755);
+      const some = run();
+      expect(some.status, some.stderr).toBe(0);
+      expect(some.stderr).not.toContain(`${name} missing`);
+      expect(some.stderr).toContain(rest);
+    }
+  });
+
+  it("cloud-init.yaml fits in EC2 user data, with room for a longer version", () => {
+    expect(readFileSync(cloudInit).byteLength).toBeLessThanOrEqual(16 * 1024 - 256);
+  });
+
   it("cloud-init.yaml embeds bootstrap.sh via write_files and installs git and openssh-server without tmux or embedded secrets", () => {
     const yaml = readFileSync(cloudInit, "utf8");
     expect(yaml.startsWith("#cloud-config")).toBe(true);
@@ -1178,6 +1228,11 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(wf).toContain("ge 2.50.1");
     expect(wf).toContain("worktree add -q --relative-paths");
     expect(wf.indexOf("worktree add -q --relative-paths")).toBeLessThan(wf.indexOf("Build and push multi-arch headless OCI image"));
+    // An image that fails the containment check must never be published.
+    for (const probe of ["/usr/bin/bwrap", "/usr/bin/pasta", "wl doctor --json"]) {
+      expect(wf).toContain(probe);
+      expect(wf.lastIndexOf(probe)).toBeLessThan(wf.indexOf("Build and push multi-arch headless OCI image"));
+    }
   });
 });
 

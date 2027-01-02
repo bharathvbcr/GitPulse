@@ -148,10 +148,10 @@ RUN set -eu; \
 
 FROM debian:trixie-slim AS runtime-base
 
-# Install signed Debian Git >= 2.50.1 from trixie-backports. Stock Debian
-# Bookworm (2.39.5) and stock Debian Trixie (2.47.3) are below Waylode's
-# MIN_CLONE_GIT_VERSION (2.45.1), WORKTREE_RELATIVE_PATHS (2.48.0), and
-# MIN_SUBMODULE_GIT_VERSION (2.50.1).
+# Install signed Debian Git >= 2.50.1 from trixie-backports. Waylode needs 2.45.1
+# to clone (MIN_CLONE_GIT_VERSION), 2.48.0 for relative worktree paths and 2.50.1
+# for submodules (MIN_SUBMODULE_GIT_VERSION); stock Bookworm has 2.39.5 and stock
+# Trixie 2.47.3.
 RUN set -eu; \
     printf '%s\n' \
       'Types: deb' \
