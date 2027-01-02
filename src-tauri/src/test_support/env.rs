@@ -539,6 +539,11 @@ pub(crate) mod hermetic {
         // would run the developer's program under a test or change its result.
         "CARGO_BUILD_RUSTC_WRAPPER",
         "PWD",
+        // systemd supervision markers read by `daemon::is_systemd_supervised`:
+        // scrubbing them keeps tests run inside a systemd unit or CI runner from
+        // making `wayloded` take the supervised exit-75 path instead of self-exec.
+        "INVOCATION_ID",
+        "NOTIFY_SOCKET",
     ];
 
     /// The desktop-session variables in `SCRUBBED`. Removing them keeps a test's

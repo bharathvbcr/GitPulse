@@ -691,3 +691,7 @@ site | src/engine/best_of_n.rs | hanging_candidate_subprocess_times_out_terminat
 site | src/watcher/common_dir_hub.rs | a_worktrees_folder_made_later_is_planned_watched_and_released | 0 | bounded-poll
 site | tests/best_of_n_daemon_and_snapshots.rs | daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable | 0 | bounded-poll
 site | tests/provenance_notes_sync_and_wrapper.rs | cmd_pull_hydrates_waylode_session_trailers_into_session_notes | 0 | bounded-poll
+
+# tests/wayloded_update_restart.rs
+site | tests/wayloded_update_restart.rs | wait_for_socket | 0 | bounded-poll
+site | tests/wayloded_update_restart.rs | wayloded_serializes_apply_against_concurrent_rpcs_and_active_git_mutations | 0 | bounded-poll

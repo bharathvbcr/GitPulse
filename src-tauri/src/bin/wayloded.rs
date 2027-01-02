@@ -161,6 +161,8 @@ EXIT:
     3  another wayloded, or the gitpulsed it replaces, already runs for this
        profile (a service that restarts on failure should leave this one out)
     4  --relay refused: free tier or remote_control opt-in is disabled
+   75  staged headless suite update applied under systemd supervision; restart
+       this unit to run the newly installed binary
 ";
 
 #[derive(Debug, PartialEq)]
@@ -646,11 +648,44 @@ fn main() {
                                 waylode_lib::procguard::exit(1);
                             }
                         };
-                    if let Err(err) =
-                        waylode_lib::daemon::serve_unix_socket(&socket_path, daemon_config)
-                    {
-                        log::error!(target: "wayloded", "RPC socket server failed: {err}");
-                        waylode_lib::procguard::exit(1);
+                    match waylode_lib::daemon::serve_unix_socket_with_outcome(
+                        &socket_path,
+                        daemon_config,
+                    ) {
+                        Ok(waylode_lib::daemon::DaemonServeOutcome::Shutdown) => {}
+                        Ok(waylode_lib::daemon::DaemonServeOutcome::Restart(pending)) => {
+                            if waylode_lib::daemon::is_systemd_supervised() {
+                                log::info!(
+                                    target: "wayloded",
+                                    "staged update to v{} applied under systemd supervision; exiting with code {}",
+                                    pending.target_version,
+                                    waylode_lib::daemon::SYSTEMD_UPDATE_RESTART_EXIT_CODE
+                                );
+                                waylode_lib::procguard::exit(
+                                    waylode_lib::daemon::SYSTEMD_UPDATE_RESTART_EXIT_CODE,
+                                );
+                            }
+                            use std::os::unix::process::CommandExt;
+                            log::info!(
+                                target: "wayloded",
+                                "staged update to v{} applied; re-execing {}",
+                                pending.target_version,
+                                pending.binary_path.display()
+                            );
+                            let err = std::process::Command::new(&pending.binary_path)
+                                .args(&argv)
+                                .exec();
+                            log::error!(
+                                target: "wayloded",
+                                "failed to exec updated wayloded '{}': {err}",
+                                pending.binary_path.display()
+                            );
+                            waylode_lib::procguard::exit(1);
+                        }
+                        Err(err) => {
+                            log::error!(target: "wayloded", "RPC socket server failed: {err}");
+                            waylode_lib::procguard::exit(1);
+                        }
                     }
                 }
                 #[cfg(not(unix))]

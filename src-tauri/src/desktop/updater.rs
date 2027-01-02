@@ -5378,6 +5378,60 @@ pub fn validate_manifest_with_policy(
     })
 }
 
+/// Computes the live [`BusyWorkloadSnapshot`] from on-disk build leases,
+/// cross-process agent work (`workbench.sqlite` and `host-load.v1` snapshots),
+/// and in-process Git mutation guards using explicit `config_dir` / `state_dir`
+/// paths. Shared across desktop (`commands::updater`), `wayloded`, and offline
+/// `wl update apply` fallback so all three enforce identical busy gating.
+pub fn collect_host_busy_workload_snapshot_in(
+    config_dir: Option<&Path>,
+    state_dir: Option<&Path>,
+    ptyd_preserved_terminals: usize,
+) -> BusyWorkloadSnapshot {
+    #[cfg(unix)]
+    let active_build_leases = config_dir.map_or(0, |dir| {
+        crate::sysload::lease::Dir::open(&crate::sysload::lease::lease_dir(dir)).map_or(
+            0,
+            |lease_dir| {
+                lease_dir
+                    .board(&crate::sysload::lease::Own::default())
+                    .occupied()
+            },
+        )
+    });
+    #[cfg(not(unix))]
+    let active_build_leases = 0;
+
+    let agent_active_in_config =
+        config_dir.is_some_and(crate::sysload::sampler::active_agent_work_present);
+    let agent_active_in_state = state_dir
+        .filter(|s| config_dir != Some(*s))
+        .is_some_and(crate::sysload::sampler::active_agent_work_present);
+    let active_agent_runs = usize::from(agent_active_in_config || agent_active_in_state);
+
+    let active_git_mutations = crate::engine::git_writer::active_git_mutation_count();
+
+    BusyWorkloadSnapshot {
+        active_build_leases,
+        active_agent_runs,
+        active_git_mutations,
+        ptyd_preserved_terminals,
+    }
+}
+
+/// Computes the live [`BusyWorkloadSnapshot`] for the current host profile.
+pub fn collect_host_busy_workload_snapshot(
+    ptyd_preserved_terminals: usize,
+) -> BusyWorkloadSnapshot {
+    let config_dir = crate::path_layout::config_dir();
+    let state_dir = crate::path_layout::state_dir();
+    collect_host_busy_workload_snapshot_in(
+        config_dir.as_deref(),
+        state_dir.as_deref(),
+        ptyd_preserved_terminals,
+    )
+}
+
 /// Evaluates whether the app may prompt to restart and apply `update`,
 /// checking enterprise `policy.json` first and deferring while active builds,
 /// agent runs, or git mutations hold leases.

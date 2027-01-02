@@ -8,15 +8,25 @@
 use super::protocol::LegacyPtydSummary;
 use super::protocol::{
     clamp_timeout_ms, BestOfNRaceParams, CodeintelImpactParams, CodeintelSearchParams,
-    DaemonCapabilities, HandshakeParams, HandshakeResult, HostPressureSummary, PingResult,
-    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
-    ToolAvailability, WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    DaemonCapabilities, DaemonLifecyclePhase, DaemonWorkloadStatusResult, HandshakeParams,
+    HandshakeResult, HostPressureSummary, PingResult, PtydAvailability, PtydSessionsResult,
+    RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability, UpdaterApplyStagedParams,
+    UpdaterApplyStagedResult, WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
-use super::DaemonConfig;
+use super::{
+    is_systemd_supervised, DaemonConfig, DaemonLifecycle, DaemonTransport, PendingRestart,
+};
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
+use crate::desktop::updater::{
+    apply_staged_update_with_health_check, collect_host_busy_workload_snapshot,
+    compiled_updater_keyring, default_staging_dir, ensure_private_staging_dir,
+    updates_disabled_by_policy, BusyWorkloadSnapshot, InstallKind, UpdaterError, UpdaterKeyring,
+    CURRENT_VERSION,
+};
 use crate::engine::best_of_n::{person_only_race_refusal, BestOfNCoordinator, BestOfNRaceView};
 use crate::engine::git_cli::validate_repo;
 use crate::engine::worktree;
+use crate::enterprise_policy::load_enterprise_policy;
 use crate::insights;
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::procguard::sandbox::probe_sandbox_support;
@@ -24,7 +34,14 @@ use crate::sysload::{self, OsSensor, Reading, Sensor};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Default timeout spent waiting for in-flight RPC handlers to finish draining
+/// before `updater.apply_staged` defers with `DeferredBusy`.
+const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 5_000;
+const MIN_DRAIN_TIMEOUT_MS: u64 = 50;
+const MAX_DRAIN_TIMEOUT_MS: u64 = 30_000;
 
 /// Outcome of handling a single RPC request.
 pub(crate) struct DispatchOutcome {
@@ -38,6 +55,8 @@ pub(crate) fn dispatch_request(
     req: RpcRequest,
     config: &DaemonConfig,
     started: Instant,
+    lifecycle: &Arc<DaemonLifecycle>,
+    transport: DaemonTransport,
 ) -> DispatchOutcome {
     if let Some(proto) = req.protocol.as_deref() {
         if proto != PROTOCOL_VERSION {
@@ -65,11 +84,38 @@ pub(crate) fn dispatch_request(
         };
     }
 
+    if req.method == "updater.apply_staged" {
+        let result = handle_updater_apply_staged(req.params, lifecycle, transport);
+        let response = match result {
+            Ok(value) => {
+                should_exit = true;
+                RpcResponse::ok(id, value)
+            }
+            Err(err) => RpcResponse::err(id, err),
+        };
+        return DispatchOutcome {
+            response,
+            should_exit,
+        };
+    }
+
+    let _active_guard = match lifecycle.try_enter_rpc(&req.method) {
+        Ok(guard) => guard,
+        Err(err) => {
+            return DispatchOutcome {
+                response: RpcResponse::err(id, err),
+                should_exit: false,
+            };
+        }
+    };
+
     let result = match req.method.as_str() {
         "daemon.handshake" => handle_handshake(req.params, config),
         "daemon.ping" => handle_ping(started),
         "daemon.capabilities" => Ok(json!(collect_capabilities(config))),
+        "daemon.workload_status" => handle_workload_status(lifecycle),
         "daemon.shutdown" => {
+            lifecycle.request_shutdown();
             should_exit = true;
             Ok(json!({ "ok": true, "shutting_down": true }))
         }
@@ -141,6 +187,283 @@ fn handle_ping(started: Instant) -> Result<Value, RpcError> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         timestamp_ms,
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_workload_status(lifecycle: &DaemonLifecycle) -> Result<Value, RpcError> {
+    let phase = lifecycle.phase();
+    let active_rpcs = lifecycle.active_rpcs();
+    let workload = collect_host_busy_workload_snapshot(0);
+    let mut defer_reasons = Vec::new();
+    if phase != DaemonLifecyclePhase::Running {
+        defer_reasons.push(format!("daemon is currently {phase:?}"));
+    }
+    if active_rpcs > 0 {
+        defer_reasons.push(format!("{active_rpcs} active daemon RPC handler(s)"));
+    }
+    if workload.active_build_leases > 0 {
+        defer_reasons.push(format!(
+            "{} active build lease(s)",
+            workload.active_build_leases
+        ));
+    }
+    if workload.active_agent_runs > 0 {
+        defer_reasons.push(format!(
+            "{} active agent run(s)",
+            workload.active_agent_runs
+        ));
+    }
+    if workload.active_git_mutations > 0 {
+        defer_reasons.push(format!(
+            "{} git mutation(s) in progress",
+            workload.active_git_mutations
+        ));
+    }
+    let reply = DaemonWorkloadStatusResult {
+        phase,
+        active_rpcs,
+        workload,
+        ready_for_update: defer_reasons.is_empty(),
+        defer_reasons,
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+/// Validates that `candidate` is an absolute path without traversal segments or
+/// symlinks and resides strictly inside `staging_dir`.
+fn validate_staged_path_inside_staging_dir(
+    staging_dir: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, RpcError> {
+    let raw = candidate.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(RpcError::path_traversal_refused(
+            "staged_path must be non-empty and free of control characters",
+        ));
+    }
+    if !candidate.is_absolute() {
+        return Err(RpcError::path_traversal_refused(format!(
+            "staged_path '{raw}' must be absolute"
+        )));
+    }
+    if has_parent_segment(&raw, cfg!(windows))
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(RpcError::path_traversal_refused(format!(
+            "staged_path '{raw}' contains forbidden '..' traversal component"
+        )));
+    }
+
+    ensure_private_staging_dir(staging_dir).map_err(|e| match e {
+        UpdaterError::SymlinkRefused(msg) => RpcError::path_traversal_refused(msg),
+        other => RpcError::internal(other.to_string()),
+    })?;
+
+    let canonical_staging = std::fs::canonicalize(staging_dir).map_err(|e| {
+        RpcError::internal(format!(
+            "failed to canonicalize staging dir '{}': {e}",
+            staging_dir.display()
+        ))
+    })?;
+
+    // Reject symlinks on the staged target and on every component up to
+    // staging_dir before canonicalizing so a symlink pointing inside
+    // staging_dir cannot bypass containment.
+    let meta = std::fs::symlink_metadata(candidate).map_err(|e| {
+        RpcError::invalid_params(format!("staged_path '{raw}' is not accessible: {e}"))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(RpcError::path_traversal_refused(format!(
+            "refusing symlink staged_path '{raw}'"
+        )));
+    }
+
+    let mut cursor = candidate.parent();
+    while let Some(dir) = cursor {
+        let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| {
+            RpcError::path_traversal_refused(format!(
+                "cannot inspect staged_path ancestor '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        if dir_meta.file_type().is_symlink() {
+            return Err(RpcError::path_traversal_refused(format!(
+                "refusing symlink component '{}' in staged_path",
+                dir.display()
+            )));
+        }
+        if dir == staging_dir {
+            break;
+        }
+        cursor = dir.parent();
+    }
+
+    let canonical_staged = std::fs::canonicalize(candidate).map_err(|e| {
+        RpcError::invalid_params(format!("failed to canonicalize staged_path '{raw}': {e}"))
+    })?;
+    if !canonical_staged.starts_with(&canonical_staging) || canonical_staged == canonical_staging {
+        return Err(RpcError::path_traversal_refused(format!(
+            "staged_path '{raw}' must reside strictly inside '{}'",
+            staging_dir.display()
+        )));
+    }
+    Ok(canonical_staged)
+}
+
+fn validate_install_target_path(raw: &str) -> Result<PathBuf, RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(RpcError::path_traversal_refused(
+            "install_target must be non-empty and free of control characters",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(RpcError::path_traversal_refused(format!(
+            "install_target '{trimmed}' must be absolute"
+        )));
+    }
+    if has_parent_segment(trimmed, cfg!(windows))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(RpcError::path_traversal_refused(format!(
+            "install_target '{trimmed}' contains forbidden '..' traversal component"
+        )));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(RpcError::path_traversal_refused(format!(
+                "refusing symlink install_target '{trimmed}'"
+            )));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+fn resolve_daemon_updater_keyring(
+    pubkey_override: Option<&str>,
+) -> Result<UpdaterKeyring, RpcError> {
+    match pubkey_override {
+        Some(pk) if cfg!(debug_assertions) => UpdaterKeyring::single(pk)
+            .map_err(|e| RpcError::invalid_params(format!("invalid pubkey_override: {e}"))),
+        Some(_) => Err(RpcError::invalid_params(
+            "pubkey_override is a test-only override and is refused in release builds",
+        )),
+        None => compiled_updater_keyring().map_err(|e| RpcError::internal(e.to_string())),
+    }
+}
+
+fn handle_updater_apply_staged(
+    params: Value,
+    lifecycle: &Arc<DaemonLifecycle>,
+    transport: DaemonTransport,
+) -> Result<Value, RpcError> {
+    if transport == DaemonTransport::Stdio {
+        return Err(RpcError::unsupported_transport(
+            "updater.apply_staged is refused over --serve-stdio; run `wayloded --listen` over a local Unix socket",
+        ));
+    }
+
+    let req: UpdaterApplyStagedParams = parse_required_params(params)?;
+    let keyring = resolve_daemon_updater_keyring(req.pubkey_override.as_deref())?;
+
+    // Enterprise policy is checked fail-closed before draining or touching disk.
+    let policy = load_enterprise_policy();
+    if let Some(refused) = updates_disabled_by_policy(&policy) {
+        return Err(RpcError::disabled_by_policy(refused.to_string()));
+    }
+
+    let staging_dir = default_staging_dir().map_err(|e| RpcError::internal(e.to_string()))?;
+    let canonical_staged_path =
+        validate_staged_path_inside_staging_dir(&staging_dir, &req.staged.staged_path)?;
+    let install_target = validate_install_target_path(&req.install_target)?;
+
+    let mut staged = req.staged;
+    staged.staged_path = canonical_staged_path;
+
+    let drain_timeout = Duration::from_millis(
+        req.drain_timeout_ms
+            .unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS)
+            .clamp(MIN_DRAIN_TIMEOUT_MS, MAX_DRAIN_TIMEOUT_MS),
+    );
+
+    // Enter Draining mode atomically; dropping `drain_guard` restores Running
+    // on any deferral, validation failure, or rollback.
+    let mut drain_guard = lifecycle.begin_drain()?;
+    if let Err(remaining) = lifecycle.wait_for_idle(drain_timeout) {
+        let workload = collect_host_busy_workload_snapshot(0);
+        let reason = format!(
+            "{remaining} active daemon RPC handler(s) did not drain within {}ms",
+            drain_timeout.as_millis()
+        );
+        return Err(RpcError::deferred_busy(
+            format!("update deferred: {reason}"),
+            vec![reason],
+            workload,
+        ));
+    }
+
+    drain_guard.enter_applying_update();
+
+    let live_workload = collect_host_busy_workload_snapshot(0);
+    // `--force` overrides busy deferral only; enterprise policy and all
+    // cryptographic + symlink checks remain strictly enforced.
+    let effective_workload = if req.force {
+        BusyWorkloadSnapshot::default()
+    } else {
+        live_workload
+    };
+
+    let outcome = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxHeadlessSuite,
+        &install_target,
+        CURRENT_VERSION,
+        &keyring,
+        &effective_workload,
+        &policy,
+        crate::cli::update::verify_swapped_suite_health,
+    )
+    .map_err(|err| match err {
+        UpdaterError::DeferredBusy(reasons) => RpcError::deferred_busy(
+            format!("update deferred: {}", reasons.join(", ")),
+            reasons,
+            live_workload,
+        ),
+        UpdaterError::UpdatesDisabledByPolicy(reason) => RpcError::disabled_by_policy(reason),
+        UpdaterError::SwapRolledBack {
+            reason,
+            rollback_succeeded,
+        } => RpcError::swap_rolled_back(reason, rollback_succeeded),
+        UpdaterError::SymlinkRefused(msg) => RpcError::path_traversal_refused(msg),
+        other => RpcError::internal(other.to_string()),
+    })?;
+
+    let swapped_wayloded = install_target.join("wayloded");
+    let binary_path = if swapped_wayloded.exists() {
+        swapped_wayloded
+    } else {
+        std::env::current_exe().unwrap_or(swapped_wayloded)
+    };
+    let restart_mode = if is_systemd_supervised() {
+        "supervised_exit"
+    } else {
+        "exec"
+    };
+
+    drain_guard.commit_restart(PendingRestart {
+        binary_path,
+        target_version: outcome.version.clone(),
+    });
+
+    let reply = UpdaterApplyStagedResult {
+        outcome,
+        restarting: true,
+        restart_mode: restart_mode.to_string(),
     };
     serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
 }

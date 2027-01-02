@@ -462,6 +462,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "StoreKind",
     "which store an entry of a workspace migration archive holds (workspace/migrate.rs); written to and read from the archive's manifest by the `workspace` CLI, never sent over IPC",
   ],
+  [
+    "DaemonLifecyclePhase",
+    "wayloded lifecycle phase returned by `daemon.workload_status` over the local daemon JSON-RPC socket (daemon/protocol.rs); both daemon and CLI (`wl`) are Rust, and no Tauri IPC command or event carries it to the frontend",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
