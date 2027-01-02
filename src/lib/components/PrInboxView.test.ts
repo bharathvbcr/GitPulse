@@ -29,4 +29,19 @@ describe("PrInboxView", () => {
     expect(fleet).toContain('data-testid="fleet-reviews-toggle"');
     expect(fleet).toMatch(/\{#if reviewsOpen\}[\s\S]{0,200}load=\{loadPrInbox\}/);
   });
+
+  it("resolves open checkouts after loading review requests and guards stale writes", () => {
+    expect(source).toContain("checkoutsByRepository");
+    expect(source).toContain("repoStore");
+    expect(source).toContain("$state.raw");
+    expect(source).toMatch(/checkoutsByRepository\([\s\S]{0,160}guard\.isLive\(\)/);
+  });
+
+  it("offers an in-app Open in repository action for matched checkouts alongside Open on GitHub", () => {
+    expect(source).toContain("openPullRequest");
+    expect(source).toContain("Open in repository");
+    expect(source).toContain('title="Open on GitHub"');
+    expect(source).toContain("openReviewRequest");
+    expect(source).toContain("openExternal(row.url)");
+  });
 });

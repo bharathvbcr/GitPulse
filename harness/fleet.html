@@ -134,6 +134,9 @@
           const row = (repo_slug, number, extra = {}) => ({ repo_slug, number, title: `Change ${number}`, url: `https://github.com/${repo_slug}/pull/${number}`, author: "ada", is_draft: false, ci_status: "success", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", ...extra });
           return { pull_requests: [row("acme/app", 7), row("acme/site", 7, { ci_status: "failure" }), row("acme/app", 12, { is_draft: true })], total_count: 60, warning: null };
         },
+        cmd_github_write_target: (a) => a.repoPath === ALPHA
+          ? { repository: "acme/app", apart_from_origin: false }
+          : { repository: "acme/other", apart_from_origin: false },
         cmd_fleet_snapshot: (a) => ({
           repos: a.repoPaths.map(facet), requested: a.repoPaths.length, scanned: a.repoPaths.length,
           anchor_epoch: nowEpoch, truncated: false, duration_ms: 3,
@@ -173,6 +176,7 @@
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore.ts");
       const { toastStore } = await import("../src/lib/stores/toastStore.ts");
       const { agentsRepositoryScope } = await import("../src/lib/agents/scope.ts");
+      const { takePullRequestFocus } = await import("../src/lib/github/pullRequestFocus.ts");
       const FleetView = (await import("../src/lib/components/FleetView.svelte")).default;
 
       const { results, check, stopped } = createChecks();
@@ -435,6 +439,20 @@
           check("opening it reads once and groups every repository's rows", () =>
             count("cmd_github_review_requests") === 1 && $$("h4", reviews()).map(words).join() === "acme/app,acme/site" &&
             $$("li", reviews()).length === 3 && words(reviews()).includes("Showing the 3 most recently updated of 60."));
+          await until(() => $$('[data-testid="pr-inbox-open-local"]', reviews()).length === 2);
+          check("matched open checkouts offer Open in repository while unmatched rows only offer GitHub", () =>
+            $$('[data-testid="pr-inbox-open-local"]', reviews()).length === 2 &&
+            $$('[title="Open on GitHub"]', reviews()).length === 3);
+          interfaceStore.setGlobalSurface("fleet");
+          $$('[data-testid="pr-inbox-open-local"]', reviews())[0].click();
+          await until(() => get(interfaceStore).globalSurface === "repository");
+          const openedFocus = takePullRequestFocus(ALPHA);
+          check("Open in repository routes the matched review request into Waylode", () =>
+            get(interfaceStore).globalSurface === "repository" &&
+            get(repoStore).activeTab === "work" &&
+            get(repoStore).viewSections.work === "remote" &&
+            openedFocus?.number === 7);
+          interfaceStore.setGlobalSurface("fleet");
           $$("button", reviews()).find((el) => words(el) === "Refresh").click();
           await until(() => words(reviews()).includes("Couldn't read your review requests"));
           check("a failed refresh keeps the rows and says they are from the last read", () =>
