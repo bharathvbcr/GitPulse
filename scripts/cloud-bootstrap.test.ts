@@ -1157,7 +1157,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain('CMD ["--help"]');
   });
 
-  it("headless-release.yml validates multi-arch Containerfile.headless on PRs, publishes :latest on stable v* tags only, and retires redundant gnu archive uploads", () => {
+  it("headless-release.yml validates multi-arch Containerfile.headless on PRs, publishes :latest on stable v* tags only, builds and GPG-signs Linux musl suite archives, and retires redundant gnu archive uploads", () => {
     const wf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
     expect(wf).toContain("file: Containerfile.headless");
     expect(wf).toContain("platforms: linux/amd64,linux/arm64");
@@ -1167,8 +1167,18 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(wf).toContain(
       "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
     );
+    expect(wf).toContain("x86_64-unknown-linux-musl");
+    expect(wf).toContain("aarch64-unknown-linux-musl");
+    expect(wf).toContain('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"');
+    expect(wf).toContain("scripts/start-packed-programs.sh");
+    expect(wf).toContain("git ls-remote --exit-code origin");
+    expect(wf).toContain("environment: release-signing");
+    expect(wf).toContain("GPG_PRIVATE_KEY");
+    expect(wf).toContain("docs/security/WAYLODE_RELEASE_GPG.asc");
+    expect(wf).toContain("Waylode_${version}_SHA256SUMS.txt.asc");
     expect(wf).not.toContain("{{is_default_branch}}");
     expect(wf).not.toContain("waylode-headless-*.tar.gz");
+    expect(wf).not.toContain("package-headless-linux.sh");
   });
 });
 

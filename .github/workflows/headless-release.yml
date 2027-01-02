@@ -4,10 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  # Manual dispatch runs ON the tag it releases, and names it again:
+  #   gh workflow run headless-release.yml --ref vX.Y.Z -f tag=vX.Y.Z
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v0.1.0)'
+        description: 'Release version tag (e.g. v0.2.0-beta.2)'
         required: true
         type: string
   pull_request:
@@ -17,8 +19,15 @@ on:
       - 'scripts/cloud/**'
       - '.github/workflows/headless-release.yml'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   oci-image:
@@ -87,3 +96,591 @@ jobs:
           # Empty on a tag: the action then passes buildx no cache option.
           cache-from: ${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}
           cache-to: ${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}
+
+  preflight:
+    name: Pre-flight Tag Verification
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.identity.outputs.commit }}
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+      - name: Refuse A Run That Is Not On The Tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/tags/$RELEASE_TAG" ]; then
+            echo "::error::This run is on '$REF', not on the tag '$RELEASE_TAG' it releases. Start it with: gh workflow run headless-release.yml --ref <tag> -f tag=<tag>"
+            exit 1
+          fi
+          case "$RELEASE_TAG" in
+            v?*) ;;
+            *)
+              echo "::error::RELEASE_TAG '$RELEASE_TAG' must start with 'v'."
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Tagged Commit
+        id: identity
+        run: |
+          set -euo pipefail
+          tagged=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          head=$(git rev-parse HEAD)
+          remote_lines=$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" "refs/tags/${RELEASE_TAG}^{}")
+          remote_peeled=$(printf '%s\n' "$remote_lines" | awk -v ref="refs/tags/${RELEASE_TAG}^{}" '$2 == ref { print $1 }')
+          remote_direct=$(printf '%s\n' "$remote_lines" | awk -v ref="refs/tags/${RELEASE_TAG}" '$2 == ref { print $1 }')
+          remote_commit="${remote_peeled:-$remote_direct}"
+          echo "Releasing tag : $RELEASE_TAG"
+          echo "Tagged commit : $tagged"
+          echo "Remote commit : $remote_commit"
+          echo "Checked out   : $head"
+          if [ "$tagged" != "$head" ] || [ -z "$remote_commit" ] || [ "$remote_commit" != "$head" ]; then
+            echo "::error::Checkout or remote tag does not match the tagged commit — refusing to build."
+            exit 1
+          fi
+          echo "commit=$head" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+
+  # Static Linux musl unified headless suite archives (`waylode-suite-<version>-<target>.tar.gz`),
+  # matching the binary set and smoke test in `.github/workflows/release.yml`, decoupled from
+  # macOS and Windows desktop installers so Linux hosts/VMs can provision on every `v*` tag.
+  headless-suite:
+    name: Headless Suite (${{ matrix.target }})
+    needs: [preflight]
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+            goos: linux
+            goarch: amd64
+            archive_ext: tar.gz
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
+            goos: linux
+            goarch: arm64
+            archive_ext: tar.gz
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout And Remote Tag Match Preflight Commit
+        shell: bash
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          remote_lines=$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" "refs/tags/${RELEASE_TAG}^{}")
+          remote_peeled=$(printf '%s\n' "$remote_lines" | awk -v ref="refs/tags/${RELEASE_TAG}^{}" '$2 == ref { print $1 }')
+          remote_direct=$(printf '%s\n' "$remote_lines" | awk -v ref="refs/tags/${RELEASE_TAG}" '$2 == ref { print $1 }')
+          remote_commit="${remote_peeled:-$remote_direct}"
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          echo "Remote tag       : $remote_commit"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ] || [ "$remote_commit" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to build a different commit."
+            exit 1
+          fi
+
+      - name: Read Companion Pins
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVMAP_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).devmap_rev')"
+          DC_COMPAT_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).dc_compat_rev')"
+          MANVI_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).manvi_rev')"
+          if [ "$DC_COMPAT_REV" != "$DEVMAP_REV" ]; then
+            echo "::error::sidecar-pins.json dc_compat_rev ($DC_COMPAT_REV) differs from devmap_rev ($DEVMAP_REV)"
+            exit 1
+          fi
+          {
+            echo "devmap_rev=$DEVMAP_REV"
+            echo "dc_compat_rev=$DC_COMPAT_REV"
+            echo "manvi_rev=$MANVI_REV"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout DevCouncil Sidecar Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/DevCouncil
+          ref: ${{ steps.pins.outputs.devmap_rev }}
+          path: _suite_deps/DevCouncil
+          persist-credentials: false
+
+      - name: Checkout Manvi Sidecar Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/Manvi
+          ref: ${{ steps.pins.outputs.manvi_rev }}
+          path: _suite_deps/Manvi
+          persist-credentials: false
+
+      - name: Install Static musl Toolchain (Linux, No GTK/WebKit2GTK)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: ${{ matrix.target }}
+
+      - name: Setup Go Toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: _suite_deps/Manvi/manvi/go.mod
+          cache: false
+
+      - name: Build Go Programs
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil" ./cmd/devcouncil)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi" ./cmd/manvi)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account" ./cmd/anthropic-account)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
+
+      - name: Make Room in Memory for the Release Build (Linux)
+        run: bash scripts/ci-linux-rust-build.sh
+
+      - name: Build Waylode Headless Binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          export CC="musl-gcc"
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --release --target "$TARGET" --bins
+
+      - name: Build DevCouncil Binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          export CC="musl-gcc"
+          cargo build --manifest-path _suite_deps/DevCouncil/rust/Cargo.toml --locked --release --target "$TARGET" \
+            -p devmap-cli --bin devmap \
+            -p dc-store --bin dcstore \
+            -p dc-verify --bin dcverify \
+            -p dc-grep --bin dcgrep \
+            -p dc-redact-cli --bin dcredact \
+            -p dc-compat --bin dc-compat
+
+      - name: Build Manvi Binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          export CC="musl-gcc"
+          cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop
+
+      - name: Stage Unified Headless Suite Archive
+        shell: bash
+        timeout-minutes: 20
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$RELEASE_TAG" ]; then
+            echo "::error::RELEASE_TAG '$RELEASE_TAG' does not start with 'v'."
+            exit 1
+          fi
+          STAGE_DIR="${RUNNER_TEMP}/suite-stage"
+          OUT_DIR="${RUNNER_TEMP}/suite-assets"
+          rm -rf "$STAGE_DIR" "$OUT_DIR"
+          mkdir -p "$STAGE_DIR" "$OUT_DIR"
+
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
+            cp "src-tauri/target/${TARGET}/release/${bin}" "${STAGE_DIR}/${bin}"
+          done
+          for bin in devmap dcstore dcverify dcgrep dcredact dc-compat; do
+            cp "_suite_deps/DevCouncil/rust/target/${TARGET}/release/${bin}" "${STAGE_DIR}/${bin}"
+          done
+          cp "${RUNNER_TEMP}/devcouncil" "${STAGE_DIR}/devcouncil"
+          cp "${RUNNER_TEMP}/manvi" "${STAGE_DIR}/manvi"
+          cp "${RUNNER_TEMP}/anthropic-account" "${STAGE_DIR}/anthropic-account"
+          cp "_suite_deps/Manvi/native/target/${TARGET}/release/manvi-desktop" "${STAGE_DIR}/manvi-desktop"
+          cp "${RUNNER_TEMP}/manvi-proxy-bridge" "${STAGE_DIR}/manvi-proxy-bridge"
+
+          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account manvi-proxy-bridge)
+          for bin in "${expected[@]}"; do
+            test -f "${STAGE_DIR}/${bin}" || { echo "::error::Missing suite binary ${bin}"; exit 1; }
+          done
+
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" "${expected[@]}"
+          ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
+          chmod 0755 "${STAGE_DIR}"/*
+          COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "$STAGE_DIR" .
+          ls -lh "${OUT_DIR}/${ASSET}"
+
+      - name: Upload Headless Suite Archive Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: headless-suite-${{ matrix.target }}
+          path: ${{ runner.temp }}/suite-assets
+          if-no-files-found: error
+          retention-days: 7
+
+  # Isolated signing job in the `release-signing` GitHub Environment. Holds
+  # `contents: read` only (cannot mutate releases or tags), restores no cache,
+  # and signs `Waylode_<version>_SHA256SUMS.txt` with `GPG_PRIVATE_KEY` verified
+  # against the committed `docs/security/WAYLODE_RELEASE_GPG.asc`.
+  sign-checksums:
+    name: Sign Linux Suite Checksums
+    needs: [preflight, headless-suite]
+    if: github.event_name != 'pull_request' && github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
+    environment: release-signing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout And Remote Tag Match Preflight Commit
+        shell: bash
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          remote_lines=$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" "refs/tags/${RELEASE_TAG}^{}")
+          remote_peeled=$(printf '%s\n' "$remote_lines" | awk -v ref="refs/tags/${RELEASE_TAG}^{}" '$2 == ref { print $1 }')
+          remote_direct=$(printf '%s\n' "$remote_lines" | awk -v ref="refs/tags/${RELEASE_TAG}" '$2 == ref { print $1 }')
+          remote_commit="${remote_peeled:-$remote_direct}"
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          echo "Remote tag       : $remote_commit"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ] || [ "$remote_commit" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to sign."
+            exit 1
+          fi
+
+      - name: Download Headless Suite Archive (x86_64-unknown-linux-musl)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: headless-suite-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/suite-assets
+
+      - name: Download Headless Suite Archive (aarch64-unknown-linux-musl)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: headless-suite-aarch64-unknown-linux-musl
+          path: ${{ runner.temp }}/suite-assets
+
+      - name: Generate Canonical Linux Suite SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p "$RUNNER_TEMP/signed-checksums"
+          sums="$RUNNER_TEMP/signed-checksums/Waylode_${version}_SHA256SUMS.txt"
+          arm64="waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz"
+          x86_64="waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz"
+          test -f "$RUNNER_TEMP/suite-assets/$arm64"
+          test -f "$RUNNER_TEMP/suite-assets/$x86_64"
+          (
+            cd "$RUNNER_TEMP/suite-assets"
+            LC_ALL=C sha256sum "$arm64" "$x86_64"
+          ) > "$sums"
+          cat "$sums"
+
+      - name: Sign SHA256SUMS With Release GPG Key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "::error::GPG_PRIVATE_KEY is missing in environment release-signing."
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          checksums="$RUNNER_TEMP/signed-checksums/Waylode_${version}_SHA256SUMS.txt"
+          out_asc="$RUNNER_TEMP/signed-checksums/Waylode_${version}_SHA256SUMS.txt.asc"
+          GNUPGHOME="$(mktemp -d)"
+          public_home="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME" "$public_home"
+          export GNUPGHOME
+          trap 'rm -rf "$GNUPGHOME" "$public_home"' EXIT
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output "$out_asc" "$checksums"
+          else
+            gpg --batch --yes --armor --detach-sign --output "$out_asc" "$checksums"
+          fi
+          GNUPGHOME="$public_home" gpg --batch --import docs/security/WAYLODE_RELEASE_GPG.asc
+          GNUPGHOME="$public_home" gpg --batch --verify "$out_asc" "$checksums"
+
+      - name: Upload Signed Checksums Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: headless-suite-checksums
+          path: ${{ runner.temp }}/signed-checksums
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish Signed Linux Suite Release
+    needs: [preflight, headless-suite, sign-checksums]
+    if: github.event_name != 'pull_request' && github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout And Remote Tag Match Preflight Commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          remote_lines=$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" "refs/tags/${RELEASE_TAG}^{}")
+          remote_peeled=$(printf '%s\n' "$remote_lines" | awk -v ref="refs/tags/${RELEASE_TAG}^{}" '$2 == ref { print $1 }')
+          remote_direct=$(printf '%s\n' "$remote_lines" | awk -v ref="refs/tags/${RELEASE_TAG}" '$2 == ref { print $1 }')
+          remote_commit="${remote_peeled:-$remote_direct}"
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          echo "Remote tag       : $remote_commit"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ] || [ "$remote_commit" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to publish."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Download Headless Suite Archive (x86_64-unknown-linux-musl)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: headless-suite-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download Headless Suite Archive (aarch64-unknown-linux-musl)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: headless-suite-aarch64-unknown-linux-musl
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download Signed Checksums Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: headless-suite-checksums
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify Checksums And GPG Signature Before Publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          sums="$RUNNER_TEMP/release-assets/Waylode_${version}_SHA256SUMS.txt"
+          asc="$RUNNER_TEMP/release-assets/Waylode_${version}_SHA256SUMS.txt.asc"
+          (cd "$RUNNER_TEMP/release-assets" && sha256sum -c "$sums")
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          gpg --batch --import docs/security/WAYLODE_RELEASE_GPG.asc
+          gpg --batch --verify "$asc" "$sums"
+
+      - name: Publish Signed Linux Suite Assets To GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          node --input-type=module - <<'NODE'
+          import { spawnSync } from "node:child_process";
+          import { existsSync } from "node:fs";
+          import path from "node:path";
+
+          const repo = process.env.GH_REPO;
+          const tag = process.env.RELEASE_TAG ?? "";
+          const commit = process.env.PREFLIGHT_COMMIT ?? "";
+          const assetsDir = process.env.ASSETS_DIR;
+          const version = tag.startsWith("v") ? tag.slice(1) : "";
+          if (!version) throw new Error(`RELEASE_TAG '${tag}' must start with 'v'`);
+          const prerelease = tag.includes("-");
+
+          // Re-verify the remote tag still resolves to the preflight commit before mutating GitHub Releases.
+          const remote = spawnSync("git", ["ls-remote", "--exit-code", "origin", `refs/tags/${tag}`, `refs/tags/${tag}^{}`], {
+            encoding: "utf8",
+            timeout: 60_000,
+            env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+          });
+          if (remote.error || remote.signal || remote.status !== 0) {
+            throw new Error("Remote release tag could not be verified before publish");
+          }
+          const refs = (remote.stdout ?? "").trim().split(/\r?\n/).map((line) => line.split(/\s+/));
+          const peeled = refs.find(([, ref]) => ref === `refs/tags/${tag}^{}`);
+          const direct = refs.find(([, ref]) => ref === `refs/tags/${tag}`);
+          const resolved = (peeled ?? direct)?.[0] ?? "";
+          if (resolved !== commit) {
+            throw new Error(`Remote tag ${tag} resolved to ${resolved}, expected ${commit}`);
+          }
+
+          const assetNames = [
+            `waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz`,
+            `waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz`,
+            `Waylode_${version}_SHA256SUMS.txt`,
+            `Waylode_${version}_SHA256SUMS.txt.asc`,
+          ];
+          const allowedSet = new Set(assetNames);
+          for (const name of assetNames) {
+            if (!existsSync(path.join(assetsDir, name))) {
+              throw new Error(`Missing staged release asset: ${name}`);
+            }
+          }
+
+          const API_TIMEOUT_MS = 60_000;
+          const UPLOAD_TIMEOUT_MS = 120_000;
+          const MAX_UPLOAD_ATTEMPTS = 3;
+
+          function gh(method, endpoint, extra, timeoutMs, stdin) {
+            const res = spawnSync("gh", ["api", "--include", "--method", method, endpoint, ...extra], {
+              input: stdin,
+              encoding: "utf8",
+              timeout: timeoutMs,
+              maxBuffer: 4 * 1024 * 1024,
+              env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+            });
+            const raw = (res.stdout ?? "").replace(/^(?:HTTP\/[\d.]+ 100\b[^\n]*\r?\n\r?\n)+/, "");
+            const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(raw)?.[1] ?? 0);
+            const blank = /\r?\n\r?\n/.exec(raw);
+            const body = blank ? raw.slice(blank.index + blank[0].length) : "";
+            const ok = !res.error && !res.signal && res.status === 0 && status >= 200 && status < 300;
+            const detail = [
+              `status=${status}`,
+              `exit=${String(res.status)}`,
+              res.signal ? `signal=${res.signal}` : "",
+              res.error ? `error=${res.error.code ?? res.error.message}` : "",
+              (res.stderr ?? "").trim().slice(0, 500),
+            ].filter(Boolean).join(", ");
+            return { ok, status, body, detail, notStarted: Boolean(res.error) && res.error.code !== "ETIMEDOUT" };
+          }
+
+          function readReleaseByTag() {
+            const res = gh("GET", `repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, [], API_TIMEOUT_MS);
+            if (res.status === 404) return null;
+            if (!res.ok) throw new Error(`Cannot look up release for ${tag} (${res.detail})`);
+            return JSON.parse(res.body);
+          }
+
+          let release = readReleaseByTag();
+          if (!release) {
+            const payload = JSON.stringify({
+              tag_name: tag,
+              target_commitish: commit,
+              name: `Waylode ${tag}`,
+              draft: false,
+              prerelease,
+              body: `Signed headless Linux musl suite release for ${tag}.`,
+            });
+            const created = gh("POST", `repos/${repo}/releases`, ["--input", "-"], API_TIMEOUT_MS, payload);
+            if (!created.ok) throw new Error(`Cannot create GitHub Release for ${tag} (${created.detail})`);
+            release = JSON.parse(created.body);
+            console.log(`Created GitHub Release ${release.id} for ${tag} (prerelease=${String(prerelease)})`);
+          } else {
+            if (release.immutable === true) {
+              throw new Error(`Refusing publish: existing release ${release.id} for ${tag} is immutable`);
+            }
+            const existingNames = (Array.isArray(release.assets) ? release.assets : []).map((a) => String(a?.name ?? ""));
+            const nonHeadless = existingNames.filter((name) => !allowedSet.has(name));
+            if (nonHeadless.length > 0) {
+              throw new Error(`Refusing to overwrite full release ${release.id} for ${tag} containing additional assets: ${nonHeadless.slice(0, 5).join(", ")}`);
+            }
+            console.log(`Updating existing headless GitHub Release ${release.id} for ${tag}`);
+          }
+
+          const releaseId = release.id;
+          const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
+          if (release.upload_url !== `${uploadPrefix}{?name,label}`) {
+            throw new Error(`Unexpected release upload_url: ${String(release.upload_url)}`);
+          }
+
+          function currentAssets() {
+            const res = gh("GET", `repos/${repo}/releases/${releaseId}`, [], API_TIMEOUT_MS);
+            if (!res.ok) throw new Error(`Cannot read release ${releaseId} (${res.detail})`);
+            const doc = JSON.parse(res.body);
+            if (!Array.isArray(doc.assets)) throw new Error("Release is missing asset metadata");
+            return doc.assets;
+          }
+
+          function deleteAssetByName(name) {
+            for (const asset of currentAssets()) {
+              if (asset?.name !== name) continue;
+              const del = gh("DELETE", `repos/${repo}/releases/assets/${asset.id}`, [], API_TIMEOUT_MS);
+              if (!del.ok && del.status !== 404) {
+                throw new Error(`Cannot delete existing asset ${name} (${asset.id}): ${del.detail}`);
+              }
+            }
+          }
+
+          for (const name of assetNames) {
+            deleteAssetByName(name);
+            const contentType = name.endsWith(".tar.gz") ? "application/gzip" : "text/plain";
+            for (let attempt = 1; ; attempt += 1) {
+              const res = gh("POST", `${uploadPrefix}?name=${encodeURIComponent(name)}`, [
+                "-H", `Content-Type: ${contentType}`,
+                "--input", path.join(assetsDir, name),
+              ], UPLOAD_TIMEOUT_MS);
+              if (res.ok) {
+                console.log(`Uploaded ${name} (HTTP ${res.status})`);
+                break;
+              }
+              const alreadyExists = res.status === 422 && res.body.includes("already_exists");
+              const refused = res.status >= 400 && res.status < 500 && ![408, 429].includes(res.status) && !alreadyExists;
+              if (attempt === MAX_UPLOAD_ATTEMPTS || refused || res.notStarted) {
+                throw new Error(`Upload failed for ${name} (attempt ${attempt} of ${MAX_UPLOAD_ATTEMPTS}, ${res.detail})`);
+              }
+              deleteAssetByName(name);
+            }
+          }
+          NODE
+

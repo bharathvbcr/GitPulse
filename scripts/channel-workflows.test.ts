@@ -218,6 +218,7 @@ const ENVIRONMENT_JOBS: Readonly<Record<string, readonly string[]>> = {
   "sign-installers.yml#sign-windows": PASSED.filter((name) => name.startsWith("WINDOWS_")),
   "sign-installers.yml#sign": PASSED.filter((name) => /^(GPG|TAURI)_/.test(name)),
   "release.yml#sign-manifests": PASSED.filter((name) => /^(GPG|TAURI)_/.test(name)),
+  "headless-release.yml#sign-checksums": PASSED.filter((name) => name.startsWith("GPG_")),
 };
 
 type Yaml = ReturnType<typeof parseWorkflowYaml>;
@@ -669,10 +670,12 @@ describe("the signing key", () => {
     expect(code(job(sign, "sign"))).not.toMatch(/(?<!no-)cache:|actions\/cache|rust-cache/);
   });
 
-  it("keeps the GPG release key to the same two signing jobs", () => {
+  it("keeps the GPG release key to the three read-only signing jobs", () => {
+    const headless = read("headless-release.yml");
     const keyJobs = [
       ["sign-installers.yml", sign, "sign"],
       ["release.yml", release, "sign-manifests"],
+      ["headless-release.yml", headless, "sign-checksums"],
     ] as const;
     const files = withoutAllowedPassing(githubYaml());
     for (const name of all) {
@@ -684,6 +687,10 @@ describe("the signing key", () => {
       expect(text.replace(code(job(yaml, id)), ""), `${name} outside its ${id} job`).not.toMatch(/secrets\.GPG_/);
       expect([...text.matchAll(/secrets\.GPG_\w+/g)].map((m) => m[0]).sort(), name).toEqual(["secrets.GPG_PASSPHRASE", "secrets.GPG_PRIVATE_KEY"]);
     }
+    const headlessSign = job(headless, "sign-checksums");
+    expect(headlessSign).toContain("environment: release-signing");
+    expect(headlessSign).toContain("permissions:\n      contents: read");
+    expect(code(headlessSign)).not.toMatch(/contents: write|packages: write|TAURI_SIGNING/);
   });
 
   it("is read in release.yml's sign-manifests job under the same rules as the sign job", () => {

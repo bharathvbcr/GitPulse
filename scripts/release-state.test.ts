@@ -366,6 +366,62 @@ describe("remote release lifecycle", () => {
     expect(deleted.some(arg => arg.endsWith("/releases/assets/12"))).toBe(true);
     expect(calls.some(call => call.includes("POST"))).toBe(false);
   });
+  it("preserves a published headless-only Linux musl suite release during prepare so a later desktop release merges without clobbering it", () => {
+    const headlessPublished = {
+      ...draft(),
+      draft: false,
+      published_at: "2027-01-01T21:00:00Z",
+      assets: [
+        {id: 21, name: "waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz", size: 100, state: "uploaded", digest: `sha256:${"b".repeat(64)}`},
+        {id: 22, name: "waylode-suite-1.2.3-aarch64-unknown-linux-musl.tar.gz", size: 100, state: "uploaded", digest: `sha256:${"c".repeat(64)}`},
+        {id: 23, name: "Waylode_1.2.3_SHA256SUMS.txt", size: 50, state: "uploaded", digest: `sha256:${"d".repeat(64)}`},
+        {id: 24, name: "Waylode_1.2.3_SHA256SUMS.txt.asc", size: 50, state: "uploaded", digest: `sha256:${"e".repeat(64)}`},
+      ],
+    };
+    const {run, calls} = fixture({release: headlessPublished, list: [headlessPublished]});
+    expect(runReleaseStage(options, run).release_id).toBe("42");
+    expect(calls.some(call => call.includes("DELETE"))).toBe(false);
+    expect(calls.some(call => call.includes("POST"))).toBe(false);
+  });
+  it("strips stale SHA256SUMS.txt.asc and regenerates combined checksums during attest on a merged headless-published release, then finalizes cleanly", () => {
+    const mergedBeforeAttest = {
+      ...draft(),
+      draft: false,
+      published_at: "2027-01-01T21:00:00Z",
+      assets: [
+        ...expectedUploadNames("1.2.3").map((name, index) => ({id: index + 1, name, size: stubBytes(name).length, state: "uploaded", digest: stubDigest(name)})),
+        {id: 901, name: "Waylode_1.2.3_SHA256SUMS.txt", size: 50, state: "uploaded", digest: `sha256:${"d".repeat(64)}`},
+        {id: 902, name: "Waylode_1.2.3_SHA256SUMS.txt.asc", size: 50, state: "uploaded", digest: `sha256:${"e".repeat(64)}`},
+      ],
+    };
+    const attestFixture = fixture({release: mergedBeforeAttest});
+    const signBlob: BlobSigner = ({bundlePath}) => writeFileSync(bundlePath, JSON.stringify({mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json"}));
+    const attested = runReleaseStage({
+      ...options,
+      stage: "attest",
+      releaseId: "42",
+      sboms: {spdx: JSON.stringify({spdxVersion: "SPDX-2.3", packages: []}), cargo: JSON.stringify({bomFormat: "CycloneDX", components: []})},
+      signBlob,
+    }, attestFixture.run);
+    expect(attested.stage).toBe("attest");
+    const deleted = attestFixture.calls.filter(call => call.includes("DELETE")).map(call => call.find(arg => String(arg).includes("releases/assets/")) ?? "");
+    expect(deleted.some(arg => arg.endsWith("/releases/assets/901"))).toBe(true);
+    expect(deleted.some(arg => arg.endsWith("/releases/assets/902"))).toBe(true);
+
+    const finalizedFixture = fixture({release: {...draft(), draft: false, published_at: "2027-01-01T21:00:00Z"}});
+    const deps = bundleDeps();
+    const finalized = runReleaseStage({
+      ...options,
+      stage: "finalize",
+      releaseId: "42",
+      notes: "Release notes",
+      downloadDir: deps.downloadDir,
+      binaries: deps.binaries,
+      fetchAsset: deps.fetchAsset,
+      inspect: deps.inspect,
+    }, finalizedFixture.run);
+    expect(finalized.stage).toBe("finalize");
+  });
   it("retargets a leftover draft onto this commit instead of refusing the SHA GitHub still has", () => {
     const stale = {...draft(), target_commitish: "d".repeat(40), assets: []};
     const {run, patches, calls} = fixture({release: stale, list: [stale]});

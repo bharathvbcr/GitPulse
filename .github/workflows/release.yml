@@ -1168,16 +1168,32 @@ jobs:
           }
 
           const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
-          /** The assets now on the release, once it is confirmed to be this draft. */
-          function draftAssets() {
+          const linuxMuslSuiteNames = new Set([
+            `waylode-suite-${parsed.version}-x86_64-unknown-linux-musl.tar.gz`,
+            `waylode-suite-${parsed.version}-aarch64-unknown-linux-musl.tar.gz`,
+          ]);
+          const preservedHeadlessNames = new Set([
+            ...linuxMuslSuiteNames,
+            `Waylode_${parsed.version}_SHA256SUMS.txt`,
+            `Waylode_${parsed.version}_SHA256SUMS.txt.asc`,
+          ]);
+          /** The assets now on the release, once it is confirmed to be this draft or a headless-published release being merged. */
+          function releaseState() {
             const res = gh("GET", `repos/${repo}/releases/${releaseId}`, [], API_TIMEOUT_MS);
             if (!res.ok) throw new Error(`Cannot read the draft release (${res.detail})`);
             const release = JSON.parse(res.body);
-            if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
+            if (!Array.isArray(release.assets)) throw new Error("Draft release is missing asset metadata");
+            const isHeadlessMerge =
+              release.draft === false &&
+              release.immutable !== true &&
+              release.assets.some((asset) => linuxMuslSuiteNames.has(asset?.name));
+            if ((release.draft !== true && !isHeadlessMerge) || release.upload_url !== `${uploadPrefix}{?name,label}`) {
               throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
             }
-            if (!Array.isArray(release.assets)) throw new Error("Draft release is missing asset metadata");
-            return release.assets;
+            return { assets: release.assets, isHeadlessMerge };
+          }
+          function draftAssets() {
+            return releaseState().assets;
           }
 
           /** Deletes one asset; one that is already gone is fine. */
@@ -1188,16 +1204,32 @@ jobs:
           }
 
           // A rerun of this job finds what the failed attempt uploaded, and GitHub
-          // refuses a second asset of the same name. prepare does not run again then,
-          // so clear the draft here. attest runs after this job and adds its own files.
-          let leftover = draftAssets();
+          // refuses a second asset of the same name. On a draft, clear every
+          // leftover asset. When merging onto a headless-published release,
+          // preserve the already-published Linux musl suite archives and their
+          // checksums/signature so live downloads are never disrupted.
+          let state = releaseState();
+          const isHeadlessMerge = state.isHeadlessMerge;
+          const wipeable = (assets) => (isHeadlessMerge ? assets.filter((asset) => !preservedHeadlessNames.has(asset?.name)) : assets);
+          let leftover = wipeable(state.assets);
           for (let pass = 0; pass < MAX_WIPE_PASSES && leftover.length > 0; pass += 1) {
             leftover.forEach(deleteAsset);
-            leftover = draftAssets();
+            state = releaseState();
+            leftover = wipeable(state.assets);
           }
           if (leftover.length > 0) throw new Error(`Draft still has ${leftover.length} asset(s) after ${MAX_WIPE_PASSES} cleanup passes`);
 
+          const preservedPresent = new Set(
+            isHeadlessMerge
+              ? state.assets.map((asset) => asset?.name).filter((name) => linuxMuslSuiteNames.has(name))
+              : [],
+          );
+
           for (const name of actual) {
+            if (preservedPresent.has(name)) {
+              console.log(`Preserving already-published Linux musl suite asset ${name}`);
+              continue;
+            }
             for (let attempt = 1; ; attempt += 1) {
               const res = gh("POST", `${uploadPrefix}?name=${encodeURIComponent(name)}`, [
                 "-H", "Content-Type: application/octet-stream",
@@ -1564,3 +1596,59 @@ jobs:
             echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Verified GPG Checksums Signature
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          SIGNED_MANIFESTS_DIR: ${{ runner.temp }}/signed-manifests
+        run: |
+          node --input-type=module - <<'NODE'
+          import { spawnSync } from "node:child_process";
+          import { existsSync } from "node:fs";
+          import path from "node:path";
+
+          const repo = process.env.GH_REPO;
+          const releaseId = process.env.RELEASE_ID;
+          const tag = process.env.RELEASE_TAG ?? "";
+          const version = tag.startsWith("v") ? tag.slice(1) : "";
+          if (!version) throw new Error(`RELEASE_TAG '${tag}' must start with 'v'`);
+          const name = `Waylode_${version}_SHA256SUMS.txt.asc`;
+          const filePath = path.join(process.env.SIGNED_MANIFESTS_DIR ?? "", name);
+          if (!existsSync(filePath)) throw new Error(`Missing verified GPG signature ${name}`);
+
+          const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
+          function gh(method, endpoint, extra) {
+            const res = spawnSync("gh", ["api", "--include", "--method", method, endpoint, ...extra], {
+              encoding: "utf8",
+              timeout: 60_000,
+              maxBuffer: 4 * 1024 * 1024,
+              env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+            });
+            const raw = (res.stdout ?? "").replace(/^(?:HTTP\/[\d.]+ 100\b[^\n]*\r?\n\r?\n)+/, "");
+            const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(raw)?.[1] ?? 0);
+            const blank = /\r?\n\r?\n/.exec(raw);
+            const body = blank ? raw.slice(blank.index + blank[0].length) : "";
+            const ok = !res.error && !res.signal && res.status === 0 && status >= 200 && status < 300;
+            return { ok, status, body, stderr: (res.stderr ?? "").trim().slice(0, 300) };
+          }
+
+          const current = gh("GET", `repos/${repo}/releases/${releaseId}`, []);
+          if (!current.ok) throw new Error(`Cannot read release ${releaseId} (HTTP ${current.status})`);
+          const release = JSON.parse(current.body);
+          if (release.upload_url !== `${uploadPrefix}{?name,label}`) {
+            throw new Error(`Unexpected release upload_url: ${String(release.upload_url)}`);
+          }
+          for (const asset of Array.isArray(release.assets) ? release.assets : []) {
+            if (asset?.name !== name) continue;
+            const del = gh("DELETE", `repos/${repo}/releases/assets/${asset.id}`, []);
+            if (!del.ok && del.status !== 404) throw new Error(`Cannot delete prior ${name} (HTTP ${del.status})`);
+          }
+          const uploaded = gh("POST", `${uploadPrefix}?name=${encodeURIComponent(name)}`, [
+            "-H", "Content-Type: text/plain",
+            "--input", filePath,
+          ]);
+          if (!uploaded.ok) throw new Error(`Failed to upload ${name} (HTTP ${uploaded.status}: ${uploaded.stderr})`);
+          console.log(`Uploaded ${name} (HTTP ${uploaded.status})`);
+          NODE
