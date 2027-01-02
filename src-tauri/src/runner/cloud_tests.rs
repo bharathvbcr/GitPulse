@@ -891,6 +891,14 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     )
     .unwrap();
     assert!(userdata.starts_with("#cloud-config"));
+    assert!(userdata.contains("  - bubblewrap"));
+    assert!(userdata.contains("passt"));
+    assert!(userdata.contains("sudo: false"));
+    assert!(
+        userdata.len() <= 16 * 1024,
+        "rendered cloud-init user-data exceeded 16 KiB ({} bytes)",
+        userdata.len()
+    );
     assert!(userdata.contains("write_files:"));
     assert!(userdata.contains("/usr/local/share/waylode/bootstrap.sh"));
     assert!(userdata.contains("--trust-folder '/workspace'"));

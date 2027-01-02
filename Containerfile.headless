@@ -162,8 +162,10 @@ RUN set -eu; \
       > /etc/apt/sources.list.d/trixie-backports.sources; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      bubblewrap \
       ca-certificates \
-      openssh-client; \
+      openssh-client \
+      passt; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       -t trixie-backports \
       git; \

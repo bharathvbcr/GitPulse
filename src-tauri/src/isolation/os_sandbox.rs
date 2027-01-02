@@ -219,6 +219,7 @@ pub struct LinuxContainmentProbe {
     pub pasta_reason: Option<String>,
     pub landlock_abi: Option<u32>,
     pub helper_path: Option<PathBuf>,
+    pub running_as_root: bool,
 }
 
 /// Probes the current Linux host for trusted `bwrap` / `pasta` binaries (with
@@ -252,6 +253,7 @@ pub fn probe_linux_containment() -> LinuxContainmentProbe {
 
     let landlock_abi = landlock::probe_landlock_abi();
     let helper_path = landlock::resolve_landlock_helper_path().ok();
+    let running_as_root = landlock::process_runs_as_root();
 
     LinuxContainmentProbe {
         bwrap_path,
@@ -262,6 +264,7 @@ pub fn probe_linux_containment() -> LinuxContainmentProbe {
         pasta_reason,
         landlock_abi,
         helper_path,
+        running_as_root,
     }
 }
 
@@ -1381,6 +1384,7 @@ pub fn wrap_linux_command_with_probe(
     }
 
     if let Some(abi) = probe.landlock_abi.filter(|v| *v >= 1) {
+        crate::isolation::landlock::check_landlock_not_root(probe.running_as_root)?;
         let helper_path = probe.helper_path.as_ref().ok_or_else(|| {
             "Fail-closed: Linux Landlock helper binary (`waylode-hook`) could not be resolved"
                 .to_owned()
@@ -3643,6 +3647,7 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
             pasta_reason: Some("missing".into()),
             landlock_abi: Some(3),
             helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+            running_as_root: false,
         };
 
         let wrapped = wrap_linux_command_with_probe("/bin/echo", &["hi".into()], &spec, &probe)
@@ -3688,6 +3693,7 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
             pasta_reason: None,
             landlock_abi: Some(5),
             helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+            running_as_root: false,
         };
         let error = wrap_linux_command_with_probe("/bin/echo", &[], &spec, &probe).unwrap_err();
         for part in ["Fail-closed", "bubblewrap", "AppArmor", "uncontained"] {
@@ -3722,6 +3728,7 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
             pasta_reason: Some("pasta not installed".into()),
             landlock_abi: Some(4),
             helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+            running_as_root: false,
         };
         let err = wrap_linux_command_with_probe("/bin/sh", &[], &spec, &landlock_only).unwrap_err();
         assert!(err.contains("Fail-closed"), "{err}");
@@ -3737,6 +3744,7 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
             pasta_reason: None,
             landlock_abi: Some(4),
             helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+            running_as_root: false,
         };
         let wrapped = wrap_linux_command_with_probe("/bin/sh", &[], &spec, &full_probe).unwrap();
         assert_eq!(wrapped.program, "/run/current-system/sw/bin/pasta");
@@ -3771,11 +3779,55 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
             pasta_reason: Some("missing".into()),
             landlock_abi: Some(3),
             helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+            running_as_root: false,
         };
 
         let err = wrap_linux_command_with_probe("/bin/sh", &[], &spec, &probe).unwrap_err();
         assert!(err.contains("Fail-closed"), "{err}");
         assert!(err.contains(".env"), "{err}");
+    }
+
+    #[test]
+    fn linux_landlock_fallback_refuses_root_while_bwrap_remains_allowed_as_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ssh = Path::new("/home/someone/.ssh");
+        let mut spec = sample_spec(&repo, &repo.join(".git"), ssh);
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::DenyAll;
+
+        let root_landlock_only = LinuxContainmentProbe {
+            bwrap_path: None,
+            bwrap_usable: false,
+            bwrap_reason: Some("bwrap not installed".into()),
+            pasta_path: None,
+            pasta_usable: false,
+            pasta_reason: Some("pasta not installed".into()),
+            landlock_abi: Some(3),
+            helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+            running_as_root: true,
+        };
+        let err =
+            wrap_linux_command_with_probe("/bin/echo", &["hi".into()], &spec, &root_landlock_only)
+                .expect_err("Landlock fallback must fail closed when running as root");
+        assert_eq!(err, crate::isolation::landlock::ERR_LANDLOCK_AS_ROOT);
+
+        let root_with_bwrap = LinuxContainmentProbe {
+            bwrap_path: Some(PathBuf::from("/usr/bin/bwrap")),
+            bwrap_usable: true,
+            bwrap_reason: None,
+            pasta_path: None,
+            pasta_usable: false,
+            pasta_reason: None,
+            landlock_abi: Some(3),
+            helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+            running_as_root: true,
+        };
+        let wrapped =
+            wrap_linux_command_with_probe("/bin/echo", &["hi".into()], &spec, &root_with_bwrap)
+                .expect("working bwrap remains usable as root");
+        assert_eq!(wrapped.program, "/usr/bin/bwrap");
     }
 
     #[test]

@@ -567,7 +567,8 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
     }
   }
 
-  // Containerfile.headless must consume sidecar-pins.json and have no stale v0.3.2 / v0.2.0 defaults.
+  // Containerfile.headless must consume sidecar-pins.json, bundle bubblewrap + passt (never slirp4netns),
+  // and have no stale v0.3.2 / v0.2.0 defaults.
   if (!containerfile.includes("COPY sidecar-pins.json")) {
     violations.push("Containerfile.headless must copy sidecar-pins.json");
   }
@@ -576,6 +577,37 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   }
   if (/DEVMAP_VERSION=v0\.3\.2|MANVI_VERSION=v0\.2\.0/.test(containerfile)) {
     violations.push("Containerfile.headless must not hardcode stale DEVMAP_VERSION=v0.3.2 or MANVI_VERSION=v0.2.0");
+  }
+  if (!/\bbubblewrap\b/.test(containerfile) || !/\bpasst\b/.test(containerfile)) {
+    violations.push("Containerfile.headless runtime stage must install bubblewrap and passt");
+  }
+  if (/\bslirp4netns\b/.test(containerfile)) {
+    violations.push("Containerfile.headless must not bundle slirp4netns (Waylode and Manvi use bwrap + pasta)");
+  }
+
+  // headless-release.yml must smoke-check /usr/bin/bwrap, /usr/bin/pasta, and wl doctor --json.
+  if (
+    !headlessWf.includes("/usr/bin/bwrap") ||
+    !headlessWf.includes("/usr/bin/pasta") ||
+    !headlessWf.includes("wl doctor --json")
+  ) {
+    violations.push(
+      ".github/workflows/headless-release.yml must smoke-check /usr/bin/bwrap, /usr/bin/pasta, and wl doctor --json",
+    );
+  }
+
+  // cloud-init.yaml and runner/cloud.rs must bundle bubblewrap, conditionally install passt, and preserve sudo: false.
+  if (!/^\s*-\s*bubblewrap\b/m.test(cloudInitYaml)) {
+    violations.push("scripts/cloud/cloud-init.yaml must install bubblewrap");
+  }
+  if (!/\bpasst\b/.test(cloudInitYaml)) {
+    violations.push("scripts/cloud/cloud-init.yaml must conditionally install passt");
+  }
+  if (!cloudRs.includes('"  - bubblewrap"') || !cloudRs.includes("passt")) {
+    violations.push("src-tauri/src/runner/cloud.rs render_cloud_init_user_data must include bubblewrap and conditional passt");
+  }
+  if (!cloudRs.includes('"    sudo: false"')) {
+    violations.push("src-tauri/src/runner/cloud.rs render_cloud_init_user_data must keep sudo: false");
   }
 
   // bootstrap.sh + cloud-init.yaml suite download, checksums, GPG hook, --from-source bridge, and byte-for-byte parity.

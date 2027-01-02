@@ -25,6 +25,49 @@ use std::time::Duration;
 /// or signal handlers are installed.
 pub const SANDBOX_EXEC_SUBCOMMAND: &str = "sandbox-exec";
 
+/// Error returned when Landlock would have to contain a command running as root
+/// (real, effective, or saved UID 0). Matches Manvi's `ErrLandlockAsRoot`:
+/// Landlock restricts neither changing a file's mode (`chmod`) nor signalling
+/// another process, and root owns the host's system files and processes.
+pub const ERR_LANDLOCK_AS_ROOT: &str = "Fail-closed: refusing linux landlock as root: the command could still change the mode of root's files outside the workspace and signal root's processes; run as an ordinary user, or install or allow bubblewrap";
+
+/// Returns `true` when any of the real, effective, or saved UIDs is 0 (root).
+pub fn is_root_uids(real: u32, effective: u32, saved: u32) -> bool {
+    real == 0 || effective == 0 || saved == 0
+}
+
+/// Reports whether a command this process starts would run as root or could
+/// regain root (real, effective, or saved UID is 0), matching Manvi's
+/// `runsAsRoot` check in `manvi/sandbox/landlock_linux.go`.
+pub fn process_runs_as_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ruid: libc::uid_t = 0;
+        let mut euid: libc::uid_t = 0;
+        let mut suid: libc::uid_t = 0;
+        // SAFETY: `getresuid` writes to three valid local `uid_t` pointers.
+        let rc = unsafe { libc::getresuid(&mut ruid, &mut euid, &mut suid) };
+        if rc != 0 {
+            // Fail closed: if UIDs cannot be queried, treat the process as root.
+            return true;
+        }
+        is_root_uids(ruid, euid, suid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Refuses Landlock containment when `running_as_root` is `true`.
+pub fn check_landlock_not_root(running_as_root: bool) -> Result<(), String> {
+    if running_as_root {
+        Err(ERR_LANDLOCK_AS_ROOT.to_owned())
+    } else {
+        Ok(())
+    }
+}
+
 /// Fixed, system-owned directories searched in order when locating Linux
 /// containment binaries (`bwrap`, `pasta`) without trusting mutable `PATH`.
 /// Includes `/run/current-system/sw/bin` and `/run/wrappers/bin` for NixOS.
@@ -494,6 +537,8 @@ pub fn apply_landlock_and_seccomp(policy: &LandlockSeccompPolicy) -> Result<(), 
         _pad: i32,
     }
 
+    check_landlock_not_root(process_runs_as_root())?;
+
     let required_abi = policy.min_abi.max(1);
     let abi = probe_landlock_abi().ok_or_else(|| {
         format!("Fail-closed: Linux Landlock LSM unavailable (required ABI >= {required_abi})")
@@ -885,5 +930,22 @@ mod tests {
             assert_eq!(eval(&bpf, audit_arch, 0), ALLOW_RET);
         }
         assert!(build_deny_all_sockets_bpf("riscv64").is_err());
+    }
+
+    #[test]
+    fn landlock_refuses_real_effective_or_saved_uid_zero() {
+        assert!(is_root_uids(0, 1000, 1000));
+        assert!(is_root_uids(1000, 0, 1000));
+        assert!(is_root_uids(1000, 1000, 0));
+        assert!(is_root_uids(0, 0, 0));
+        assert!(!is_root_uids(1000, 1000, 1000));
+
+        let err = check_landlock_not_root(true).expect_err("UID 0 must fail closed under Landlock");
+        assert_eq!(err, ERR_LANDLOCK_AS_ROOT);
+        assert!(err.contains("refusing linux landlock as root"), "{err}");
+        assert!(err.contains("ordinary user"), "{err}");
+        assert!(err.contains("bubblewrap"), "{err}");
+
+        check_landlock_not_root(false).expect("non-root UIDs must be permitted under Landlock");
     }
 }

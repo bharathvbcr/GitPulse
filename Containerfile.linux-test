@@ -175,13 +175,20 @@ RUN set -eux; \
     manvi --version
 
 # Runtime utilities pre-installed on GitHub Actions Ubuntu runners that Rust
-# hygiene/SQLite tests invoke (`lsof` for `open_files_under`, `sqlite3` CLI).
+# hygiene/SQLite/containment tests invoke (`bwrap` for OS sandbox containment,
+# `lsof` for `open_files_under`, `sqlite3` CLI). Also create an unprivileged
+# `waylode` user so containment tests can run non-root without triggering
+# Landlock root refusal.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap \
     lsof \
     sqlite3 \
     && rm -rf /var/lib/apt/lists/* \
+    && command -v bwrap \
+    && bwrap --version \
     && command -v lsof \
-    && command -v sqlite3
+    && command -v sqlite3 \
+    && useradd --create-home --shell /bin/bash waylode
 
 # Helper wrapper that launches a command under either X11 (Xvfb + D-Bus) or
 # headless Wayland (Weston headless backend + D-Bus) and cleans up the server.

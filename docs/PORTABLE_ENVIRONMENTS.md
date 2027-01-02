@@ -94,6 +94,19 @@ in it, `~/.local/bin` included, belongs to the repository you run them from.
 The target needs `git`, `tar`, and `npm` if the bundle names an agent. Only the agent
 install uses the network.
 
+On Linux, contained agent sessions also require host containment packages:
+
+- **`bubblewrap` (`bwrap`)** for mount/PID/network namespaces and secret-path masking.
+- **`passt` (`pasta`)** for `EgressMode::Allowlist` network-namespace proxy forwarding.
+- **Non-root execution**: both Waylode and Manvi refuse native Landlock fallback when
+  real, effective, or saved UID is `0` (root), because Landlock does not restrict
+  `chmod` or signals on root-owned files and processes. Run workloads as an ordinary
+  unprivileged user, or ensure working `bwrap` execution.
+
+Validate host readiness before running workloads with `wl doctor` (or `wl doctor --json`),
+which probes base `bwrap`, `pasta` allowlist transport, and Landlock fallback eligibility
+separately.
+
 1. Checks every file against the bundle's checksums, which shows that it is undamaged.
 2. Installs the suite. A Waylode, DevCouncil or Manvi program that is already
    there and differs is left alone unless you pass `--replace-suite`; `--skip-suite`
@@ -111,13 +124,22 @@ restored is never overwritten. If it was killed while restoring the state, it as
 
 ## Containers
 
-The headless image has the suite, so pack with `--no-suite` and use `--skip-suite`:
+The headless image bundles the suite along with `bubblewrap` and `passt` under the
+unprivileged `waylode` user, so pack with `--no-suite` and use `--skip-suite`:
 
 ```sh
 podman build -f Containerfile.headless -t waylode-headless .
 podman run -d --name work waylode-headless
 podman exec -i work tar -xof - -C /tmp < env.tar
 podman exec work /tmp/waylode-portable/portable.sh up --skip-suite --dest /home/waylode/workspace/repo
+podman exec work wl doctor --json
 ```
+
+If your container runtime blocks nested unprivileged user namespaces (for example,
+default Docker seccomp/AppArmor profiles or Ubuntu 23.10+
+`kernel.apparmor_restrict_unprivileged_userns=1`), allow user namespaces for the
+container (such as `--security-opt apparmor=unconfined` or a dedicated AppArmor
+profile permitting `userns` for `/usr/bin/bwrap` and `/usr/bin/pasta`) and keep the
+container running as the non-root `waylode` user rather than UID `0`.
 
 The image has no Node.js, so add it to your own image before you name agents.

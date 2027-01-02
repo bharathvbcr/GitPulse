@@ -11,6 +11,7 @@ package_update: true
 package_upgrade: false
 
 packages:
+  - bubblewrap
   - ca-certificates
   - curl
   - git
@@ -408,8 +409,9 @@ write_files:
         "$mcp_bin" trust --yes --folder "$TRUST_FOLDER"
       fi
 
+      for c in bwrap pasta; do command -v "$c" >/dev/null 2>&1 || printf 'bootstrap.sh: warn: %s missing (install bubblewrap/passt)\n' "$c" >&2; done
       printf 'bootstrap.sh: installed headless toolchain into %s\n' "$BIN_DIR"
 
 runcmd:
-  - [sh, -c, "mkdir -p /usr/local/bin /var/lib/waylode"]
+  - [sh, -c, "mkdir -p /usr/local/bin /var/lib/waylode; command -v pasta >/dev/null || apt-get install -y --no-install-recommends passt 2>/dev/null || true"]
   - [sh, -c, "/usr/local/share/waylode/bootstrap.sh --bin-dir /usr/local/bin"]
