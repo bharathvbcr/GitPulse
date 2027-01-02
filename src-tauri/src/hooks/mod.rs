@@ -458,9 +458,38 @@ pub struct HookInput {
     pub workspace_paths: Vec<String>,
 }
 
+/// What a hook whose payload could not be read says: a notice and no decision,
+/// since nothing was judged. It refuses only where the person, or whoever
+/// started the run, asked for that: the command gate with
+/// `command_gate_fail_closed` on, and the collision guard of an unattended run.
+pub fn unreadable_input(subcommand: &str, error: &str) -> HookOutput {
+    let message = format!(
+        "Waylode {subcommand} did not run because the hook input could not be read: {error}"
+    );
+    let refused_because = match subcommand {
+        "command-gate" if crate::tool_config::command_gate_fail_closed() => {
+            "Blocked because command_gate_fail_closed is enabled."
+        }
+        "collision-guard"
+            if std::env::var(COLLISION_GUARD_UNATTENDED_ENV).is_ok_and(|v| v == "1") =>
+        {
+            "Blocked because nobody is here to answer for this unattended run."
+        }
+        _ => return HookOutput::notice(message),
+    };
+    HookOutput {
+        hook_specific_output: Some(decision(
+            PRE_TOOL_USE,
+            PermissionDecision::Deny,
+            format!("{message}. {refused_because}"),
+        )),
+        system_message: Some(message),
+    }
+}
+
 /// The Antigravity event a subcommand serves, for a payload that does not name
 /// its own (`hookEventName`).
-fn antigravity_event_for(subcommand: &str) -> &'static str {
+pub fn antigravity_event_for(subcommand: &str) -> &'static str {
     match subcommand {
         "collision-guard" | "command-gate" => PRE_TOOL_USE,
         "session-brief" => SESSION_START,
@@ -20321,6 +20350,40 @@ mod unattended_collision_policy_tests {
             signal_guard::refuses(&out),
             "report_guard must refuse even under bypassPermissions: {out:?}"
         );
+    }
+
+    #[test]
+    fn an_unreadable_payload_is_refused_only_where_failing_closed_was_asked_for() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("tools.json");
+        let answers = |unattended: bool| {
+            let mut env = crate::test_support::env::bind_env(&serial)
+                .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+                .remove(COLLISION_GUARD_UNATTENDED_ENV)
+                .invalidating(crate::tool_config::invalidate_cache);
+            if unattended {
+                env = env.set(COLLISION_GUARD_UNATTENDED_ENV, "1");
+            }
+            crate::tool_config::invalidate_cache();
+            let refused =
+                |subcommand| signal_guard::refuses(&unreadable_input(subcommand, "not JSON"));
+            let answers = [
+                refused("command-gate"),
+                refused("collision-guard"),
+                refused("session-brief"),
+            ];
+            drop(env);
+            answers
+        };
+        assert_eq!(answers(false), [false, false, false]);
+        assert_eq!(answers(true), [false, true, false]);
+        std::fs::write(
+            &cfg,
+            r#"{"version":1,"agent_launch":{"command_gate_fail_closed":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(answers(false), [true, false, false]);
     }
 
     #[test]

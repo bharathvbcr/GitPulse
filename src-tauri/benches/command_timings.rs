@@ -552,6 +552,62 @@ fn hook_collision_cases(repo: &Repo) -> Vec<Case<'static>> {
                 .counter("asked", 1)
                 .elapsed(elapsed)
         }),
+        Case::new("ssh pre-launch collision check, local part", {
+            let repo_root = std::path::PathBuf::from(repo.path());
+            #[cfg(feature = "gui")]
+            let probe = waylode_lib::mavi::ssh::RemoteCollisionProbe {
+                branch: Some("main".into()),
+                origin_url: None,
+                hook_binary: None,
+                dirty_files: vec!["d000/f000000.rs".into()],
+            };
+            #[cfg(feature = "gui")]
+            let remote_dir = {
+                let dir_name = repo_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("repo")
+                    .to_owned();
+                format!("/srv/work/{dir_name}")
+            };
+            move || {
+                let started = std::time::Instant::now();
+                #[cfg(feature = "gui")]
+                {
+                    let ssh_out = waylode_lib::mavi::ssh_prelaunch_check_against_repos(
+                        "devbox",
+                        &remote_dir,
+                        Some(&probe),
+                        std::slice::from_ref(&repo_root),
+                        false,
+                        None,
+                        None,
+                    );
+                    assert!(
+                        ssh_out.notices.iter().any(|n| n.contains("waylode-hook")),
+                        "SSH pre-launch must emit degraded notice when remote hook is absent"
+                    );
+                }
+                #[cfg(not(feature = "gui"))]
+                {
+                    // Headless build: measure local-first .git/HEAD + unified claims read.
+                    let _ = std::fs::read_to_string(repo_root.join(".git").join("HEAD"));
+                    let _ = std::fs::read_to_string(repo_root.join(".git").join("config"));
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let claims = waylode_lib::insights::claims::read_unified(&repo_root, now_ms);
+                    std::hint::black_box(&claims);
+                }
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < std::time::Duration::from_millis(250),
+                    "SSH pre-launch local overhead exceeded 250ms: {elapsed:?}"
+                );
+                Sample::default().elapsed(elapsed)
+            }
+        }),
     ]
 }
 

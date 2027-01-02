@@ -209,21 +209,95 @@ fn hostile_payloads_never_block_a_tool_call_and_never_corrupt_the_channel() {
 }
 
 #[test]
-fn a_payload_that_could_not_be_read_is_never_answered_with_a_decision() {
-    // Guessing at a verdict from input we could not parse would be the worst
-    // of both worlds: neither a check that ran nor an admission that one did
-    // not. Empty stdout leaves the host's own permission flow untouched.
-    for payload in [&b""[..], &b"not json"[..], &b"[]"[..]] {
+fn a_payload_that_could_not_be_read_emits_a_notice_and_never_a_decision() {
+    // Guessing at a verdict from input we could not parse would be wrong, and
+    // staying silent would hide that no check ran. Every unreadable input must
+    // exit 0 with a `systemMessage` notice and no `hookSpecificOutput` decision.
+    let mut over_4mib = Vec::from(&br#"{"cwd":"/a","x":""#[..]);
+    over_4mib.extend(std::iter::repeat_n(b'B', 4 * 1024 * 1024));
+    over_4mib.extend_from_slice(br#""}"#);
+
+    let mut non_utf8 = Vec::from(&br#"{"cwd":"/a","tool_input":{"command":""#[..]);
+    non_utf8.extend_from_slice(&[0xff, 0xfe]);
+    non_utf8.extend_from_slice(br#""}}"#);
+
+    let cases: [(&str, &[u8]); 5] = [
+        ("empty", b""),
+        ("malformed-json", b"not json"),
+        ("json-array", b"[]"),
+        ("oversized-4mib", &over_4mib),
+        ("non-utf8", &non_utf8),
+    ];
+
+    for (name, payload) in cases {
         for subcommand in SUBCOMMANDS {
+            let label = format!("{subcommand}/{name}");
             let answer = ask(subcommand, payload, &[]);
-            assert_eq!(answer.code, Some(0));
+            let value = assert_protocol(&label, &answer)
+                .unwrap_or_else(|| panic!("{label}: unreadable payload was answered with silence"));
             assert!(
-                answer.stdout.is_empty(),
-                "{subcommand} answered an unreadable payload with {:?}",
-                String::from_utf8_lossy(&answer.stdout)
+                value.get("hookSpecificOutput").is_none(),
+                "{label}: unreadable payload must never produce a permission decision: {value}"
+            );
+            let msg = value
+                .get("systemMessage")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            assert!(
+                msg.contains("did not run") && msg.contains("could not be read"),
+                "{label}: expected systemMessage explaining hook input could not be read: {value}"
             );
         }
     }
+}
+
+#[test]
+fn a_timed_out_stdin_emits_a_notice_and_exits_zero_without_a_decision() {
+    // Keep stdin open without EOF until the hook hits its read deadline
+    // (`hooks::BUDGET`), then verify it exits 0 with a `systemMessage` notice
+    // and no `hookSpecificOutput`.
+    let logs = tempfile::tempdir().expect("hook log dir");
+    let mut command = Command::new(HOOK);
+    command
+        .arg("collision-guard")
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let started = Instant::now();
+    let mut child = command.spawn_locked().expect("spawn waylode-hook");
+    // Hold stdin open until the child exits on its own read deadline.
+    let _held_stdin = child.stdin.take().expect("stdin");
+    let output = loop {
+        match child.try_wait().expect("wait") {
+            Some(_) => break child.wait_with_output().expect("collect"),
+            None if started.elapsed() > HANG => {
+                child.kill().expect("kill");
+                let _ = child.wait();
+                panic!("collision-guard did not time out within {HANG:?}");
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+    let answer = Answer {
+        code: output.status.code(),
+        stdout: output.stdout,
+        elapsed: started.elapsed(),
+    };
+    let value = assert_protocol("collision-guard/stdin-timeout", &answer)
+        .expect("timed-out stdin must emit a systemMessage notice, not silence");
+    assert!(
+        value.get("hookSpecificOutput").is_none(),
+        "timed-out stdin must never produce a permission decision: {value}"
+    );
+    let msg = value
+        .get("systemMessage")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    assert!(
+        msg.contains("did not run") && msg.contains("deadline"),
+        "expected timeout systemMessage: {value}"
+    );
 }
 
 /// A `PreToolUse` payload naming the command the gate exists to refuse.

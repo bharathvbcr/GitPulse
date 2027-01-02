@@ -12,7 +12,7 @@ use crate::acp::protocol::{
     AcpPermissionDecision, AcpPromptCapabilities, ContentBlock, SessionUpdate,
     SessionUpdateNotification, StopReason,
 };
-use crate::acp::{AcpClient, AcpError, AcpEvent, AcpLaunchConfig};
+use crate::acp::{AcpClient, AcpError, AcpEvent, AcpLaunchConfig, AcpPendingPermission};
 use crate::remote::codex_app_server::{
     CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexError, CodexLaunchConfig,
     CodexNotification, CodexSandboxMode, CodexTurnInput, CodexTurnOverrides,
@@ -671,6 +671,53 @@ fn extract_approval_file_paths(req: &CodexApprovalRequest) -> Vec<String> {
     paths
 }
 
+/// Whether an ACP permission request asks to modify files.
+fn acp_asks_to_edit(req: &AcpPendingPermission) -> bool {
+    matches!(
+        req.params.tool_call.kind.as_deref(),
+        Some("edit" | "delete" | "move")
+    )
+}
+
+/// Extracts candidate file paths from an ACP permission request (`locations`
+/// and `raw_input`).
+fn extract_acp_permission_paths(req: &AcpPendingPermission) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for loc in &req.params.tool_call.locations {
+        if !loc.path.is_empty() && !paths.contains(&loc.path) {
+            paths.push(loc.path.clone());
+        }
+    }
+    if let Some(raw) = &req.params.tool_call.raw_input {
+        for p in extract_file_change_paths(raw) {
+            if !p.is_empty() && !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        if let Some(obj) = raw.as_object() {
+            for key in ["path", "file_path", "filePath", "target_file"] {
+                if let Some(p) = obj.get(key).and_then(Value::as_str) {
+                    if !p.is_empty() && !paths.contains(&p.to_string()) {
+                        paths.push(p.to_string());
+                    }
+                }
+            }
+            if let Some(changes) = obj
+                .get("fileChanges")
+                .or_else(|| obj.get("changes"))
+                .and_then(Value::as_object)
+            {
+                for key in changes.keys() {
+                    if !key.is_empty() && !paths.contains(key) {
+                        paths.push(key.clone());
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
 impl ClaimCheck {
     /// What to say about the edit `req` asks for: who else claims one of its
     /// files, or why that could not be told. `None` when nobody does, or when it
@@ -679,7 +726,54 @@ impl ClaimCheck {
         if !asks_to_edit(req) {
             return None;
         }
-        match self.holders(req) {
+        let paths = extract_approval_file_paths(req);
+        if paths.is_empty() {
+            return Some(
+                "This edit was not checked against other agents' work: Codex did not name the files."
+                    .to_owned(),
+            );
+        }
+        self.format_holders(self.holders_for_paths(&paths, Some(req.thread_id.as_str())))
+    }
+
+    /// What to say about an ACP `session/request_permission` edit request: who
+    /// else claims one of its files, or why that could not be told. `None` when
+    /// nobody does, or when the request is not an edit/delete/move.
+    pub(crate) fn acp_objection(&self, req: &AcpPendingPermission) -> Option<String> {
+        if !acp_asks_to_edit(req) {
+            return None;
+        }
+        let paths = extract_acp_permission_paths(req);
+        if paths.is_empty() {
+            return Some(
+                "This edit was not checked against other agents' work: ACP agent did not name the files."
+                    .to_owned(),
+            );
+        }
+        self.format_holders(self.holders_for_paths(&paths, Some(req.params.session_id.as_str())))
+    }
+
+    /// Checks a list of paths reported by an ACP `session/update` tool call
+    /// (for ACP servers that execute edits without sending an interactive
+    /// `session/request_permission` prompt).
+    pub(crate) fn acp_paths_objection(&self, paths: &[String], session_id: &str) -> Option<String> {
+        if paths.is_empty() {
+            return None;
+        }
+        match self.holders_for_paths(paths, Some(session_id)) {
+            Ok(Some((path, holders))) => Some(format!(
+                "Another agent claims {path}: {}.",
+                holders.join(", ")
+            )),
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    fn format_holders(
+        &self,
+        result: Result<Option<(String, Vec<String>)>, String>,
+    ) -> Option<String> {
+        match result {
             Ok(None) => None,
             Ok(Some((path, holders))) => Some(format!(
                 "Another agent claims {path}: {}.",
@@ -691,14 +785,14 @@ impl ClaimCheck {
         }
     }
 
-    /// The first file of the request that another agent claims, and who does.
-    fn holders(&self, req: &CodexApprovalRequest) -> Result<Option<(String, Vec<String>)>, String> {
+    /// The first file in `paths` that another agent claims, and who does.
+    pub(crate) fn holders_for_paths(
+        &self,
+        paths: &[String],
+        own_session_id: Option<&str>,
+    ) -> Result<Option<(String, Vec<String>)>, String> {
         use crate::insights::{claims, same_path};
 
-        let paths = extract_approval_file_paths(req);
-        if paths.is_empty() {
-            return Err("Codex did not name the files".to_owned());
-        }
         let read = claims::read_unified(&self.repo_root, claims::now_ms())?;
         if read.untrusted {
             return Err("the repository is not trusted".to_owned());
@@ -707,14 +801,14 @@ impl ClaimCheck {
         let plain = |text: &str| text.strip_prefix(r"\\?\").unwrap_or(text).to_owned();
         let root = plain(&self.repo_root.to_string_lossy());
         for path in paths {
-            let relative = super::worktree::relative_text(&root, &plain(&path))
-                .unwrap_or_else(|| path.clone());
+            let relative =
+                super::worktree::relative_text(&root, &plain(path)).unwrap_or_else(|| path.clone());
             let wanted = claims::normalize_rel(&relative).unwrap_or(relative);
             let mut holders: Vec<String> = Vec::new();
             for claim in &read.rows {
                 // The thread's own earlier edits are claims of this worktree.
                 let own = same_path(&claim.worktree, &self.repo_root)
-                    || claim.session_id.as_deref() == Some(req.thread_id.as_str())
+                    || own_session_id.is_some_and(|sid| claim.session_id.as_deref() == Some(sid))
                     || self
                         .run
                         .as_ref()
@@ -822,6 +916,16 @@ pub struct TranslatedAcpEvent {
 /// `assistant` message comes from the tracker (a tool call, the end of the
 /// prompt or the stream closing flushes it).
 pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> TranslatedAcpEvent {
+    translate_acp_event_with_warning(tracker, event, None)
+}
+
+/// Translates an [`AcpEvent`] into Mavi's NDJSON timeline format, optionally
+/// attaching a pre-edit collision warning to `PermissionRequest` cards.
+pub fn translate_acp_event_with_warning(
+    tracker: &mut StreamTracker,
+    event: &AcpEvent,
+    collision_warning: Option<&str>,
+) -> TranslatedAcpEvent {
     let mut out = TranslatedAcpEvent::default();
     match event {
         AcpEvent::SessionUpdate(SessionUpdateNotification { update, .. }) => match update {
@@ -929,6 +1033,9 @@ pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> Tra
             }
             if !req.params.tool_call.locations.is_empty() {
                 input["locations"] = json!(req.params.tool_call.locations);
+            }
+            if let Some(warning) = collision_warning {
+                input["collision_warning"] = Value::String(warning.to_owned());
             }
             out.lines.push(
                 json!({
@@ -1402,6 +1509,7 @@ pub(crate) fn spawn_acp_driver(
     model: Option<String>,
     resume_session_id: Option<String>,
     guidance: Option<String>,
+    claims: Option<ClaimCheck>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
@@ -1521,13 +1629,136 @@ pub(crate) fn spawn_acp_driver(
             let ev_client = Arc::clone(&client);
             let ev_tx = msg_tx.clone();
             let ev_tracker = Arc::clone(&stream_tracker);
+            let ev_session_id = session_id.clone();
             let mut ev_task = tokio::spawn(async move {
+                let mut warned_tool_calls = std::collections::HashSet::<String>::new();
                 while let Some(ev) = ev_client.next_event().await {
                     let is_closed = matches!(ev, AcpEvent::Closed);
+                    if let AcpEvent::PermissionRequest(ref req) = ev {
+                        let objection = match claims.clone() {
+                            None => None,
+                            Some(check) => {
+                                let asked = req.clone();
+                                tokio::task::spawn_blocking(move || check.acp_objection(&asked))
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        Some(
+                                            "The check against other agents' work failed."
+                                                .to_owned(),
+                                        )
+                                    })
+                            }
+                        };
+                        if let Some(why) = &objection {
+                            if !req.params.tool_call.tool_call_id.is_empty() {
+                                warned_tool_calls.insert(req.params.tool_call.tool_call_id.clone());
+                            }
+                            let refused = claims.as_ref().is_some_and(|check| check.unattended);
+                            let text = if refused {
+                                format!(
+                                    "Waylode refused an ACP edit, as nobody is here to answer: {why}"
+                                )
+                            } else {
+                                why.clone()
+                            };
+                            let notice = super::wire::synthetic(
+                                "mavi_notice",
+                                json!({
+                                    "code": crate::launch_guard::COLLISION_BLOCKED_CODE,
+                                    "text": text,
+                                }),
+                            );
+                            if refused {
+                                if let Err(err) = ev_client
+                                    .resolve_permission(
+                                        &req.request_id,
+                                        req.serial,
+                                        AcpPermissionDecision::Deny,
+                                    )
+                                    .await
+                                {
+                                    log::warn!(
+                                        target: "mavi",
+                                        "an ACP edit was not refused: {err}"
+                                    );
+                                }
+                            }
+                            if ev_tx.send(super::session::Msg::Line(notice)).is_err() {
+                                return;
+                            }
+                            if refused {
+                                continue;
+                            }
+                        }
+                        let translated = {
+                            let mut tracker =
+                                ev_tracker.lock().unwrap_or_else(|p| p.into_inner());
+                            translate_acp_event_with_warning(&mut tracker, &ev, objection.as_deref())
+                        };
+                        for line in translated.lines {
+                            if ev_tx.send(super::session::Msg::Line(line)).is_err() {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
                     let translated = {
                         let mut tracker = ev_tracker.lock().unwrap_or_else(|p| p.into_inner());
                         translate_acp_event(&mut tracker, &ev)
                     };
+                    // If the ACP server emits an edit/delete/move ToolCall without
+                    // an interactive PermissionRequest, surface a tab overlap notice.
+                    if let Some(check) = claims.clone() {
+                        if !translated.touched_paths.is_empty() {
+                            let call_id = match &ev {
+                                AcpEvent::SessionUpdate(SessionUpdateNotification {
+                                    update:
+                                        SessionUpdate::ToolCall {
+                                            tool_call_id,
+                                            kind,
+                                            ..
+                                        }
+                                        | SessionUpdate::ToolCallUpdate {
+                                            tool_call_id,
+                                            kind,
+                                            ..
+                                        },
+                                    ..
+                                }) if matches!(
+                                    kind.as_deref(),
+                                    Some("edit" | "delete" | "move") | None
+                                ) =>
+                                {
+                                    Some(tool_call_id.clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some(call_id) = call_id {
+                                if warned_tool_calls.insert(call_id) {
+                                    let paths = translated.touched_paths.clone();
+                                    let sid = ev_session_id.clone();
+                                    let overlap = tokio::task::spawn_blocking(move || {
+                                        check.acp_paths_objection(&paths, &sid)
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if let Some(why) = overlap {
+                                        let notice = super::wire::synthetic(
+                                            "mavi_notice",
+                                            json!({
+                                                "code": crate::launch_guard::COLLISION_BLOCKED_CODE,
+                                                "text": why,
+                                            }),
+                                        );
+                                        if ev_tx.send(super::session::Msg::Line(notice)).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for line in translated.lines {
                         if ev_tx.send(super::session::Msg::Line(line)).is_err() {
                             return;

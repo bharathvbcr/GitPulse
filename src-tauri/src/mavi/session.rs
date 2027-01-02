@@ -1589,7 +1589,7 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
-    /// `guidance` goes with the first turn, and `_permit` is the proof that this
+    /// `guidance` goes with the first turn, and `permit` is the proof that this
     /// start passed [`crate::launch_guard`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
@@ -1597,14 +1597,17 @@ impl Session {
         target: MaviTarget,
         mode: String,
         model: Option<String>,
-        config: crate::acp::AcpLaunchConfig,
-        _permit: Option<&crate::launch_guard::LaunchPermit>,
+        mut config: crate::acp::AcpLaunchConfig,
+        permit: Option<&crate::launch_guard::LaunchPermit>,
         cwd: String,
         resume: Option<String>,
         guidance: Option<String>,
         emit: Emit,
         ties: ThreadTies,
     ) -> Result<Arc<Session>, String> {
+        if let Some(permit) = permit {
+            permit.apply_to_acp_config(&mut config);
+        }
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
@@ -1618,7 +1621,16 @@ impl Session {
             ctrl_tx,
             ties,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, resume, guidance, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(
+            config,
+            cwd,
+            model,
+            resume,
+            guidance,
+            permit.and_then(|permit| permit.acp_claim_check()),
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
@@ -10083,5 +10095,155 @@ done
         let serialized = serde_json::to_value(&summary).unwrap();
         assert_eq!(serialized["commands_unchecked"], serde_json::json!(true));
         session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_acp_consumes_permit_injects_hooks_path_and_guards_colliding_edits() {
+        use crate::insights::claims;
+        use crate::launch_guard::{prepare, CollisionPolicy, LaunchGuardRequest};
+        use crate::sysload::{inject_governor, GovernorInput, Level, Site};
+        use crate::test_support::{git_in, trust_repo};
+        use crate::workbench::terminal_command::COLLISION_HOOKS_PATH_ENV;
+
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", home.join(".config"))
+            .set("XDG_STATE_HOME", home.join(".state"));
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("shared.rs"), "pub fn v1() {}\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        let sibling_wt = tmp.path().join("sibling-wt");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other-lane",
+                sibling_wt.to_str().unwrap(),
+            ],
+        );
+        let root = std::fs::canonicalize(&repo).unwrap();
+        let sibling_canon = std::fs::canonicalize(&sibling_wt).unwrap();
+        trust_repo(&root);
+
+        // Another worktree claims `shared.rs`.
+        claims::declare(
+            &sibling_canon,
+            "session-other",
+            &["shared.rs".to_owned()],
+            "editing shared.rs",
+            None,
+        )
+        .unwrap();
+
+        // Fake `waylode-hook` executable so `apply_provider_collision_gate` materializes the shim.
+        let fake_hook = tmp.path().join("waylode-hook");
+        std::fs::write(&fake_hook, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Mock ACP server that records injected collision env vars and sends a
+        // `session/request_permission` edit request for `shared.rs`.
+        let env_dump = tmp.path().join("acp-env.txt");
+        let decision_dump = tmp.path().join("acp-decision.txt");
+        let mock_acp = tmp.path().join("mock-acp.sh");
+        std::fs::write(
+            &mock_acp,
+            format!(
+                r#"#!/bin/sh
+{{ printf 'HOOKS=%s\n' "${{{hooks_env}:-}}"; env | grep '^GIT_CONFIG_KEY_'; }} > "{env_dump}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-sess-1"}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{{"sessionId":"acp-sess-1","toolCall":{{"toolCallId":"tc-1","title":"Edit shared.rs","kind":"edit","locations":[{{"path":"shared.rs"}}]}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"reject","name":"Reject","kind":"reject_once"}}]}}}}\n'
+      ;;
+    *'"id":99'*)
+      printf '%s\n' "$line" > "{decision_dump}"
+      ;;
+  esac
+done
+"#,
+                hooks_env = COLLISION_HOOKS_PATH_ENV,
+                env_dump = env_dump.display(),
+                decision_dump = decision_dump.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _calm = inject_governor(GovernorInput::test_pressure(Level::Normal));
+        let permit = prepare(LaunchGuardRequest {
+            trusted_repo: crate::repository_trust::TrustedRepoRoot::require(&root).unwrap(),
+            provider: "acp",
+            preflight: None,
+            collision_policy: CollisionPolicy::UnattendedFailClosed,
+            run: None,
+            hook: Some(&fake_hook),
+        })
+        .unwrap()
+        .admit(Site::AgentSpawn, &root.to_string_lossy())
+        .unwrap();
+
+        let cfg = crate::acp::AcpLaunchConfig::new(mock_acp.to_string_lossy(), &root);
+        let session = Session::spawn_acp(
+            "acp-collision-test".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "preapproved".into(),
+            None,
+            cfg,
+            Some(&permit),
+            root.to_string_lossy().into_owned(),
+            None,
+            None,
+            Arc::new(|_, _| {}),
+            ThreadTies::default(),
+        )
+        .expect("spawn_acp succeeds");
+
+        // Wait for the driver to deny the colliding edit and emit the collision notice.
+        let saw_block = crate::test_support::wait_until(Duration::from_secs(5), || {
+            let (entries, _) = session.replay(0);
+            entries.iter().any(|e| {
+                e.line.contains(crate::launch_guard::COLLISION_BLOCKED_CODE)
+                    && e.line.contains("shared.rs")
+            }) && decision_dump.exists()
+        });
+        session.stop();
+
+        assert!(
+            saw_block,
+            "expected ACP driver to block colliding edit and emit mavi_notice"
+        );
+        let recorded_env = std::fs::read_to_string(&env_dump).expect("env dump");
+        assert!(
+            recorded_env.contains("HOOKS=") && !recorded_env.contains("HOOKS=\n"),
+            "expected COLLISION_HOOKS_PATH_ENV injected into ACP process: {recorded_env}"
+        );
+        assert!(
+            recorded_env.contains("=core.hooksPath"),
+            "expected core.hooksPath via GIT_CONFIG_KEY_*: {recorded_env}"
+        );
+        let decision = std::fs::read_to_string(&decision_dump).expect("decision dump");
+        assert!(
+            decision.contains("reject") || decision.contains("cancelled"),
+            "expected unattended colliding ACP edit to be denied: {decision}"
+        );
     }
 }

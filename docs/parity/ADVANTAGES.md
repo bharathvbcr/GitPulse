@@ -82,17 +82,14 @@ Found on 2026-12-25 by reading the code; none was reproduced in the running app.
 
 ### V1. Agents in a race or a campaign have no collision guard
 
-- **Owner:** agent sessions, with parallel agents. Not handed over: no loop for either was found.
-- **Evidence:** chat threads got the guard on 2026-12-25. `with_collision_guard` in `src-tauri/src/mavi/mod.rs` leaves out best-of-N candidates and campaign steps, which start the same way. A race's candidates change the same files on purpose, so the guard as it is would refuse all but the first. Related to A1 in [Gaps and owners](GAPS.md), where the same threads skip the memory check.
-- **Spec:** tell the guard which worktrees belong to the same race or campaign, and have it look past those only.
-- **Done when:** two candidates of one race can edit the same file, and either is refused a file that a worktree outside the race holds.
+- **Status:** holds today (2026-12-30).
+- **Evidence:** `ToolConfig.launch_guard` defaults to `true` (`src-tauri/src/tool_config.rs`), `StartRequest::collision_policy` assigns `CollisionPolicy::UnattendedFailClosed` to local Claude, Codex, and ACP race candidates and campaign steps (`src-tauri/src/mavi/mod.rs`), and `RunSiblings` excludes sibling worktrees of the same race or campaign while refusing external claims (`src-tauri/tests/cross_agent_collision_guard.rs` `cross_agent_six_mode_collision_catch_rate_is_100_percent_with_zero_sibling_false_positives`).
 
 
 ### V6. An edit the hook cannot read passes without a word
 
-- **Owner:** parallel agents. Not handed over.
-- **Evidence:** when the hook's input is over 4 MiB, is not JSON or never ends, `src-tauri/src/bin/waylode-hook.rs` logs it and prints nothing, so the person is not told that no check ran. Two tests pin the silence, to stop the hook guessing a decision; a notice is not a decision.
-- **Done when:** such an edit still goes through, with a notice that the check did not run.
+- **Status:** holds today (2026-12-30).
+- **Evidence:** when a check hook's stdin is oversized (>4 MiB), malformed JSON, non-UTF-8, or times out, `src-tauri/src/bin/waylode-hook.rs` emits `HookOutput::notice` (`systemMessage`) with no `hookSpecificOutput` permission decision and exits `0` (`src-tauri/tests/hook_protocol_stress.rs` `a_payload_that_could_not_be_read_emits_a_notice_and_never_a_decision` and `a_timed_out_stdin_emits_a_notice_and_exits_zero_without_a_decision`).
 
 ### V7. The land queue reads a stale map as "no impact"
 

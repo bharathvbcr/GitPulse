@@ -283,15 +283,29 @@ fn decide() -> i32 {
         Ok(input) => input,
         Err(error) => {
             log::warn!(target: "hook", "waylode-hook {subcommand}: {error}");
-            if antigravity_env && !worktree_hook {
-                emit("{}\n".to_string());
+            if worktree_hook {
+                // Nothing was done; the launcher can still have plain git do it.
+                return hooks::worktree::EXIT_UNAVAILABLE;
             }
-            // Nothing was done; the launcher can still have plain git do it.
-            return if worktree_hook {
-                hooks::worktree::EXIT_UNAVAILABLE
+            // `notify` is a fire-and-forget report channel (never a check);
+            // stdout stays empty on malformed payloads unless Antigravity requires `{}`.
+            if subcommand == "notify" {
+                if antigravity_env {
+                    emit("{}\n".to_string());
+                }
+                return 0;
+            }
+            let notice = hooks::unreadable_input(&subcommand, &error);
+            let host = if flag_is_agy || antigravity_env {
+                hooks::HostKind::Antigravity
             } else {
-                0
+                hooks::HostKind::Claude
             };
+            let fallback_event = hooks::antigravity_event_for(&subcommand);
+            if let Some(json) = notice.render_for_host_kind(host, fallback_event) {
+                emit(format!("{json}\n"));
+            }
+            return 0;
         }
     };
     // One answer to "is this Antigravity": the payload's own shape (already in

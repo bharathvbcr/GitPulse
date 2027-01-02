@@ -104,9 +104,9 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### A2. Only Claude Code is warned before an edit collides
 
-- **Evidence:** the Work view shows overlaps for everyone, but only Claude Code sessions with the hook are asked before the edit. Collision warnings were not found in any other product's documentation, so this is an advantage worth extending.
-- **Spec:** warn other vendors' agents through the hook each one supports, starting with Codex. Where a vendor has no hook that can ask, show the overlap on that agent's tab in the app.
-- **Done when:** a second agent editing a claimed file produces a visible warning for each supported vendor, tested with recorded hook payloads.
+- **Status:** closed (2026-12-30).
+- **Evidence:** `ToolConfig.launch_guard` now defaults to `true` (`src-tauri/src/tool_config.rs`, with explicit opt-out preserved and a startup notice on config read error). Local Claude, Codex, races, campaigns, and ACP all receive default collision checks (`src-tauri/src/mavi/mod.rs`), `Session::spawn_acp` wires `LaunchPermit` into `AcpLaunchConfig.env` (`COLLISION_HOOKS_PATH_ENV` + per-process `core.hooksPath`) and runs `ClaimCheck` on ACP permission requests and edit tool calls (`src-tauri/src/mavi/session.rs`, `src-tauri/src/mavi/codex.rs`), and SSH launches run a local-first host-side pre-launch collision check with remote push-time gating when `waylode-hook` is present or an explicit degraded-coverage notice when absent (`src-tauri/src/mavi/ssh.rs`, `src-tauri/src/mavi/mod.rs`).
+- **Verification:** `src-tauri/tests/cross_agent_collision_guard.rs` (`cross_agent_six_mode_collision_catch_rate_is_100_percent_with_zero_sibling_false_positives`, `ssh_prelaunch_check_detects_claimed_branch_and_emits_degraded_notice_under_250ms`), `src-tauri/src/mavi/session.rs` (`spawn_acp_consumes_permit_injects_hooks_path_and_guards_colliding_edits`), and `src-tauri/benches/command_timings.rs`.
 
 ## Git client
 
