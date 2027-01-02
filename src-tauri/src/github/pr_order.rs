@@ -653,6 +653,14 @@ enum LiveDevmapOutcome {
     Degraded(String),
 }
 
+/// What `devmap-query` says of a plan whose only shortcoming is that it was built
+/// without its `parse` feature.
+const PARSE_FREE_REASON: &str = "without `parse` feature";
+
+/// Said of every order that rests on such a plan.
+const UNPARSED_PLAN_WARNING: &str =
+    "The order uses the calls in the DevMap index; the pull requests' own code was not parsed, so calls they add or remove are not counted";
+
 /// Returns `true` when `plan_merge_queue` verified the base commit and queried
 /// the live CSR sidecar for at least one target.
 ///
@@ -662,6 +670,8 @@ enum LiveDevmapOutcome {
 /// and computing symbol-level `conflict_matrix` / `advisory_links`. Any real
 /// verification failure (missing CSR, stale base SHA, dirty-node error) sets
 /// `csr_graph_available = false` or `targets_analyzed = 0`.
+///
+/// An accepted plan with `verified = false` is reported as [`UNPARSED_PLAN_WARNING`].
 fn is_live_merge_queue_plan_usable(report: &devmap_query::MergeQueuePlanReport) -> bool {
     report.csr_graph_available
         && report.targets_analyzed > 0
@@ -670,7 +680,7 @@ fn is_live_merge_queue_plan_usable(report: &devmap_query::MergeQueuePlanReport) 
             || report
                 .degraded_reason
                 .as_deref()
-                .is_some_and(|r| r.contains("without `parse` feature")))
+                .is_some_and(|r| r.contains(PARSE_FREE_REASON)))
 }
 
 fn format_symbol_link_evidence(link: &devmap_query::SemanticSymbolLink) -> String {
@@ -924,6 +934,9 @@ fn try_extract_live_devmap_pr_edges(
         match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
             Ok(report) if is_live_merge_queue_plan_usable(&report) => {
                 any_verified_group = true;
+                if !report.verified && !warnings.iter().any(|w| w == UNPARSED_PLAN_WARNING) {
+                    warnings.push(UNPARSED_PLAN_WARNING.into());
+                }
                 if report.truncated {
                     warnings.push(format!(
                         "Live DevMap merge-queue plan truncated ({} of {} targets analyzed for base {})",
@@ -2691,7 +2704,7 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
-        let _base_sha = seed_live_devmap_store_and_csr(root);
+        let base_sha = seed_live_devmap_store_and_csr(root);
 
         assert!(!code_graph_path(root).exists());
         assert!(!crate::devmap::repo_map_path(root).exists());
@@ -2780,6 +2793,46 @@ mod tests {
             "expected symbol_call edge 20 -> 10 with symbol evidence, got: {:?}",
             report.dependencies
         );
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .filter(|w| *w == UNPARSED_PLAN_WARNING)
+                .count(),
+            1,
+            "an unverified plan must say so: {:?}",
+            report.warnings
+        );
+
+        // The words of the vendored planner decide whether its plan is taken. Ask it, so
+        // that a re-vendored crate that says it in other words fails here.
+        let canon = root.canonicalize().unwrap();
+        let db = crate::codeintel::devmap_db_path(&canon.to_string_lossy());
+        let store = devmap_store::Store::open_read_only(&db).unwrap();
+        let heads: Vec<String> = ["pr-10", "pr-20"]
+            .iter()
+            .map(|b| {
+                git_text(root, &["rev-parse", b])
+                    .unwrap()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        let plan = devmap_query::plan_merge_queue(
+            &canon,
+            &store,
+            &heads,
+            &devmap_query::MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                include_merge_tree: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!plan.verified);
+        let reason = plan.degraded_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains(PARSE_FREE_REASON), "{reason}");
+        assert!(is_live_merge_queue_plan_usable(&plan));
     }
 
     #[test]
