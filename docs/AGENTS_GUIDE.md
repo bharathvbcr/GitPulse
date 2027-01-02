@@ -234,6 +234,25 @@ and a command that keeps failing with nothing changed in between. It is in every
 detector without data says `no_data`, which is not the same as `ok`. The advisories sent to agents are a research
 prototype that published builds do not have.
 
+## Handing over work with limits
+
+`waylode_agent_handoff` takes three optional arguments that limit what the receiver may do while the work is open:
+`authority_paths` (the files it may edit, as globs), `authority_read_only` and `authority_ttl_minutes`. They are limits
+and not a grant: nothing your host refuses becomes allowed. An agent that works under limits can only hand on narrower
+ones. They end when the handoff closes or the time passes, and file claims that moved with the handoff then go back to the
+offerer. A limited handoff can be accepted and closed only by an agent whose process proves who it is.
+
+Read `authority_enforcement` in the answer to an offer. The limits are checked on file edits in Claude Code, Codex and Cursor sessions
+and by the Waylode tools that write files for an agent. They are not checked on shell commands, in
+Antigravity, or by a Waylode build older than 0.2.0-beta.3.
+
+An offer or a result can also carry up to 16 `statements`, each with its evidence and the ids of the statements it was derived
+from. Write down what the next agent will build on, and check what you were given with `waylode_statements`
+before you build on it.
+
+`waylode_agent_wait` can return `deadlock` before its time is up: the agents it lists wait only for each other, and you
+are the one asked to write first. Send what you can, or say what you need instead of waiting again.
+
 ## Delegating to other Manvi threads
 
 An agent in a Manvi thread can hand work to other Manvi threads. The tools are:

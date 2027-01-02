@@ -32,10 +32,12 @@ Transcript ingest writes two new ledger actions. Each row is a function of one t
 
 | Action | One row per | `object` | `detail_json` |
 | --- | --- | --- | --- |
-| `session.context` | line that shows an input: a human prompt, an instructions, memory, tool-record or system-prompt attachment | the line's `uuid` | `inputs` (`InputSet::to_json`), `prompt_id`, `subagent_id` |
+| `session.context` | line that shows an input: a human prompt, an instructions, memory, tool-record or system-prompt attachment | the line's `uuid` | `inputs` (`InputSet::to_json`), `shown_by`, `prompt_id`, `subagent_id` |
 | `session.tool_error` | tool result flagged as an error, of any tool | the `tool_use_id` | `tool` when known, `error_class`, `prompt_id`, `subagent_id` |
 
 `error_class` is one of `schema_validation`, `unknown_tool`, `permission_denied`, `timeout`, `not_found`, `rate_limited`, `context_limit`, `command_failed`, `other`. The error's text is read to choose it and is not kept.
+
+`shown_by` names the kind of line that showed the input. Digests are compared only between rows with the same `shown_by`: two kinds of line show different parts of the same input. The record of deferred tools grows as tools are loaded, so a difference there may only mean that other tools were loaded. A campaign's digests are made another way and are never compared with a transcript's.
 
 Messages, handoffs and statements get ledger rows of their own, because the bus keeps 256 messages: `agent.message`, `agent.handoff`, `agent.statement`. They hold ids, kinds and states, never a body.
 
@@ -68,11 +70,13 @@ A handoff may carry `authority`: `paths` (globs the receiver may edit), `read_on
 - **Validity is derived, never stored**: the record exists, is accepted or in progress, the time has not passed, and the actor is the session that accepted.
 - **Enforced** on file edits through the edit guard of Claude Code, Codex and Cursor sessions, and for the Waylode tools that write files for an agent. **Not enforced** on shell commands, in Antigravity, or by an older Waylode build; the offer's answer says so.
 - **Claims are returned.** Claims moved by a handoff with authority go back to the offerer, if it is still there, when the handoff closes or its time passes.
-- **Results are bound.** A result is authorized against the handoff record and the session that accepted it, under the bus lock. When a handoff carries authority, a closer that can't be proven is refused.
+- **Results are bound.** A result is authorized against the handoff record and the session that accepted it, under the bus lock. When a handoff carries authority, a closer that can't be proven is refused. Without authority the handoff is still bound to an accepter that identified itself; one that accepted under a bare role name binds nobody.
+- **Cancelling and people.** The offerer needs proof to cancel a limited handoff. A person can end one but not accept it, since limits hold for a session.
+- **Not narrowed**: work that a limited agent starts some other way, such as a kickoff, an ask or a terminal.
 
 ## Statements
 
-A handoff or a result may carry up to 16 `statements`: text, evidence, and the ids of statements it was derived from. They are stored apart from the bus. Each starts `unverified`, whoever wrote it. `waylode_statement_review` lets a different, proven session mark one `verified` or `refuted` with evidence. Everything derived from a refuted statement, through any number of steps, reads as `tainted`; the agents that received it are told. `waylode_statements` lists them.
+A handoff or a result may carry up to 16 `statements`: text, evidence, and the ids of statements it was derived from. They are stored apart from the bus. Each starts `unverified`, whoever wrote it. `waylode_statement_review` lets a different, proven session, in a process of its own, mark one `verified` or `refuted` with evidence. Everything derived from a refuted statement, through any number of steps, reads as `tainted`; the agents that received it are told. `waylode_statements` lists them.
 
 ## Stuck agents
 

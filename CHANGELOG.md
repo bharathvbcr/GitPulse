@@ -11,6 +11,52 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Ask why a step failed.** A failed, blocked or cancelled campaign step has a **Why did
+  this fail?** button, and agents have `waylode_failure_analysis`. The answer follows a
+  failure back through the steps, handoffs, messages and campaign steps that led to it and
+  ranks the suspects: the prompt, the tool schema, a tool call, memory, the model, a
+  permission, a handoff, a statement, the code or the environment. Each suspect comes with its evidence
+  and the one input to change in a replay, and the answer names what nobody recorded. A
+  suspect is never called the cause. `waylode_replay_outcome` records how replays went,
+  and enough of them support or refute a suspect. Waylode runs no replays itself.
+- **Waylode records what a step ran on.** The ledger gets keyed digests of the prompt,
+  tool schemas, memory files and system prompt a session shows, its model and permission
+  mode, and every failed tool call with its kind of error. The text of none of these is
+  stored in the ledger, and each repository has its own key. Steps from before this
+  version have no digests, and the answer says so.
+- **Agents that wait only for each other are told.** `waylode_agent_wait` ends early, for
+  one of them, when a group of agents can only be released by each other.
+  `waylode_wait_graph` shows who waits for whom. Only waits that name somebody, by an
+  agent whose process proves who it is, are seen.
+- **A handoff can carry limits**: the paths the receiver may edit, read-only, and an end
+  time. They end when the work closes or the time passes, can only get narrower when the
+  work is handed on, and give the file claims back. They limit an agent and never
+  grant it anything. They hold for file edits in Claude Code, Codex and Cursor and for
+  the Waylode tools that write files, not for shell commands or in Antigravity, and the
+  offer's answer says so.
+- **Statements can be checked before others build on them.** A handoff or a result can
+  carry up to 16 statements. Each is `unverified` until another session marks it with
+  `waylode_statement_review`, and when one is refuted, everything derived from it reads
+  as tainted and the agents that received it get a note. `waylode_statements` lists them.
+- **See which agents look stuck**, in every build, with `waylode_watchdog_status`: an agent
+  that says it is working but has done nothing for 15 minutes, and a command that keeps
+  failing. It only reads. Advisories sent to agents stay a research prototype.
+
+### Changed
+
+- **A replay bundle holds what really happened.** It now has the prompt that was sent, the
+  reply, the tool calls with their measured times, the inputs and the stage that failed,
+  with secrets redacted, and names what is missing. Before, the title stood in for the
+  prompt and the campaign's log for the tool calls. The format is now
+  `waylode-replay-bundle/v2`.
+- **Only the agent that accepted a handoff can move it or send its result**, apart from
+  the offerer cancelling it, or you. An agent accepting under a bare role name without
+  proof of who it is binds nobody, as before.
+- **Agents cannot edit the files that record handoffs, peers, statements and the trace
+  key** with their file tools.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade
