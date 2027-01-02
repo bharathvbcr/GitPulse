@@ -51,12 +51,13 @@ use std::time::Instant;
 use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::graph::{
     assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_full_solved,
-    assemble_commit_graph_with_coarsening, assemble_commit_graph_with_options,
-    decode_commit_graph_payload, decode_commit_graph_slice, decode_graph_binary,
-    encode_commit_graph_payload, encode_commit_graph_slice, encode_solved_commit_graph_payload,
-    window_key_from_session, CoarsenMode, CoarsenOptions, CommitGraphPayload, CommitGraphSlice,
-    GraphNotes, LaneHint, LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode,
-    RefDecoration, RefKind, SessionKey, SessionMetadata, SolvedCommitGraphPayload, SolvedCommitRow,
+    assemble_commit_graph_full_solved_with_condensation, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph_with_options, decode_commit_graph_payload, decode_commit_graph_slice,
+    decode_graph_binary, encode_commit_graph_payload, encode_commit_graph_slice,
+    encode_solved_commit_graph_payload, try_splice_condensed_session, window_key_from_session,
+    CoarsenMode, CoarsenOptions, CommitGraphPayload, CommitGraphSlice, GraphNotes, LaneHint,
+    LanePolicy, LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration,
+    RefKind, SessionKey, SessionMetadata, SolvedCommitGraphPayload, SolvedCommitRow,
     SolvedGraphSession, VisualCommitRow, DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS,
     MAX_CACHED_GRAPH_BYTES,
 };
@@ -1179,6 +1180,7 @@ fn main() {
             .counter("session_bytes", approx_bytes)
     }));
     let base_for_single_hash = Arc::clone(&base_session_100k_arc);
+    let single_refs_for_hash = single_refs_100k.clone();
     cases.push(Case::new(
         "ab 100k prefix-only single-tip + window_hash",
         move || {
@@ -1205,7 +1207,7 @@ fn main() {
             .unwrap_or_else(|_| panic!("single-tip apply_incremental_prefix"));
             let window_hash = window_key_from_session(
                 &updated,
-                &single_refs_100k,
+                &single_refs_for_hash,
                 Some("main"),
                 Some(single_prefix_ref[0].id.as_str()),
             );
@@ -1378,6 +1380,317 @@ fn main() {
                 .counter("session_bytes", approx_bytes)
         },
     ));
+
+    // --- 100k coarsened (`CoarsenMode::Auto`) & 100k bounded-linear (`LinearRunCollapseOptions::auto()`) incremental A/B ---
+    let base_refs_100k = vec![RefDecoration {
+        name: "main".to_string(),
+        commit_id: old_mainline_id_100k.to_string(),
+        kind: RefKind::Local,
+        is_head: true,
+        remote: None,
+    }];
+    let multi_refs_100k = vec![
+        RefDecoration {
+            name: "main".to_string(),
+            commit_id: multi_prefix_ref[0].id.clone(),
+            kind: RefKind::Local,
+            is_head: true,
+            remote: None,
+        },
+        RefDecoration {
+            name: "feature".to_string(),
+            commit_id: multi_prefix_ref[1].id.clone(),
+            kind: RefKind::Local,
+            is_head: false,
+            remote: None,
+        },
+    ];
+    let coarsen_auto_opts = CoarsenOptions::default();
+    let linear_auto_opts = LinearRunCollapseOptions::auto();
+    let coarsen_off_opts = CoarsenOptions {
+        mode: CoarsenMode::Off,
+        ..CoarsenOptions::default()
+    };
+    let linear_disabled_opts = LinearRunCollapseOptions::disabled();
+
+    let (
+        coarsened_payload_100k,
+        coarsened_frontier_100k,
+        coarsened_notices_100k,
+        coarsened_cond_100k,
+    ) = assemble_commit_graph_full_solved_with_condensation(
+        commits_100k.clone(),
+        commits_100k.len(),
+        &CommitFilter::default(),
+        base_refs_100k.clone(),
+        Some("main"),
+        Some(old_mainline_id_100k.to_string()),
+        GraphNotes::default(),
+        &[] as &[SolvedCommitRow],
+        &coarsen_auto_opts,
+        &linear_disabled_opts,
+        LanePolicy::default(),
+    );
+    let coarsened_cond_100k = coarsened_cond_100k.expect("100k coarsened condensation info");
+    let base_coarsened_100k_arc = Arc::new(SolvedGraphSession::from_solved_graph_with_raw_digests(
+        "gh-bench-100k-coarsened-base".to_string(),
+        SessionKey {
+            repo_path: "/bench/100k-coarsened".to_string(),
+            view_key: 100_001,
+            graph_token: Some("tok-coarsened-100k".to_string()),
+        },
+        coarsened_payload_100k.graph,
+        SessionMetadata {
+            tip_ids: vec![old_mainline_id_100k.to_string()],
+            mainline_id: coarsened_payload_100k.mainline_id,
+            mainline_name: coarsened_payload_100k.mainline_name,
+            has_more: coarsened_payload_100k.has_more,
+            pinned_ref_digest: Some(1),
+            is_coarsened_or_collapsed: true,
+            assembly_notices: coarsened_notices_100k,
+            frontier: Some(coarsened_frontier_100k),
+            condensation: Some(coarsened_cond_100k.state),
+            ..SessionMetadata::default()
+        },
+        Some((
+            coarsened_cond_100k.raw_commits.as_slice(),
+            coarsened_cond_100k.emit_raw_indices.as_slice(),
+        )),
+    ));
+    let base_coarsened_100k_bytes = base_coarsened_100k_arc.approx_bytes as u64;
+
+    let (linear_payload_100k, linear_frontier_100k, linear_notices_100k, linear_cond_100k) =
+        assemble_commit_graph_full_solved_with_condensation(
+            commits_100k.clone(),
+            commits_100k.len(),
+            &CommitFilter::default(),
+            base_refs_100k.clone(),
+            Some("main"),
+            Some(old_mainline_id_100k.to_string()),
+            GraphNotes::default(),
+            &[] as &[SolvedCommitRow],
+            &coarsen_off_opts,
+            &linear_auto_opts,
+            LanePolicy::default(),
+        );
+    let linear_cond_100k = linear_cond_100k.expect("100k linear condensation info");
+    let base_linear_100k_arc = Arc::new(SolvedGraphSession::from_solved_graph_with_raw_digests(
+        "gh-bench-100k-linear-base".to_string(),
+        SessionKey {
+            repo_path: "/bench/100k-linear".to_string(),
+            view_key: 100_002,
+            graph_token: Some("tok-linear-100k".to_string()),
+        },
+        linear_payload_100k.graph,
+        SessionMetadata {
+            tip_ids: vec![old_mainline_id_100k.to_string()],
+            mainline_id: linear_payload_100k.mainline_id,
+            mainline_name: linear_payload_100k.mainline_name,
+            has_more: linear_payload_100k.has_more,
+            pinned_ref_digest: Some(2),
+            is_coarsened_or_collapsed: true,
+            assembly_notices: linear_notices_100k,
+            frontier: Some(linear_frontier_100k),
+            condensation: Some(linear_cond_100k.state),
+            ..SessionMetadata::default()
+        },
+        Some((
+            linear_cond_100k.raw_commits.as_slice(),
+            linear_cond_100k.emit_raw_indices.as_slice(),
+        )),
+    ));
+    let base_linear_100k_bytes = base_linear_100k_arc.approx_bytes as u64;
+
+    let base_coarsened_single = Arc::clone(&base_coarsened_100k_arc);
+    let single_refs_coarsen = single_refs_100k.clone();
+    let coarsen_opts_s = coarsen_auto_opts.clone();
+    let linear_dis_s = linear_disabled_opts.clone();
+    cases.push(Case::new(
+        "ab 100k coarsened incremental single-tip + window_hash",
+        move || {
+            let prior = Arc::clone(&base_coarsened_single);
+            let started = Instant::now();
+            let updated = try_splice_condensed_session(
+                prior,
+                "gh-bench-100k-coarsen-single".to_string(),
+                base_coarsened_single.key.clone(),
+                single_prefix_ref,
+                commits_100k.len(),
+                &single_refs_coarsen,
+                Some(single_prefix_ref[0].id.as_str()),
+                single_hint_ref,
+                0,
+                |id| (id == single_prefix_ref[0].id).then(|| "main".to_string()),
+                Some(11),
+                vec![single_prefix_ref[0].id.clone()],
+                None,
+                &coarsen_opts_s,
+                &linear_dis_s,
+                12,
+            )
+            .unwrap_or_else(|_| panic!("100k coarsened single-tip splice must succeed"));
+            let window_hash = window_key_from_session(
+                &updated,
+                &single_refs_coarsen,
+                Some("main"),
+                Some(single_prefix_ref[0].id.as_str()),
+            );
+            let elapsed = started.elapsed();
+            let approx_bytes = updated.approx_bytes as u64;
+            let shared_blocks = updated.shared_block_count_with(&base_coarsened_single) as u64;
+            std::hint::black_box((&updated, window_hash));
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", updated.len() as u64)
+                .counter("shared_blocks", shared_blocks)
+                .counter("session_bytes", approx_bytes)
+        },
+    ));
+
+    let base_coarsened_multi = Arc::clone(&base_coarsened_100k_arc);
+    let multi_refs_coarsen = multi_refs_100k.clone();
+    let coarsen_opts_m = coarsen_auto_opts.clone();
+    let linear_dis_m = linear_disabled_opts.clone();
+    cases.push(Case::new(
+        "ab 100k coarsened incremental multi-tip + window_hash",
+        move || {
+            let prior = Arc::clone(&base_coarsened_multi);
+            let started = Instant::now();
+            let updated = try_splice_condensed_session(
+                prior,
+                "gh-bench-100k-coarsen-multi".to_string(),
+                base_coarsened_multi.key.clone(),
+                multi_prefix_ref,
+                commits_100k.len(),
+                &multi_refs_coarsen,
+                Some(multi_prefix_ref[0].id.as_str()),
+                multi_hint_ref,
+                0,
+                |id| (id == multi_prefix_ref[0].id).then(|| "main".to_string()),
+                Some(12),
+                vec![
+                    multi_prefix_ref[0].id.clone(),
+                    multi_prefix_ref[1].id.clone(),
+                ],
+                None,
+                &coarsen_opts_m,
+                &linear_dis_m,
+                12,
+            )
+            .unwrap_or_else(|_| panic!("100k coarsened multi-tip splice must succeed"));
+            let window_hash = window_key_from_session(
+                &updated,
+                &multi_refs_coarsen,
+                Some("main"),
+                Some(multi_prefix_ref[0].id.as_str()),
+            );
+            let elapsed = started.elapsed();
+            let approx_bytes = updated.approx_bytes as u64;
+            let shared_blocks = updated.shared_block_count_with(&base_coarsened_multi) as u64;
+            std::hint::black_box((&updated, window_hash));
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", updated.len() as u64)
+                .counter("shared_blocks", shared_blocks)
+                .counter("session_bytes", approx_bytes)
+        },
+    ));
+
+    let base_linear_single = Arc::clone(&base_linear_100k_arc);
+    let single_refs_lin = single_refs_100k.clone();
+    let coarsen_off_s = coarsen_off_opts.clone();
+    let linear_auto_s = linear_auto_opts.clone();
+    cases.push(Case::new(
+        "ab 100k bounded-linear incremental single-tip + window_hash",
+        move || {
+            let prior = Arc::clone(&base_linear_single);
+            let started = Instant::now();
+            let updated = try_splice_condensed_session(
+                prior,
+                "gh-bench-100k-linear-single".to_string(),
+                base_linear_single.key.clone(),
+                single_prefix_ref,
+                commits_100k.len(),
+                &single_refs_lin,
+                Some(single_prefix_ref[0].id.as_str()),
+                single_hint_ref,
+                0,
+                |id| (id == single_prefix_ref[0].id).then(|| "main".to_string()),
+                Some(21),
+                vec![single_prefix_ref[0].id.clone()],
+                None,
+                &coarsen_off_s,
+                &linear_auto_s,
+                12,
+            )
+            .unwrap_or_else(|_| panic!("100k bounded-linear single-tip splice must succeed"));
+            let window_hash = window_key_from_session(
+                &updated,
+                &single_refs_lin,
+                Some("main"),
+                Some(single_prefix_ref[0].id.as_str()),
+            );
+            let elapsed = started.elapsed();
+            let approx_bytes = updated.approx_bytes as u64;
+            let shared_blocks = updated.shared_block_count_with(&base_linear_single) as u64;
+            std::hint::black_box((&updated, window_hash));
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", updated.len() as u64)
+                .counter("shared_blocks", shared_blocks)
+                .counter("session_bytes", approx_bytes)
+        },
+    ));
+
+    let base_linear_multi = Arc::clone(&base_linear_100k_arc);
+    let multi_refs_lin = multi_refs_100k.clone();
+    let coarsen_off_m = coarsen_off_opts.clone();
+    let linear_auto_m = linear_auto_opts.clone();
+    cases.push(Case::new(
+        "ab 100k bounded-linear incremental multi-tip + window_hash",
+        move || {
+            let prior = Arc::clone(&base_linear_multi);
+            let started = Instant::now();
+            let updated = try_splice_condensed_session(
+                prior,
+                "gh-bench-100k-linear-multi".to_string(),
+                base_linear_multi.key.clone(),
+                multi_prefix_ref,
+                commits_100k.len(),
+                &multi_refs_lin,
+                Some(multi_prefix_ref[0].id.as_str()),
+                multi_hint_ref,
+                0,
+                |id| (id == multi_prefix_ref[0].id).then(|| "main".to_string()),
+                Some(22),
+                vec![
+                    multi_prefix_ref[0].id.clone(),
+                    multi_prefix_ref[1].id.clone(),
+                ],
+                None,
+                &coarsen_off_m,
+                &linear_auto_m,
+                12,
+            )
+            .unwrap_or_else(|_| panic!("100k bounded-linear multi-tip splice must succeed"));
+            let window_hash = window_key_from_session(
+                &updated,
+                &multi_refs_lin,
+                Some("main"),
+                Some(multi_prefix_ref[0].id.as_str()),
+            );
+            let elapsed = started.elapsed();
+            let approx_bytes = updated.approx_bytes as u64;
+            let shared_blocks = updated.shared_block_count_with(&base_linear_multi) as u64;
+            std::hint::black_box((&updated, window_hash));
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", updated.len() as u64)
+                .counter("shared_blocks", shared_blocks)
+                .counter("session_bytes", approx_bytes)
+        },
+    ));
+    let _ = (base_coarsened_100k_bytes, base_linear_100k_bytes);
     for null_label in ["ab 100k prefix-only null-a", "ab 100k prefix-only null-b"] {
         cases.push(Case::new(null_label, move || {
             let started = Instant::now();

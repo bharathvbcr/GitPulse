@@ -537,3 +537,344 @@ fn coarsened_100k_fixture_hits_payload_target_and_satisfies_invariants() {
         }
     }
 }
+
+#[test]
+fn incremental_condensed_splice_matches_full_condensation_on_randomized_dags() {
+    use std::sync::Arc;
+    use waylode_lib::graph::{
+        assemble_commit_graph_full_solved_with_condensation, try_splice_condensed_session,
+        window_key_from_session, window_key_with_digest, LanePolicy, LinearRunCollapseOptions,
+        SessionKey, SessionMetadata, SolvedGraphSession,
+    };
+
+    fn pinned_digest_for(
+        refs: &[RefDecoration],
+        head_id: Option<&str>,
+        hint: &MainlineHint,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut pinned: Vec<&str> = Vec::new();
+        for r in refs {
+            if !r.commit_id.is_empty() {
+                pinned.push(r.commit_id.as_str());
+            }
+        }
+        if let Some(h) = head_id.filter(|s| !s.is_empty()) {
+            pinned.push(h);
+        }
+        for tip in &hint.branch_tips {
+            if !tip.is_empty() {
+                pinned.push(tip.as_str());
+            }
+        }
+        if let Some(fb) = hint.fallback_tip.as_deref().filter(|s| !s.is_empty()) {
+            pinned.push(fb);
+        }
+        pinned.sort_unstable();
+        pinned.dedup();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        pinned.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    let mut splice_hits = 0usize;
+    for seed in 0..24u64 {
+        let mut rng = Lcg(seed ^ 0x5EED_C0DE_1234_9876);
+        let base_commits = generate_dag(seed + 100, 120);
+        if base_commits.len() < 24 {
+            continue;
+        }
+        let old_tip = base_commits[0].id.clone();
+        let old_refs = vec![RefDecoration {
+            name: "main".to_string(),
+            commit_id: old_tip.clone(),
+            kind: RefKind::Local,
+            is_head: true,
+            remote: None,
+        }];
+
+        // Build a randomized prefix:
+        // - case 0: prepended linear run of 1..=5 commits on mainline
+        // - case 1: newly formed MergedSideBranch merge (merge + 2..=3 side commits) onto old_tip
+        // - case 2: multi-tip (mainline commit + side branch off an ancestor commit)
+        let mode_roll = seed % 3;
+        let mut prefix = Vec::new();
+        let new_main_tip;
+        let mut new_refs = Vec::new();
+        match mode_roll {
+            0 => {
+                let run_len = 1 + (rng.below(5) as usize);
+                let mut parent = old_tip.clone();
+                let mut seq = Vec::new();
+                for k in 0..run_len {
+                    let id = format!("p{seed}_{k}");
+                    seq.push(make_node(
+                        id.clone(),
+                        vec![parent],
+                        1_710_000_000 + k as i64,
+                    ));
+                    parent = id;
+                }
+                new_main_tip = parent;
+                seq.reverse();
+                prefix = seq;
+            }
+            1 => {
+                let side_len = 2 + (rng.below(2) as usize);
+                let merge_id = format!("pm{seed}_m");
+                let mut side_nodes = Vec::new();
+                let mut prev = old_tip.clone();
+                for k in 0..side_len {
+                    let id = format!("pm{seed}_s{k}");
+                    side_nodes.push(make_node(id.clone(), vec![prev], 1_710_000_000 + k as i64));
+                    prev = id;
+                }
+                side_nodes.reverse();
+                prefix.push(make_node(
+                    merge_id.clone(),
+                    vec![old_tip.clone(), prev],
+                    1_710_000_100,
+                ));
+                prefix.extend(side_nodes);
+                new_main_tip = merge_id;
+            }
+            _ => {
+                let main_new = format!("pt{seed}_main");
+                let fork_idx = (3 + rng.below(8) as usize).min(base_commits.len() - 1);
+                let side_new = format!("pt{seed}_side");
+                prefix.push(make_node(
+                    main_new.clone(),
+                    vec![old_tip.clone()],
+                    1_710_000_200,
+                ));
+                prefix.push(make_node(
+                    side_new.clone(),
+                    vec![base_commits[fork_idx].id.clone()],
+                    1_710_000_199,
+                ));
+                new_main_tip = main_new;
+                new_refs.push(RefDecoration {
+                    name: "feature".to_string(),
+                    commit_id: side_new,
+                    kind: RefKind::Local,
+                    is_head: false,
+                    remote: None,
+                });
+            }
+        }
+        new_refs.push(RefDecoration {
+            name: "main".to_string(),
+            commit_id: new_main_tip.clone(),
+            kind: RefKind::Local,
+            is_head: true,
+            remote: None,
+        });
+
+        // Optionally move a secondary tag near the head to exercise changed-pin re-condensation.
+        if seed % 4 == 0 && base_commits.len() > 10 {
+            new_refs.push(RefDecoration {
+                name: "v-moving".to_string(),
+                commit_id: base_commits[5].id.clone(),
+                kind: RefKind::Tag,
+                is_head: false,
+                remote: None,
+            });
+        }
+
+        // Test both supernode coarsening (`CoarsenMode::On`) and linear-run collapse.
+        for use_linear_collapse in [false, true] {
+            let coarsen_opts = if use_linear_collapse {
+                CoarsenOptions {
+                    mode: CoarsenMode::Off,
+                    threshold: 0,
+                    min_linear_run: 3,
+                    expanded_span_ids: Vec::new(),
+                }
+            } else {
+                CoarsenOptions {
+                    mode: CoarsenMode::On,
+                    threshold: 0,
+                    min_linear_run: 3,
+                    expanded_span_ids: Vec::new(),
+                }
+            };
+            let collapse_opts = if use_linear_collapse {
+                LinearRunCollapseOptions {
+                    enabled: Some(true),
+                    row_threshold: 0,
+                    min_run_len: 3,
+                    expanded_runs: Vec::new(),
+                }
+            } else {
+                LinearRunCollapseOptions::disabled()
+            };
+
+            // Alternate between non-truncating and max_commits-truncating windows.
+            let max_commits = if seed % 2 == 0 {
+                base_commits.len() + prefix.len()
+            } else {
+                base_commits.len()
+            };
+
+            let old_hint = MainlineHint {
+                branch_tips: vec![old_tip.clone()],
+                fallback_tip: Some(old_tip.clone()),
+            };
+            let old_pinned = pinned_digest_for(&old_refs, Some(&old_tip), &old_hint);
+
+            let (base_payload, base_frontier, base_notices, base_cond) =
+                assemble_commit_graph_full_solved_with_condensation(
+                    base_commits.clone(),
+                    max_commits,
+                    &CommitFilter::default(),
+                    old_refs.clone(),
+                    Some("main"),
+                    Some(old_tip.clone()),
+                    GraphNotes::default(),
+                    &[] as &[VisualCommitRow],
+                    &coarsen_opts,
+                    &collapse_opts,
+                    LanePolicy::default(),
+                );
+            let base_cond = base_cond.expect("base condensation info must be present");
+            let base_session = Arc::new(SolvedGraphSession::from_solved_graph_with_raw_digests(
+                format!("gh-prop-base-{seed}-{use_linear_collapse}"),
+                SessionKey {
+                    repo_path: "/prop/condense".to_string(),
+                    view_key: seed,
+                    graph_token: Some("tok-0".to_string()),
+                },
+                base_payload.graph,
+                SessionMetadata {
+                    tip_ids: vec![old_tip.clone()],
+                    mainline_id: base_payload.mainline_id,
+                    mainline_name: base_payload.mainline_name,
+                    has_more: base_payload.has_more,
+                    pinned_ref_digest: Some(old_pinned),
+                    is_coarsened_or_collapsed: true,
+                    assembly_notices: base_notices,
+                    frontier: Some(base_frontier),
+                    condensation: Some(base_cond.state),
+                    ..SessionMetadata::default()
+                },
+                Some((
+                    base_cond.raw_commits.as_slice(),
+                    base_cond.emit_raw_indices.as_slice(),
+                )),
+            ));
+
+            let new_hint = MainlineHint {
+                branch_tips: vec![new_main_tip.clone()],
+                fallback_tip: Some(new_main_tip.clone()),
+            };
+            let new_pinned = pinned_digest_for(&new_refs, Some(&new_main_tip), &new_hint);
+
+            let spliced = try_splice_condensed_session(
+                Arc::clone(&base_session),
+                format!("gh-prop-inc-{seed}-{use_linear_collapse}"),
+                base_session.key.clone(),
+                &prefix,
+                max_commits,
+                &new_refs,
+                Some(&new_main_tip),
+                &new_hint,
+                0,
+                |id| (id == new_main_tip).then(|| "main".to_string()),
+                Some(new_pinned),
+                vec![new_main_tip.clone()],
+                None,
+                &coarsen_opts,
+                &collapse_opts,
+                12,
+            );
+
+            // Build the exact full-solve reference using the prior session rows as hints.
+            let mut full_raw = Vec::with_capacity(prefix.len() + base_commits.len());
+            full_raw.extend(prefix.iter().cloned());
+            full_raw.extend(base_commits.iter().cloned());
+            let prior_rows: Vec<_> = base_session.iter_rows().cloned().collect();
+            let (fresh_payload, _, fresh_notices, fresh_cond) =
+                assemble_commit_graph_full_solved_with_condensation(
+                    full_raw.clone(),
+                    max_commits,
+                    &CommitFilter::default(),
+                    new_refs.clone(),
+                    Some("main"),
+                    Some(new_main_tip.clone()),
+                    GraphNotes::default(),
+                    &prior_rows,
+                    &coarsen_opts,
+                    &collapse_opts,
+                    LanePolicy::default(),
+                );
+            let fresh_cond = fresh_cond.expect("fresh condensation info must be present");
+            let fresh_probe = (full_raw.len() > max_commits).then(|| full_raw[max_commits].clone());
+            let fresh_session = SolvedGraphSession::from_solved_graph_with_raw_digests(
+                format!("gh-prop-fresh-{seed}-{use_linear_collapse}"),
+                base_session.key.clone(),
+                fresh_payload.graph,
+                SessionMetadata {
+                    has_more: fresh_payload.has_more,
+                    probe_tail: fresh_probe,
+                    pinned_ref_digest: Some(new_pinned),
+                    is_coarsened_or_collapsed: true,
+                    assembly_notices: fresh_notices.clone(),
+                    condensation: Some(fresh_cond.state),
+                    ..SessionMetadata::default()
+                },
+                Some((
+                    fresh_cond.raw_commits.as_slice(),
+                    fresh_cond.emit_raw_indices.as_slice(),
+                )),
+            );
+
+            if let Ok(updated) = spliced {
+                splice_hits += 1;
+                let label = format!(
+                    "seed={seed} mode={mode_roll} linear={use_linear_collapse} max={max_commits}"
+                );
+                assert_eq!(updated.len(), fresh_session.len(), "{label}: row count");
+                assert_eq!(
+                    updated.metadata.assembly_notices, fresh_notices,
+                    "{label}: assembly_notices"
+                );
+                assert_eq!(
+                    updated.metadata.has_more, fresh_payload.has_more,
+                    "{label}: has_more"
+                );
+                let inc_rows = updated.slice(0, updated.len()).rows;
+                let fresh_rows = fresh_session.slice(0, fresh_session.len()).rows;
+                for (i, (a, b)) in inc_rows.iter().zip(&fresh_rows).enumerate() {
+                    assert_eq!(a.id, b.id, "{label}: row {i} id");
+                    assert_eq!(a.parent_ids, b.parent_ids, "{label}: row {i} parent_ids");
+                    assert_eq!(a.lane, b.lane, "{label}: row {i} lane");
+                    assert_eq!(a.color_index, b.color_index, "{label}: row {i} color");
+                    assert_eq!(a.connections, b.connections, "{label}: row {i} connections");
+                    assert_eq!(a.is_mainline, b.is_mainline, "{label}: row {i} mainline");
+                    assert_eq!(a.supernode, b.supernode, "{label}: row {i} supernode");
+                    assert_eq!(
+                        a.collapsed_run, b.collapsed_run,
+                        "{label}: row {i} collapsed_run"
+                    );
+                }
+                let mut raw_for_hash = full_raw;
+                raw_for_hash.truncate(max_commits + 1);
+                assert_eq!(
+                    window_key_from_session(&updated, &new_refs, Some("main"), Some(&new_main_tip)),
+                    window_key_with_digest(
+                        &raw_for_hash,
+                        &new_refs,
+                        Some("main"),
+                        Some(&new_main_tip),
+                        Some(new_pinned),
+                    ),
+                    "{label}: window_hash parity"
+                );
+            }
+        }
+    }
+    assert!(
+        splice_hits >= 30,
+        "expected most randomized DAG cases to hit incremental condensed splice (got {splice_hits})"
+    );
+}
