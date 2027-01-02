@@ -21,7 +21,6 @@ cask "waylode" do
     end
   end
 
-  auto_updates true
   depends_on arch: :arm64
   depends_on macos: :sonoma
 
@@ -30,14 +29,23 @@ cask "waylode" do
   binary "#{appdir}/Waylode.app/Contents/MacOS/waylode-mcp"
   binary "#{appdir}/Waylode.app/Contents/MacOS/waylode-ptyd"
 
-  zap trash: [
-    "~/.config/waylode",
-    "~/Library/Application Support/dev.vbcr.waylode",
-    "~/Library/Application Support/Waylode",
-    "~/Library/Caches/dev.vbcr.waylode",
-    "~/Library/Preferences/dev.vbcr.waylode.plist",
-    "~/Library/Saved Application State/dev.vbcr.waylode.savedState",
-  ]
+  # Not under `uninstall`, which an upgrade runs too: it would turn these agents off.
+  zap launchctl: [
+        "dev.vbcr.waylode.awake",
+        "dev.vbcr.waylode.hygiene",
+        "Waylode",
+      ],
+      trash:     [
+        "~/.config/waylode",
+        "~/Library/Application Support/dev.vbcr.waylode",
+        "~/Library/Application Support/Waylode",
+        "~/Library/Caches/dev.vbcr.waylode",
+        "~/Library/LaunchAgents/dev.vbcr.waylode.awake.plist",
+        "~/Library/LaunchAgents/dev.vbcr.waylode.hygiene.plist",
+        "~/Library/LaunchAgents/Waylode.plist",
+        "~/Library/Preferences/dev.vbcr.waylode.plist",
+        "~/Library/Saved Application State/dev.vbcr.waylode.savedState",
+      ]
 
   caveats <<~EOS
     Waylode is licensed under MIT OR Apache-2.0. The license texts (LICENSE-MIT
