@@ -273,6 +273,18 @@ fn components_are_protected(parts: &[String], repo_relative: bool) -> bool {
             return true;
         }
     }
+    // What Waylode keeps in the Git folder and decides by, which the harness protects as well.
+    let is = |part: &String, names: &[&str]| names.iter().any(|n| part.eq_ignore_ascii_case(n));
+    let own_state = match parts {
+        [.., own, lanes, file] if is(own, &["gitpulse"]) && is(lanes, &["lanes"]) => {
+            is(file, &["handoffs.json", "peers.json"])
+        }
+        [.., own, file] if is(own, &["gitpulse"]) => is(file, &["trace.key", "campaign.key"]),
+        _ => false,
+    };
+    if own_state {
+        return true;
+    }
     if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
         return true;
     }
@@ -1226,6 +1238,10 @@ mod tests {
             ".mcp.json",
             ".claude/settings*.json",
             ".waylode/ci.toml",
+            ".git/gitpulse/lanes/handoffs.json",
+            ".git/gitpulse/lanes/peers.json",
+            ".git/gitpulse/trace.key",
+            ".git/gitpulse/campaign.key",
         ] {
             let err = create_grant_at(
                 repo_str,
@@ -1271,6 +1287,10 @@ mod tests {
             "touch .codex/config.toml",
             "cp evil.toml .waylode/ci.toml",
             "touch .waylode/capability-grants.json",
+            "touch .git/gitpulse/lanes/handoffs.json",
+            "touch .git/gitpulse/lanes/peers.json",
+            "touch .git/gitpulse/trace.key",
+            "touch .git/gitpulse/campaign.key",
             "touch src/main.rs && rm -rf .git/hooks/pre-commit",
             "touch src/main.rs > .mcp.json",
         ] {

@@ -2660,6 +2660,49 @@ fn own_settings_pattern(parts: &[String]) -> Option<&'static str> {
         .flatten()
 }
 
+/// What Waylode keeps in a repository's Git folder and decides by: who an agent is, which limits it
+/// accepted, and the keys its records are checked with. The names a write is refused under.
+const WAYLODE_LANE_RECORDS: &str = ".git/gitpulse/lanes/{handoffs,peers}.json";
+const WAYLODE_KEYS: &str = ".git/gitpulse/*.key";
+
+/// One of those files. What the folder above them is called is not asked: the Git folder of a bare
+/// repository has any name.
+fn waylode_state_target(parts: &[String], is: NameMatch) -> Option<&'static str> {
+    match parts {
+        [.., own, lanes, file]
+            if is(own, "gitpulse")
+                && is(lanes, "lanes")
+                && (is(file, "handoffs.json") || is(file, "peers.json")) =>
+        {
+            Some(WAYLODE_LANE_RECORDS)
+        }
+        [.., own, file]
+            if is(own, "gitpulse") && (is(file, "trace.key") || is(file, "campaign.key")) =>
+        {
+            Some(WAYLODE_KEYS)
+        }
+        _ => None,
+    }
+}
+
+/// [`waylode_state_target`] for `parts` with `*`, `?` or `[` in them, below a Git folder: in a
+/// project's own folders `*/*/*.json` is the project's.
+fn waylode_state_pattern(parts: &[String]) -> Option<&'static str> {
+    let git = parts
+        .iter()
+        .position(|part| shell_pattern_matches(part, ".git"))?;
+    let below = &parts[git..];
+    if !below.iter().any(|part| part.contains(['*', '?', '['])) {
+        return None;
+    }
+    // `**` may stand for both folders between.
+    let spelled: Vec<String> = below
+        .iter()
+        .flat_map(|part| vec![part.clone(); if part == "**" { 2 } else { 1 }])
+        .collect();
+    waylode_state_target(&spelled, shell_pattern_matches)
+}
+
 fn components_match_protected_target(
     parts: &[String],
     repo_relative: bool,
@@ -2668,6 +2711,10 @@ fn components_match_protected_target(
         return None;
     }
     if let Some(hit) = own_settings_target(parts, repo_relative) {
+        return Some(hit);
+    }
+    let named: NameMatch = |part, name| part.eq_ignore_ascii_case(name);
+    if let Some(hit) = waylode_state_target(parts, named) {
         return Some(hit);
     }
     // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
@@ -2775,7 +2822,7 @@ const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 5] = [
 /// pattern deeper in one of the named folders reaches none of its files.
 fn pattern_reaches_protected_target(parts: &[String], repo_relative: bool) -> Option<&'static str> {
     let is_pattern = |part: &String| part.contains(['*', '?', '[']);
-    if let Some(hit) = own_settings_pattern(parts) {
+    if let Some(hit) = own_settings_pattern(parts).or_else(|| waylode_state_pattern(parts)) {
         return Some(hit);
     }
     let hooks = parts.windows(2).position(|pair| {
@@ -6943,6 +6990,66 @@ mod security_hardening_tests {
                     FileScopeCheck::Unbound { .. }
                 ),
                 "{path:?}"
+            );
+        }
+    }
+
+    /// Who an agent is, the limits it accepted and the keys its records are
+    /// checked with are files an agent could otherwise edit.
+    #[test]
+    fn waylodes_own_records_in_the_git_folder_are_protected_from_edits() {
+        let dir = crate::test_support::git_repo();
+        let root_str = dir.path().to_str().unwrap();
+        for path in [
+            ".git/gitpulse/lanes/handoffs.json",
+            ".git/gitpulse/lanes/peers.json",
+            ".git/gitpulse/trace.key",
+            ".git/gitpulse/campaign.key",
+            ".git/GitPulse/Lanes/Handoffs.JSON",
+            "/srv/project.git/gitpulse/lanes/handoffs.json",
+            "/somewhere/else/.git/gitpulse/trace.key",
+        ] {
+            assert!(
+                is_protected_agent_write_path(root_str, path).is_some(),
+                "{path:?}"
+            );
+            assert!(
+                command_protected_write_target(root_str, &format!("echo x > {path}")).is_some(),
+                "{path:?}"
+            );
+        }
+        for cmd in [
+            "rm .git/gitpulse/lanes/*.json",
+            "echo x > .git/gitpulse/lanes/hand*.json",
+            "cp /tmp/k .git/gitpulse/*.key",
+            "rm .git/**/peers.json",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, cmd).is_some(),
+                "{cmd:?}"
+            );
+        }
+        for path in [
+            ".git/gitpulse/lanes/messages.json",
+            "lanes/handoffs.json",
+            "src/handoffs.json",
+            "data/lanes/peers.json",
+            "certs/trace.key",
+            "gitpulse/src/peers.json",
+        ] {
+            assert!(
+                is_protected_agent_write_path(root_str, path).is_none(),
+                "{path:?}"
+            );
+        }
+        for cmd in [
+            "rm .git/gitpulse/lanes/*.tmp",
+            "rm -f data/lanes/*.json",
+            "rm certs/*.key",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, cmd).is_none(),
+                "{cmd:?}"
             );
         }
     }
