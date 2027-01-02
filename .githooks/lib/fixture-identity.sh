@@ -71,3 +71,34 @@ is_fixture_email_folded() {
   esac
   return 1
 }
+
+# Refuses a commit or merge commit when the given author/committer identity
+# uses a test fixture address.
+refuse_if_fixture_identity() {
+  local hook_name=$1 bypass_cmd=$2 kind=$3 ident=$4
+  local email
+  email=$(ident_email "$ident" "$kind") || exit 1
+  if is_fixture_email "$email"; then
+    echo "$hook_name: refusing to record the $kind as <$email>." >&2
+    echo "That address is a test fixture. This checkout's git identity was overwritten with it," >&2
+    echo "so the commit would be attributed to the fixture instead of you." >&2
+    echo "Unset the local override:" >&2
+    echo "  git config --local --unset-all user.name" >&2
+    echo "  git config --local --unset-all user.email" >&2
+    echo "If GIT_AUTHOR_* or GIT_COMMITTER_* is set in the environment, unset that too." >&2
+    echo "Bypass for a deliberate exception: $bypass_cmd" >&2
+    exit 1
+  fi
+}
+
+# Checks both GIT_AUTHOR_IDENT and GIT_COMMITTER_IDENT for the commit about to
+# be recorded.
+check_commit_fixture_identities() {
+  local hook_name=${1:-pre-commit}
+  local bypass_cmd=${2:-git commit --no-verify}
+  local author committer
+  author=$(git var GIT_AUTHOR_IDENT)
+  committer=$(git var GIT_COMMITTER_IDENT)
+  refuse_if_fixture_identity "$hook_name" "$bypass_cmd" author "$author"
+  refuse_if_fixture_identity "$hook_name" "$bypass_cmd" committer "$committer"
+}
