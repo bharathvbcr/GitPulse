@@ -1082,8 +1082,9 @@ relief stopped it, and the person said so (the setting) or clicked **End**.
 Two things start it, and nothing else:
 
 1. **The cap, with the opt-in.** `host_load_supervisor_terminate` (Settings →
-   "When a paused build is still paused after 10 minutes, end it instead of
-   resuming it", off by default, only meaningful in `act`, stored beside
+   Agents → Host load → "When a paused build is still paused after 10 minutes,
+   end it instead of resuming it", off by default, only meaningful in `act`,
+   stored beside
    `host_load_supervisor`, never inside `host_load`; an unreadable value is
    *no*). At `FREEZE_CAP`, a tree *the relief itself* froze, for its whole ten
    minutes, is ended. A tree a person's **Pause** froze is never ended by the
