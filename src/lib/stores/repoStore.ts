@@ -17,6 +17,7 @@ import { describeError, mirrorUserFacingError } from "../ui/copy/describeFailure
 import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore, type Guarded } from "./harnessStore";
 import { toastStore } from "./toastStore";
+import { askConfirm } from "./modalStore";
 import {
   type BranchInfo,
   type DeadbranchCleanResult,
@@ -114,7 +115,7 @@ import { createSessionBook } from "../repos/sessionBook";
 import { createCommitDraftStore } from "./commitDraftStore";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { FilePatch } from "../diff/patchBuilder";
-import type { ReleasePublishResult } from "../ops/model";
+import type { LatestOpSnapshot, OpUndoOutcome, OpUndoPlan, ReleasePublishResult } from "../ops/model";
 
 /** Verified session provenance attached to desktop commit commands when present. */
 export interface CommitSessionContext {
@@ -138,6 +139,11 @@ function commitOptionArgs(options: CommitOptions | null | undefined): CommitOpti
     ...(options?.signoff ? { signoff: true } : {}),
     ...(typeof options?.sign === "boolean" ? { sign: options.sign } : {}),
   };
+}
+
+function isDirtyWorktreeUndoRefusal(cause: unknown): boolean {
+  const msg = formatErrorRaw(cause).toLowerCase();
+  return msg.includes("uncommitted changes") && msg.includes("confirm dirty-worktree");
 }
 export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {
@@ -1165,6 +1171,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             : amend
               ? "amend (--no-edit)"
               : "";
+      const toastTarget = store.captureTarget();
       const outcome = await runMutating("commit", label, (path) =>
         invokeFn("cmd_commit", {
           repoPath: path,
@@ -1179,7 +1186,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         }),
       );
       if (outcome.ok) {
-        announcePolite(label ? `Committed: ${label}` : "Commit created");
+        const summary = label ? `Committed: ${label}` : "Commit created";
+        announcePolite(summary);
+        offerOpUndoToast(summary, toastTarget);
       }
       return outcome;
     },
@@ -1191,6 +1200,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       options?: CommitOptions | null,
     ) => {
       const label = message.split("\n")[0].slice(0, 80);
+      const toastTarget = store.captureTarget();
       const outcome = await runMutating("commit", label, (path) =>
         invokeFn("cmd_quick_commit", {
           repoPath: path,
@@ -1202,7 +1212,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         }),
       );
       if (outcome.ok) {
-        announcePolite(label ? `Committed: ${label}` : "Commit created");
+        const summary = label ? `Committed: ${label}` : "Commit created";
+        announcePolite(summary);
+        offerOpUndoToast(summary, toastTarget);
       }
       return outcome;
     },
@@ -1271,13 +1283,20 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       force: boolean = false,
       target?: MutationTarget | null,
       handled: boolean = false,
-    ) =>
-      runMutating(
+    ) => {
+      const toastTarget = target ?? store.captureTarget();
+      const outcome = await runMutating(
         force ? "branch-delete-force" : "branch-delete",
         branchName,
         (path) => invokeFn("cmd_delete_branch", { repoPath: path, branchName, force }),
         { target, facet: "branches", expected: handled ? () => true : undefined },
-      ),
+      );
+      if (outcome.ok) {
+        void refreshLatestOp(toastTarget);
+        offerOpUndoToast(`Deleted branch ${branchName}`, toastTarget);
+      }
+      return outcome;
+    },
     stashAction: async (action: StashAction, entry: StashEntry, options: StashActionOptions = {}) =>
       runMutating(`stash-${action}`, entry.selector, (path) =>
         invokeFn("cmd_stash_action", {
@@ -1318,8 +1337,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       recordOrigin = false,
       mainline?: number,
       repository?: MutationTarget | null,
-    ) =>
-      runMutating(
+    ) => {
+      const toastTarget = repository ?? store.captureTarget();
+      const outcome = await runMutating(
         "cherry-pick",
         commits.join(", "),
         (path) =>
@@ -1331,7 +1351,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             ...(mainline === undefined ? {} : { mainline }),
           }),
         { target: repository },
-      ),
+      );
+      if (outcome.ok) {
+        const summary =
+          commits.length === 1
+            ? `Cherry-picked ${commits[0].slice(0, 8)}`
+            : `Cherry-picked ${commits.length} commits`;
+        offerOpUndoToast(summary, toastTarget);
+      }
+      return outcome;
+    },
     revertCommits: async (
       commits: string[],
       noCommit = false,
@@ -1361,13 +1390,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       mode: ResetMode,
       target: string,
       repository?: MutationTarget | null,
-    ) =>
-      runMutating(
+    ) => {
+      const toastTarget = repository ?? store.captureTarget();
+      const outcome = await runMutating(
         `reset-${mode}`,
         target,
         (path) => invokeFn("cmd_reset", { repoPath: path, mode, target }),
         { target: repository },
-      ),
+      );
+      if (outcome.ok) {
+        offerOpUndoToast(`Reset (${mode}) to ${target.slice(0, 12)}`, toastTarget);
+      }
+      return outcome;
+    },
     listRemotes: async (): Promise<{ remotes: RemoteInfo[]; truncated: boolean }> => {
       const session = activeSession();
       if (!session) return { remotes: [], truncated: false };
@@ -1811,23 +1846,38 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         ontoCommit,
       });
     },
-    rebaseInteractive: (
+    rebaseInteractive: async (
       ontoCommit: string,
       steps: RebaseStep[],
       updateRefs: boolean = false,
-    ) =>
-      runMutating<RebaseOutcome>("rebase", ontoCommit, (path) =>
+    ) => {
+      const toastTarget = store.captureTarget();
+      const outcome = await runMutating<RebaseOutcome>("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", {
           repoPath: path,
           ontoCommit,
           steps,
           ...(updateRefs ? { updateRefs } : {}),
         }),
-      ),
-    mergeBranch: async (branchName: string, mode: MergeMode = "default") =>
-      runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
+      );
+      if (outcome.ok && outcome.output?.status === "completed") {
+        offerOpUndoToast("Rebase completed", toastTarget);
+      }
+      return outcome;
+    },
+    mergeBranch: async (branchName: string, mode: MergeMode = "default") => {
+      const toastTarget = store.captureTarget();
+      const outcome = await runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
-      ),
+      );
+      if (outcome.ok) {
+        offerOpUndoToast(
+          mode === "squash" ? `Squash-merged ${branchName}` : `Merged ${branchName}`,
+          toastTarget,
+        );
+      }
+      return outcome;
+    },
     fetch: async (remote?: string, target?: MutationTarget | null, options?: FetchOptions) =>
       noteRemoteCancelled("Fetch", await runMutating(
         "fetch",
@@ -2144,7 +2194,142 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { target: { tabId: session.id, path: session.path } },
       );
     },
+    undoLastOp: async (target?: MutationTarget | null): Promise<MutationOutcome<OpUndoOutcome>> =>
+      runOpUndoOrRedo("undo", target),
+    redoLastOp: async (target?: MutationTarget | null): Promise<MutationOutcome<OpUndoOutcome>> =>
+      runOpUndoOrRedo("redo", target),
   };
+
+  function refreshLatestOp(target: MutationTarget | null): Promise<void> {
+    const session = target ? resolveTarget(target) : activeSession();
+    if (!session) return Promise.resolve();
+    const { id, generation, path } = session;
+    return invokeFn<LatestOpSnapshot | null>("cmd_latest_op_snapshot", { repoPath: path })
+      .then((value) => {
+        const latestOp = value && typeof value.seq === "number" ? value : null;
+        applyToSession(id, generation, { latestOp });
+      })
+      .catch(() => {});
+  }
+
+  function offerOpUndoToast(summary: string, target: MutationTarget | null): void {
+    toastStore.success(summary, {
+      label: "Undo",
+      onClick: async () => {
+        const undone = await store.undoLastOp(target);
+        if (!undone.ok && undone.error && !undone.surfaced) {
+          toastStore.error(undone.error);
+        }
+        return undone.ok;
+      },
+    });
+  }
+
+  async function runOpUndoOrRedo(
+    kind: "undo" | "redo",
+    target?: MutationTarget | null,
+  ): Promise<MutationOutcome<OpUndoOutcome>> {
+    const session =
+      target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
+    if (!session) {
+      return target === undefined
+        ? { ok: false as const, error: "No repository is open." }
+        : {
+            ok: false as const,
+            error: REPOSITORY_CHANGED,
+            refused: true,
+            surfaced: false,
+          };
+    }
+    const resolvedTarget: MutationTarget = { tabId: session.id, path: session.path };
+    let latest: LatestOpSnapshot | null;
+    try {
+      latest = await invokeFn<LatestOpSnapshot | null>("cmd_latest_op_snapshot", {
+        repoPath: session.path,
+      });
+    } catch (err: unknown) {
+      return {
+        ok: false as const,
+        error: describeError(err, "repo"),
+        cause: err,
+        surfaced: false,
+      };
+    }
+    if (!latest) {
+      return {
+        ok: false as const,
+        error: kind === "redo" ? "Nothing to redo." : "No Git operation to undo.",
+        surfaced: false,
+      };
+    }
+    if (kind === "redo" && !latest.is_redo) {
+      return { ok: false as const, error: "Nothing to redo.", surfaced: false };
+    }
+    const actionKind = kind === "redo" ? "redo-op" : "undo-op";
+    const plan: OpUndoPlan = {
+      seq: latest.seq,
+      expected_refs: latest.expected_refs,
+      confirm_dirty: false,
+    };
+    let outcome = await runMutating<OpUndoOutcome>(
+      actionKind,
+      latest.label,
+      (path) => invokeFn("cmd_undo_op_snapshot", { repoPath: path, plan }),
+      { target: resolvedTarget, expected: isDirtyWorktreeUndoRefusal },
+    );
+    if (!outcome.ok && isDirtyWorktreeUndoRefusal(outcome.cause)) {
+      const confirmed = await askConfirm({
+        title: kind === "redo" ? `Redo ${latest.label}?` : `Undo ${latest.label}?`,
+        message:
+          "The working tree has uncommitted changes that would be overwritten. Allow this operation to discard uncommitted changes?",
+        confirmLabel: kind === "redo" ? "Redo anyway" : "Undo anyway",
+        destructive: true,
+      });
+      if (!confirmed) {
+        return { ok: false as const, surfaced: true };
+      }
+      outcome = await runMutating<OpUndoOutcome>(
+        actionKind,
+        latest.label,
+        (path) =>
+          invokeFn("cmd_undo_op_snapshot", {
+            repoPath: path,
+            plan: { ...plan, confirm_dirty: true },
+          }),
+        { target: resolvedTarget },
+      );
+    }
+    if (outcome.ok) {
+      if (kind === "undo") {
+        const summary = `Undid ${latest.label}`;
+        announcePolite(summary);
+        toastStore.success(summary, {
+          label: "Redo",
+          onClick: async () => {
+            const redone = await store.redoLastOp(resolvedTarget);
+            if (!redone.ok && redone.error && !redone.surfaced) {
+              toastStore.error(redone.error);
+            }
+            return redone.ok;
+          },
+        });
+      } else {
+        const summary = `Redid ${latest.label}`;
+        announcePolite(summary);
+        toastStore.success(summary, {
+          label: "Undo",
+          onClick: async () => {
+            const undone = await store.undoLastOp(resolvedTarget);
+            if (!undone.ok && undone.error && !undone.surfaced) {
+              toastStore.error(undone.error);
+            }
+            return undone.ok;
+          },
+        });
+      }
+    }
+    return outcome;
+  }
 
   return store;
 }

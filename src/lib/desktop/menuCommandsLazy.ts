@@ -33,6 +33,8 @@ const COMMAND_NAMES: Record<keyof MenuCommands, true> = {
   stageAll: true,
   unstageAll: true,
   quickCommit: true,
+  undoOp: true,
+  redoOp: true,
   createBranch: true,
   renameBranch: true,
   operationContinue: true,

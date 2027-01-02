@@ -58,6 +58,8 @@ function handlers(): NativeMenuHandlers & { calls: string[] } {
     stashPop: () => calls.push("stashPop"),
     rebase: () => calls.push("rebase"),
     quickCommit: () => calls.push("quickCommit"),
+    undoOp: () => calls.push("undoOp"),
+    redoOp: () => calls.push("redoOp"),
     palette: () => calls.push("palette"),
     focusFilter: () => calls.push("focusFilter"),
     openRecent: (path) => calls.push(`recent:${path}`),
@@ -265,6 +267,8 @@ describe("dispatchNativeMenu — every id reaches its own handler", () => {
     ["stash-pop", "stashPop", "stashPop"],
     ["rebase", "rebase", "rebase"],
     ["quick-commit", "quickCommit", "quickCommit"],
+    ["undo-op", "undoOp", "undoOp"],
+    ["redo-op", "redoOp", "redoOp"],
     ["palette", "palette", "palette"],
     ["focus-filter", "focusFilter", "focusFilter"],
     // Workspace-scoped, so it is its own id rather than a `tab-*` one; this

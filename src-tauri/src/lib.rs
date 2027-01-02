@@ -1329,6 +1329,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_delete_remote_tag,
             cmd_publish_release,
             cmd_list_op_snapshots,
+            cmd_latest_op_snapshot,
             cmd_undo_op_snapshot,
             cmd_harness_status,
             cmd_harness_reconnect,

@@ -592,6 +592,27 @@ export function buildMenuState(
   allow("stash", mutable && changes > 0);
   allow("stash-pop", mutable && !repo.stashFailed && repo.stashEntries.length > 0);
   allow("quick-commit", mutable && changes > 0);
+  const latestOp = repo.latestOp ?? null;
+  const canUndoOp = mutable && latestOp !== null;
+  const canRedoOp = mutable && latestOp !== null && latestOp.is_redo;
+  allow("undo-op", canUndoOp);
+  allow("redo-op", canRedoOp);
+  label(
+    "undo-op",
+    busy.includes("undo-op")
+      ? "Undoing Operation…"
+      : latestOp
+        ? `Undo ${latestOp.label}`
+        : "Undo Last Git Operation",
+  );
+  label(
+    "redo-op",
+    busy.includes("redo-op")
+      ? "Redoing Operation…"
+      : canRedoOp && latestOp
+        ? `Redo ${latestOp.label}`
+        : "Redo Git Operation",
+  );
   allow("stage-all", worktree && repo.statuses.some(hasUnstagedChanges));
   allow("unstage-all", worktree && repo.statuses.some((file) => file.is_staged));
   for (const action of ["continue", "abort", "skip"] as const) {
@@ -885,7 +906,7 @@ export function statusKeyAction(
  */
 const HELD_WHILE_PROMPTING: ReadonlySet<string> = new Set([
   "activate-repo", "focus-agent", "open", "open-recent", "open-repo", "close-tab", "next-repo-tab", "prev-repo-tab", "reopen-repo-tab", "clone",
-  "create-branch", "rename-branch", "quick-commit", "stash", "stash-pop",
+  "create-branch", "rename-branch", "quick-commit", "undo-op", "redo-op", "stash", "stash-pop",
   "operation-continue", "operation-abort", "operation-skip",
   ...REPO_TAB_JUMP_IDS,
 ]);

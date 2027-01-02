@@ -399,8 +399,21 @@ impl GitWriter {
             refuse_over_ignored_files(&repo, commit)?;
         }
 
+        // Record a pre-undo snapshot while still holding `repo_mutation_lock`
+        // so every undo is itself undoable (Redo). If `run_steps` fails and
+        // rolls back, the unused snapshot ref is deleted before returning.
+        let pre_undo_cmd = if let Some(rest) = payload.command.strip_prefix("undo: ") {
+            format!("redo: {rest}")
+        } else if let Some(rest) = payload.command.strip_prefix("redo: ") {
+            format!("undo: {rest}")
+        } else {
+            format!("undo: {}", payload.command)
+        };
+        let pre_undo = Self::record_op_snapshot_under_repo_lock(&repo, repo_path, &pre_undo_cmd)?;
+
         let undone = run_steps(&repo, &steps, &changes, &before, &to);
         if let Err(stopped) = undone {
+            Self::cleanup_unused_op_snapshot(&repo, &pre_undo);
             let Stopped { why, went_back } = *stopped;
             // A command that stopped halfway, or was stopped, can have changed
             // files although `HEAD` never moved. So it is looked at, not assumed.
@@ -450,6 +463,7 @@ impl GitWriter {
             head_before: before.oid,
             head_after,
             kept: changes.kept,
+            pre_undo_seq: Some(pre_undo.seq),
         })
     }
 }

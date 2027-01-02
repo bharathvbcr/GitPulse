@@ -14,6 +14,7 @@ import { type WatchState, type WatchStatus } from "./watchState";
 import { type OperationState } from "./operation";
 import { type HistoryList } from "../views/historyList";
 import { type CommitSessionSelection } from "../commit/sessionAttribution";
+import { type LatestOpSnapshot } from "../ops/model";
 
 /** What a mutating action reports back: whether it ran, and under what verdict. */
 export interface MutationOutcome<T = unknown> {
@@ -420,6 +421,8 @@ export interface RepoSession {
   watch: WatchState;
   /** Epoch ms of FETCH_HEAD mtime; null when absent or unread. */
   fetchedAt: number | null;
+  /** Latest undoable/redoable op snapshot under refs/gitpulse/ops/, if any. */
+  latestOp?: LatestOpSnapshot | null;
 }
 
 /**
@@ -539,6 +542,8 @@ export interface RepoState {
   watch: WatchState;
   /** Epoch ms of FETCH_HEAD mtime for the active repo; null when never fetched. */
   fetchedAt: number | null;
+  /** Latest undoable/redoable op snapshot under refs/gitpulse/ops/, if any. */
+  latestOp?: LatestOpSnapshot | null;
 }
 
 export interface InternalState {

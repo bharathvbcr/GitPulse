@@ -673,3 +673,436 @@ fn an_undo_of_a_turn_checkpoint_restore_puts_the_files_back() {
     assert_eq!(read(), "unsaved\n");
     assert_eq!(rev(&root, "HEAD"), head);
 }
+
+fn fresh_repo() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    git_in(&root, &["init", "-q", "-b", "main"]);
+    git_in(&root, &["config", "user.name", "Ada"]);
+    git_in(&root, &["config", "user.email", "ada@example.invalid"]);
+    git_in(&root, &["config", "commit.gpgsign", "false"]);
+    crate::test_support::trust_repo(&root);
+    std::fs::write(root.join(".git/info/exclude"), ".devcouncil/\n").unwrap();
+    commit(&root, "a.txt", "base\n");
+    (dir, root)
+}
+
+fn undo_latest(root: &Path, confirm_dirty: bool) -> Result<OpUndoOutcome, CommandError> {
+    let path = root.to_str().unwrap();
+    let latest = GitWriter::latest_op_snapshot(path)?.expect("expected a recorded op snapshot");
+    let plan = OpUndoPlan {
+        seq: latest.seq,
+        expected_refs: latest.expected_refs,
+        confirm_dirty,
+    };
+    GitWriter::undo_op_snapshot_with_gate(path, &plan, &mut |_| Ok(()))
+}
+
+#[test]
+fn unified_pre_op_snapshot_commit_undo_and_redo() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+    let head_before = rev(&root, "HEAD");
+
+    // Stage a change and commit via commit_with_options.
+    std::fs::write(root.join("a.txt"), "staged change\n").unwrap();
+    git_in(&root, &["add", "--", "a.txt"]);
+    let index_before = git_text(&root, &["diff", "--cached"]).unwrap();
+    GitWriter::commit_with_options(
+        path,
+        "add staged change",
+        false,
+        crate::engine::git_writer::SecretPolicy::Enforce,
+        true,
+        None,
+        None,
+        None,
+        crate::engine::git_writer::CommitOptions::default(),
+    )
+    .unwrap();
+    let commit_oid = rev(&root, "HEAD");
+    assert_ne!(commit_oid, head_before);
+
+    let latest = GitWriter::latest_op_snapshot(path).unwrap().unwrap();
+    assert!(!latest.is_redo);
+    assert_eq!(latest.command, "git commit");
+
+    // Undo restores HEAD, index, and working tree.
+    let undone = undo_latest(&root, false).unwrap();
+    assert!(undone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "HEAD"), head_before);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "staged change\n"
+    );
+    assert_eq!(
+        git_text(&root, &["diff", "--cached"]).unwrap(),
+        index_before
+    );
+
+    // Latest snapshot is now the pre-undo snapshot (Redo).
+    let redo_summary = GitWriter::latest_op_snapshot(path).unwrap().unwrap();
+    assert!(redo_summary.is_redo);
+    assert_eq!(Some(redo_summary.seq), undone.pre_undo_seq);
+
+    // Redo restores the commit and clean tree (confirm_dirty: true since undo restored dirty index).
+    let redone = undo_latest(&root, true).unwrap();
+    assert!(redone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "HEAD"), commit_oid);
+    assert_eq!(git_text(&root, &["status", "--porcelain=v1"]).unwrap(), "");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "staged change\n"
+    );
+}
+
+#[test]
+fn unified_pre_op_snapshot_merge_undo_and_redo() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+
+    git_in(&root, &["switch", "-q", "-c", "feat"]);
+    commit(&root, "feat.txt", "feature\n");
+    git_in(&root, &["switch", "-q", "main"]);
+    let main_before = commit(&root, "main.txt", "main work\n");
+
+    GitWriter::merge_branch(
+        path,
+        "feat",
+        crate::engine::git_writer::MergeMode::Default,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    let merged_head = rev(&root, "HEAD");
+    assert_ne!(merged_head, main_before);
+    assert!(root.join("feat.txt").exists());
+
+    let latest = GitWriter::latest_op_snapshot(path).unwrap().unwrap();
+    assert!(!latest.is_redo);
+    assert_eq!(latest.command, "git merge feat");
+
+    // Undo restores main before the merge.
+    let undone = undo_latest(&root, false).unwrap();
+    assert!(undone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "HEAD"), main_before);
+    assert!(!root.join("feat.txt").exists());
+
+    // Redo restores the merge commit and feat.txt.
+    let redone = undo_latest(&root, false).unwrap();
+    assert!(redone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "HEAD"), merged_head);
+    assert!(root.join("feat.txt").exists());
+}
+
+#[test]
+fn unified_pre_op_snapshot_reset_undo_and_redo() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+    let first = rev(&root, "HEAD");
+    let second = commit(&root, "a.txt", "second\n");
+    std::fs::write(root.join("a.txt"), "unsaved edit\n").unwrap();
+
+    GitWriter::reset(path, crate::engine::ResetMode::Hard, &first).unwrap();
+    assert_eq!(rev(&root, "HEAD"), first);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "base\n"
+    );
+
+    // Undo restores second commit AND the unsaved working tree edit.
+    let undone = undo_latest(&root, false).unwrap();
+    assert!(undone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "HEAD"), second);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "unsaved edit\n"
+    );
+
+    // Redo restores the hard reset (confirm_dirty: true because undo restored dirty tree).
+    let redone = undo_latest(&root, true).unwrap();
+    assert!(redone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "HEAD"), first);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(git_text(&root, &["status", "--porcelain=v1"]).unwrap(), "");
+}
+
+#[test]
+fn unified_pre_op_snapshot_rebase_update_refs_undo_and_redo() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+
+    git_in(&root, &["switch", "-q", "-c", "stack-base"]);
+    let c1 = commit(&root, "c1.txt", "one\n");
+    git_in(&root, &["switch", "-q", "-c", "stack-tip"]);
+    let c2 = commit(&root, "c2.txt", "two\n");
+
+    git_in(&root, &["switch", "-q", "main"]);
+    let new_main = commit(&root, "main_advance.txt", "advance\n");
+    git_in(&root, &["switch", "-q", "stack-tip"]);
+
+    let base_before = rev(&root, "refs/heads/stack-base");
+    let tip_before = rev(&root, "refs/heads/stack-tip");
+
+    let steps = vec![
+        crate::engine::RebaseStep {
+            commit_id: c1,
+            action: crate::engine::RebaseActionKind::Pick,
+        },
+        crate::engine::RebaseStep {
+            commit_id: c2,
+            action: crate::engine::RebaseActionKind::Pick,
+        },
+    ];
+    let outcome =
+        GitWriter::execute_rebase_sequence_with_update_refs(path, &new_main, &steps, true).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::engine::RebaseOutcomeStatus::Completed
+    );
+
+    let base_after = rev(&root, "refs/heads/stack-base");
+    let tip_after = rev(&root, "refs/heads/stack-tip");
+    assert_ne!(base_after, base_before);
+    assert_ne!(tip_after, tip_before);
+
+    // Undo restores both stack-base and stack-tip.
+    let undone = undo_latest(&root, false).unwrap();
+    assert!(undone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "refs/heads/stack-base"), base_before);
+    assert_eq!(rev(&root, "refs/heads/stack-tip"), tip_before);
+
+    // Redo restores both rebased branch tips.
+    let redone = undo_latest(&root, false).unwrap();
+    assert!(redone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "refs/heads/stack-base"), base_after);
+    assert_eq!(rev(&root, "refs/heads/stack-tip"), tip_after);
+}
+
+#[test]
+fn unified_pre_op_snapshot_cherry_pick_undo_and_redo() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+
+    git_in(&root, &["switch", "-q", "-c", "feat"]);
+    let pick_oid = commit(&root, "picked.txt", "picked\n");
+    git_in(&root, &["switch", "-q", "main"]);
+    let main_before = rev(&root, "HEAD");
+
+    GitWriter::cherry_pick(path, &[pick_oid], false, false, None).unwrap();
+    let main_after = rev(&root, "HEAD");
+    assert_ne!(main_after, main_before);
+    assert!(root.join("picked.txt").exists());
+
+    // Undo restores main before cherry-pick.
+    let undone = undo_latest(&root, false).unwrap();
+    assert!(undone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "HEAD"), main_before);
+    assert!(!root.join("picked.txt").exists());
+
+    // Redo restores cherry-picked commit and file.
+    let redone = undo_latest(&root, false).unwrap();
+    assert!(redone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "HEAD"), main_after);
+    assert!(root.join("picked.txt").exists());
+}
+
+#[test]
+fn unified_pre_op_snapshot_delete_branch_undo_and_redo() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+
+    git_in(&root, &["switch", "-q", "-c", "old-feat"]);
+    let old_tip = commit(&root, "old.txt", "old\n");
+    git_in(&root, &["switch", "-q", "main"]);
+
+    GitWriter::delete_branch(path, "old-feat", true).unwrap();
+    assert!(git_text(&root, &["rev-parse", "--verify", "refs/heads/old-feat"]).is_err());
+
+    // Undo restores the deleted branch at its exact tip.
+    let undone = undo_latest(&root, false).unwrap();
+    assert!(undone.pre_undo_seq.is_some());
+    assert_eq!(rev(&root, "refs/heads/old-feat"), old_tip);
+
+    // Redo deletes the branch again.
+    let redone = undo_latest(&root, false).unwrap();
+    assert!(redone.pre_undo_seq.is_some());
+    assert!(git_text(&root, &["rev-parse", "--verify", "refs/heads/old-feat"]).is_err());
+}
+
+#[test]
+fn unified_pre_op_snapshot_dirty_worktree_refusal_leaves_state_untouched() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+
+    std::fs::write(root.join("a.txt"), "committed\n").unwrap();
+    git_in(&root, &["add", "--", "a.txt"]);
+    GitWriter::commit_with_options(
+        path,
+        "commit one",
+        false,
+        crate::engine::git_writer::SecretPolicy::Enforce,
+        true,
+        None,
+        None,
+        None,
+        crate::engine::git_writer::CommitOptions::default(),
+    )
+    .unwrap();
+
+    // Dirty the worktree after the commit.
+    std::fs::write(root.join("a.txt"), "uncommitted local edit\n").unwrap();
+    let before = state(&root);
+
+    let err = undo_latest(&root, false).unwrap_err();
+    assert!(
+        err.message().to_lowercase().contains("uncommitted changes"),
+        "expected dirty-worktree refusal, got: {}",
+        err.message()
+    );
+    assert_eq!(state(&root), before);
+}
+
+#[test]
+fn unified_pre_op_snapshot_lock_order_all_ops_and_undo() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+
+    // 1. commit + undo
+    std::fs::write(root.join("a.txt"), "v2\n").unwrap();
+    git_in(&root, &["add", "--", "a.txt"]);
+    GitWriter::commit_with_options(
+        path,
+        "v2",
+        false,
+        crate::engine::git_writer::SecretPolicy::Enforce,
+        true,
+        None,
+        None,
+        None,
+        crate::engine::git_writer::CommitOptions::default(),
+    )
+    .unwrap();
+    undo_latest(&root, false).unwrap();
+    git_in(&root, &["reset", "-q", "--hard", "HEAD"]);
+
+    // 2. branch delete (holds repo_mutation_lock) + undo
+    git_in(&root, &["branch", "tmp-del"]);
+    GitWriter::delete_branch(path, "tmp-del", true).unwrap();
+    undo_latest(&root, false).unwrap();
+
+    // 3. merge (holds repo_mutation_lock) + undo
+    git_in(&root, &["switch", "-q", "-c", "merge-src"]);
+    let src_oid = commit(&root, "m.txt", "m\n");
+    git_in(&root, &["switch", "-q", "main"]);
+    GitWriter::merge_branch(
+        path,
+        "merge-src",
+        crate::engine::git_writer::MergeMode::Default,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    undo_latest(&root, false).unwrap();
+
+    // 4. cherry-pick + undo
+    GitWriter::cherry_pick(path, &[src_oid], false, false, None).unwrap();
+    undo_latest(&root, false).unwrap();
+
+    // 5. reset + undo
+    let c = commit(&root, "r.txt", "r\n");
+    GitWriter::reset(path, crate::engine::ResetMode::Hard, &format!("{c}~1")).unwrap();
+    undo_latest(&root, false).unwrap();
+
+    // 6. rebase + undo
+    git_in(&root, &["switch", "-q", "-c", "rb-src"]);
+    let rb_c = commit(&root, "rb.txt", "rb\n");
+    git_in(&root, &["switch", "-q", "main"]);
+    let new_main = commit(&root, "main2.txt", "m2\n");
+    git_in(&root, &["switch", "-q", "rb-src"]);
+    GitWriter::execute_rebase_sequence_with_update_refs(
+        path,
+        &new_main,
+        &[crate::engine::RebaseStep {
+            commit_id: rb_c,
+            action: crate::engine::RebaseActionKind::Pick,
+        }],
+        true,
+    )
+    .unwrap();
+    undo_latest(&root, false).unwrap();
+}
+
+#[test]
+fn unified_pre_op_snapshot_latency_under_budget() {
+    let (_dir, root) = fresh_repo();
+    let path = root.to_str().unwrap();
+
+    // Warm up git binary once.
+    GitWriter::record_op_snapshot(path, "warmup", None, None, &OpAsk::default()).unwrap();
+
+    // 5 repeated runs on clean repo.
+    let mut clean_ms = Vec::with_capacity(5);
+    for i in 0..5 {
+        let start = std::time::Instant::now();
+        GitWriter::record_op_snapshot(path, &format!("clean-{i}"), None, None, &OpAsk::default())
+            .unwrap();
+        clean_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    clean_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+    // 5 repeated runs on small dirty repo (3 modified files).
+    for idx in 0..3 {
+        std::fs::write(
+            root.join(format!("dirty_{idx}.txt")),
+            format!("content {idx}\n"),
+        )
+        .unwrap();
+    }
+    git_in(
+        &root,
+        &["add", "--", "dirty_0.txt", "dirty_1.txt", "dirty_2.txt"],
+    );
+    git_in(&root, &["commit", "-q", "-m", "add dirty targets"]);
+    for idx in 0..3 {
+        std::fs::write(
+            root.join(format!("dirty_{idx}.txt")),
+            format!("modified {idx}\n"),
+        )
+        .unwrap();
+    }
+
+    let mut dirty_ms = Vec::with_capacity(5);
+    for i in 0..5 {
+        let start = std::time::Instant::now();
+        GitWriter::record_op_snapshot(path, &format!("dirty-{i}"), None, None, &OpAsk::default())
+            .unwrap();
+        dirty_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    dirty_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+    eprintln!(
+        "op-snapshot latency (5 runs) — clean: min={:.1}ms median={:.1}ms max={:.1}ms | small dirty: min={:.1}ms median={:.1}ms max={:.1}ms",
+        clean_ms[0], clean_ms[2], clean_ms[4], dirty_ms[0], dirty_ms[2], dirty_ms[4]
+    );
+    let budget_ms = if cfg!(target_os = "windows") {
+        500.0
+    } else {
+        150.0
+    };
+    assert!(
+        clean_ms[2] < budget_ms,
+        "clean repo median snapshot latency {:.1}ms exceeded {:.0}ms budget",
+        clean_ms[2],
+        budget_ms
+    );
+    assert!(
+        dirty_ms[2] < budget_ms,
+        "small dirty repo median snapshot latency {:.1}ms exceeded {:.0}ms budget",
+        dirty_ms[2],
+        budget_ms
+    );
+}

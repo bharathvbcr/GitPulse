@@ -28,7 +28,8 @@ import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repo
 const pathOptions = (): PathIdentityOptions => ({ caseInsensitive: isCaseInsensitiveFs() });
 
 type MenuRepo = Pick<typeof repoStore, "fetch" | "pull" | "push" | "stashSave" | "stashPop" | "stageAll" |
-  "unstageAll" | "createBranch" | "renameBranch" | "operationAction" | "listRemotes" | "clearRecents" | "activateTab">;
+  "unstageAll" | "createBranch" | "renameBranch" | "operationAction" | "listRemotes" | "clearRecents" | "activateTab" |
+  "undoLastOp" | "redoLastOp">;
 export interface MenuCommandDeps {
   repo: MenuRepo;
   state: () => RepoState;
@@ -118,6 +119,14 @@ export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDep
     stageAll: mutation("stage-all", () => deps.repo.stageAll(), "Staged changes"),
     unstageAll: mutation("unstage-all", () => deps.repo.unstageAll(), "Unstaged changes"),
     quickCommit: mutation("quick-commit", () => deps.quickCommit(), "Committed changes"),
+    undoOp: () => run("undo-op", async () => {
+      const result = await deps.repo.undoLastOp();
+      if (!result.ok && result.error && !result.surfaced) deps.error(result.error);
+    }),
+    redoOp: () => run("redo-op", async () => {
+      const result = await deps.repo.redoLastOp();
+      if (!result.ok && result.error && !result.surfaced) deps.error(result.error);
+    }),
     createBranch: () => run("create-branch", async (state) => {
       const name = (await deps.askText({ title: "Create Branch", message: `Create a branch at HEAD in ${state.currentPath}.`,
         placeholder: "feature/name", confirmLabel: "Create" }))?.trim();

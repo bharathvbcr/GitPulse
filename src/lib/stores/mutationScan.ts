@@ -62,6 +62,8 @@ export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   stashSave: 2,
   stashClear: 1,
   stashPop: 0,
+  undoLastOp: 0,
+  redoLastOp: 0,
 };
 
 const PROMPTS = new Set(["askConfirm", "askText"]);

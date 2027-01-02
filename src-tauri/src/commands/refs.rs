@@ -410,6 +410,13 @@ pub async fn cmd_list_op_snapshots(
 }
 
 #[tauri::command(async)]
+pub async fn cmd_latest_op_snapshot(
+    repo_path: String,
+) -> Result<Option<crate::engine::LatestOpSnapshot>, IpcError> {
+    off_thread(move || GitWriter::latest_op_snapshot(&repo_path)).await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_undo_op_snapshot(
     repo_path: String,
     plan: crate::engine::OpUndoPlan,

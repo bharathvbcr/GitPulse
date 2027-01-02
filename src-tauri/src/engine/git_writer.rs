@@ -3184,7 +3184,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // history; the push gate reads it there.
             let written = Some(effective_message.as_str()).filter(|m| !m.is_empty());
             guard_staged_secrets(&repo, &[], written, secrets)?;
-            let output = Self::commit_inner(
+            Self::refuse_fixture_identity(&repo, amend)?;
+            let snapshot_cmd = if amend {
+                "git commit --amend".to_string()
+            } else if let Some(target) = fixup_target {
+                format!("git commit --fixup={target}")
+            } else if let Some(target) = squash_target {
+                format!("git commit --squash={target}")
+            } else {
+                "git commit".to_string()
+            };
+            let op_snapshot =
+                Self::record_op_snapshot(repo_path, &snapshot_cmd, None, None, &OpAsk::default())?;
+            let output = match Self::commit_inner(
                 &repo,
                 &effective_message,
                 amend,
@@ -3192,7 +3204,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 fixup_target,
                 squash_target,
                 options,
-            )?;
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    Self::cleanup_unused_op_snapshot(&repo, &op_snapshot);
+                    return Err(err);
+                }
+            };
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -3365,8 +3383,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let (output, commit_sha) = {
             let _wt_lock = worktree_mutation_lock(&repo);
             let _guard = _wt_lock.lock()?;
-            let output =
-                Self::quick_commit_inner(&repo, &effective_message, secrets, no_verify, options)?;
+            let output = Self::quick_commit_inner(
+                &repo,
+                repo_path,
+                &effective_message,
+                secrets,
+                no_verify,
+                options,
+            )?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -3382,6 +3406,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     fn quick_commit_inner(
         repo: &Path,
+        repo_path: &str,
         message: &str,
         secrets: SecretPolicy,
         no_verify: bool,
@@ -3392,9 +3417,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !unmerged.trim().is_empty() {
             return Err("Resolve merge conflicts before committing.".into());
         }
-        git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
-        guard_staged_secrets(repo, &[], Some(message), secrets)?;
-        Self::commit_inner(repo, message, false, no_verify, None, None, options)
+        let op_snapshot = Self::record_op_snapshot(
+            repo_path,
+            "git commit (quick)",
+            None,
+            None,
+            &OpAsk::default(),
+        )?;
+        let run = (|| -> Result<String, CommandError> {
+            git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
+            guard_staged_secrets(repo, &[], Some(message), secrets)?;
+            Self::commit_inner(repo, message, false, no_verify, None, None, options)
+        })();
+        if run.is_err() {
+            Self::cleanup_unused_op_snapshot(repo, &op_snapshot);
+        }
+        run
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -4350,7 +4388,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .trim()
             .to_string();
         validate_oid(&tip)?;
-        let said = git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        let op_snapshot = Self::record_op_snapshot_under_repo_lock(
+            &repo,
+            repo_path,
+            &format!(
+                "git branch {} {branch_name}",
+                if force { "-D" } else { "-d" }
+            ),
+        )?;
+        let said = match git_text(&repo, &Self::argv_refs(&argv)[1..]) {
+            Ok(said) => said,
+            Err(err) => {
+                Self::cleanup_unused_op_snapshot(&repo, &op_snapshot);
+                return Err(err);
+            }
+        };
         // A commit made between that read and the deletion went with the ref.
         let deleted = deleted_branch_tip(&repo, &said);
         let confirmed = deleted.is_some();
@@ -4773,6 +4825,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
         let todo = rebase_todo(&repo, steps, &resolved_step_oids, &stacked_branches)?;
         let todo_file = RebaseTodoFile::write(&repo, &todo)?;
+        let op_snapshot = Self::record_op_snapshot(
+            repo_path,
+            &format!("git rebase {onto_commit}"),
+            None,
+            None,
+            &OpAsk::default(),
+        )?;
         let argv = Self::rebase_argv(onto_commit, !stacked_branches.is_empty());
         let ran = git_rebase_with_todo(&repo, &argv[1..], &todo_file.path);
 
@@ -4796,7 +4855,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 operation: None,
                 detail: None,
             }),
-            (None, Err(error)) => Err(error),
+            (None, Err(error)) => {
+                Self::cleanup_unused_op_snapshot(&repo, &op_snapshot);
+                Err(error)
+            }
         }
     }
 
@@ -6015,20 +6077,25 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock.lock()?;
         if mode == MergeMode::Squash {
-            return Self::squash_merge_locked(&repo, branch_name, gate)
-                .map(|committed| {
-                    if committed {
-                        return format!("Squashed {branch_name} into one commit");
-                    }
-                    // Git keeps an autostash for a commit that will not come.
-                    let nothing = format!("Nothing to squash: {branch_name} is already merged");
-                    match crate::engine::stash::autostash_note(&repo) {
-                        Some(note) => format!("{note}\n\n{nothing}"),
-                        None => nothing,
-                    }
-                })
-                .map_err(SquashFailure::into_error)
-                .map_err(|e| crate::engine::stash::keep_autostash(&repo, e));
+            return Self::squash_merge_locked_with_snapshot(
+                &repo,
+                Some(repo_path),
+                branch_name,
+                gate,
+            )
+            .map(|committed| {
+                if committed {
+                    return format!("Squashed {branch_name} into one commit");
+                }
+                // Git keeps an autostash for a commit that will not come.
+                let nothing = format!("Nothing to squash: {branch_name} is already merged");
+                match crate::engine::stash::autostash_note(&repo) {
+                    Some(note) => format!("{note}\n\n{nothing}"),
+                    None => nothing,
+                }
+            })
+            .map_err(SquashFailure::into_error)
+            .map_err(|e| crate::engine::stash::keep_autostash(&repo, e));
         }
         // Only a fast-forward-only merge is guaranteed to write no commit.
         if mode != MergeMode::FfOnly {
@@ -6037,7 +6104,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::refuse_autostash_loss(&repo, Autostash::Merge, "Nothing was merged")?;
         let argv = Self::merge_argv(branch_name, mode);
         gate(&GateArgv::plain_args(&argv))?;
-        git_text(&repo, &argv).map_err(|e| crate::engine::stash::keep_autostash(&repo, e))
+        let op_snapshot = Self::record_op_snapshot_under_repo_lock(
+            &repo,
+            repo_path,
+            &format!("git merge {branch_name}"),
+        )?;
+        git_text(&repo, &argv).map_err(|e| {
+            if !matches!(
+                crate::engine::repo_op::detect_kind(&repo),
+                Ok(Some(OperationKind::Merge))
+            ) {
+                Self::cleanup_unused_op_snapshot(&repo, &op_snapshot);
+            }
+            crate::engine::stash::keep_autostash(&repo, e)
+        })
     }
 
     /// Squash-merges `branch` into the checkout at `repo` and commits it.
@@ -6049,6 +6129,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch: &str,
         gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<bool, SquashFailure> {
+        Self::squash_merge_locked_with_snapshot(repo, None, branch, gate)
+    }
+
+    fn squash_merge_locked_with_snapshot(
+        repo: &Path,
+        snapshot_repo_path: Option<&str>,
+        branch: &str,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<bool, SquashFailure> {
         // Checked first: once the merge has staged the squash, a missing
         // identity would leave it stranded in the index.
         Self::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
@@ -6056,7 +6145,29 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .map_err(SquashFailure::Merge)?;
         let merge = Self::merge_argv(branch, MergeMode::Squash);
         gate(&GateArgv::plain_args(&merge)).map_err(SquashFailure::Merge)?;
-        git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
+        let op_snapshot = if let Some(repo_path) = snapshot_repo_path {
+            Some(
+                Self::record_op_snapshot_under_repo_lock(
+                    repo,
+                    repo_path,
+                    &format!("git merge --squash {branch}"),
+                )
+                .map_err(SquashFailure::Merge)?,
+            )
+        } else {
+            None
+        };
+        if let Err(err) = git_text(repo, &merge) {
+            if let Some(ref snap) = op_snapshot {
+                if !matches!(
+                    crate::engine::repo_op::detect_kind(repo),
+                    Ok(Some(OperationKind::Merge))
+                ) {
+                    Self::cleanup_unused_op_snapshot(repo, snap);
+                }
+            }
+            return Err(SquashFailure::Conflict(err));
+        }
         let staged_note = |e: CommandError| {
             SquashFailure::Commit(e.wrap(|e| {
                 format!(
@@ -6820,7 +6931,37 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let (Some(parent), [commit]) = (mainline, commits) {
             Self::validate_mainline(&repo, commit, parent)?;
         }
-        git_text(&repo, &Self::argv_refs(&argv)[1..])
+        let op_snapshot = if subcommand == "cherry-pick" {
+            let summary_target = if commits.len() == 1 {
+                commits[0].clone()
+            } else {
+                format!("{} commits", commits.len())
+            };
+            Some(Self::record_op_snapshot(
+                repo_path,
+                &format!("git cherry-pick {summary_target}"),
+                None,
+                None,
+                &OpAsk::default(),
+            )?)
+        } else {
+            None
+        };
+        match git_text(&repo, &Self::argv_refs(&argv)[1..]) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                if let Some(ref snap) = op_snapshot {
+                    if crate::engine::repo_op::detect_kind(&repo)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        Self::cleanup_unused_op_snapshot(&repo, snap);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// The line that starts a bisect, with the program name first. Shared by
@@ -6869,7 +7010,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // ending it; the user wants abort, and the banner offers it.
         Self::refuse_if_parked(&repo, "reset")?;
         let argv = Self::reset_argv(mode, target);
-        git_text(&repo, &argv[1..])
+        let op_snapshot = Self::record_op_snapshot(
+            repo_path,
+            &format!("git reset {} {target}", mode.flag()),
+            None,
+            None,
+            &OpAsk::default(),
+        )?;
+        match git_text(&repo, &argv[1..]) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                Self::cleanup_unused_op_snapshot(&repo, &op_snapshot);
+                Err(err)
+            }
+        }
     }
 
     pub fn clone_repo(url: &str, target_dir: &str) -> Result<String, CommandError> {
@@ -8956,6 +9110,25 @@ pub struct OpUndoOutcome {
     pub head_after: Option<String>,
     /// The branches that stay as they are, each with the reason.
     pub kept: Vec<String>,
+    /// Sequence number of the pre-undo snapshot recorded immediately before
+    /// restoring `seq`, allowing this undo itself to be undone as Redo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_undo_seq: Option<u64>,
+}
+
+/// Summary of the latest undoable operation snapshot for global Undo / Redo UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatestOpSnapshot {
+    pub seq: u64,
+    pub op_ref: String,
+    pub created_at: i64,
+    pub command: String,
+    pub label: String,
+    pub is_redo: bool,
+    pub head_ref: Option<String>,
+    pub head_oid: Option<String>,
+    pub has_stash: bool,
+    pub expected_refs: Vec<OpUndoExpectation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -10173,13 +10346,73 @@ impl GitWriter {
         if deadline_passed() {
             return Err(OP_DEADLINE_PASSED.into());
         }
+        Self::record_op_snapshot_locked(
+            &repo,
+            repo_path,
+            command,
+            session_id,
+            task_id,
+            now_ms,
+            max_ops,
+            expiry_secs,
+            ask,
+        )
+    }
 
-        let head_ref = read_head_symbolic_ref(&repo)?;
-        let head_oid = read_head_oid(&repo)?;
-        let live_refs = read_heads_and_tags(&repo)?;
+    /// Records a pre-operation snapshot under default retention while the
+    /// caller already holds `repo_mutation_lock` (never re-acquires or
+    /// releases the lock, preserving canonical lock ordering).
+    pub(crate) fn record_op_snapshot_under_repo_lock(
+        repo: &Path,
+        repo_path: &str,
+        command: &str,
+    ) -> Result<OpSnapshotSummary, CommandError> {
+        Self::record_op_snapshot_locked(
+            repo,
+            repo_path,
+            command,
+            None,
+            None,
+            crate::ledger::ids::now_millis(),
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+            &OpAsk::default(),
+        )
+    }
+
+    /// Removes a newly created op snapshot ref if the guarded operation failed
+    /// before mutating Git state. Best-effort CAS delete.
+    pub(crate) fn cleanup_unused_op_snapshot(repo: &Path, snapshot: &OpSnapshotSummary) {
+        let _ = git_captured(
+            repo,
+            &["update-ref", "-d", &snapshot.op_ref, &snapshot.snapshot_oid],
+        );
+    }
+
+    /// Internal snapshot implementation. Caller MUST hold `repo_mutation_lock(repo)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_op_snapshot_locked(
+        repo: &Path,
+        repo_path: &str,
+        command: &str,
+        session_id: Option<&str>,
+        task_id: Option<&str>,
+        now_ms: u64,
+        max_ops: usize,
+        expiry_secs: u64,
+        ask: &OpAsk<'_>,
+    ) -> Result<OpSnapshotSummary, CommandError> {
+        let deadline_passed = || ask.deadline.is_some_and(|deadline| deadline.has_passed());
+        if command.trim().is_empty() {
+            return Err("Operation command must not be empty".into());
+        }
+
+        let head_ref = read_head_symbolic_ref(repo)?;
+        let head_oid = read_head_oid(repo)?;
+        let live_refs = read_heads_and_tags(repo)?;
         let made = match ask.stash {
             Some(oid) => Ok(Some(oid.to_string())),
-            None => crate::engine::stash::stash_create_in(&repo),
+            None => crate::engine::stash::stash_create_in(repo),
         };
         let stash_oid = match made {
             Ok(oid) => oid,
@@ -10195,17 +10428,17 @@ impl GitWriter {
                 }
             }
         };
-        let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
-        let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
+        let tree_oid = resolve_snapshot_tree_oid(repo, head_oid.as_deref())?;
+        let absent_oid = repo_absent_oid(repo, head_oid.as_deref(), &live_refs)?;
 
-        let existing_tips = list_op_ref_tips(&repo)?;
+        let existing_tips = list_op_ref_tips(repo)?;
         let mut next_seq = existing_tips
             .last()
             .map(|(seq, _, _)| seq.saturating_add(1))
             .unwrap_or(1);
         #[cfg(test)]
         if let Some(oid) = head_oid.as_deref() {
-            plant_racing_op_refs(&repo, oid);
+            plant_racing_op_refs(repo, oid);
         }
         let created_at = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
         let redacted_command = crate::ledger::redact::text(command);
@@ -10251,7 +10484,7 @@ impl GitWriter {
                 pin_args.push("-F".into());
                 pin_args.push("-".into());
                 let pin_arg_refs: Vec<&str> = pin_args.iter().map(String::as_str).collect();
-                let pin_run = git_captured_with_stdin(&repo, &pin_arg_refs, PIN_COMMIT_MESSAGE)?;
+                let pin_run = git_captured_with_stdin(repo, &pin_arg_refs, PIN_COMMIT_MESSAGE)?;
                 if !pin_run.success {
                     return Err(format!(
                         "Failed to write op snapshot gc-pin commit object: {}",
@@ -10300,7 +10533,7 @@ impl GitWriter {
             args.push("-F".into());
             args.push("-".into());
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let commit_run = git_captured_with_stdin(&repo, &arg_refs, &payload_bytes)?;
+            let commit_run = git_captured_with_stdin(repo, &arg_refs, &payload_bytes)?;
             if !commit_run.success {
                 return Err(format!(
                     "Failed to write op snapshot commit object: {}",
@@ -10324,7 +10557,7 @@ impl GitWriter {
             // overwrites a ref that appeared after the tips were listed (another
             // process, or a ref the listing could not see). On that collision the
             // next id is tried, bounded, with the payload rebuilt for the new seq.
-            let ref_run = git_captured(&repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
+            let ref_run = git_captured(repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
             if ref_run.success {
                 break (op_ref, snapshot_oid);
             }
@@ -10333,7 +10566,7 @@ impl GitWriter {
                 return Err(format!("Failed to record snapshot ref {op_ref}: {stderr}").into());
             }
             log::warn!("op snapshot ref {op_ref} already exists; retrying with the next id");
-            let listed_next = list_op_ref_tips(&repo)?
+            let listed_next = list_op_ref_tips(repo)?
                 .last()
                 .map(|(seq, _, _)| seq.saturating_add(1))
                 .unwrap_or(1);
@@ -10346,7 +10579,7 @@ impl GitWriter {
         // does next: a failed prune is reported on the snapshot's own ledger
         // row, never as a failed snapshot.
         let prune_error =
-            match prune_op_snapshots_locked(&repo, created_at, max_ops, expiry_secs, keep) {
+            match prune_op_snapshots_locked(repo, created_at, max_ops, expiry_secs, keep) {
                 Ok(_) => None,
                 Err(err) => {
                     log::warn!(
@@ -10489,6 +10722,114 @@ impl GitWriter {
             expected_refs,
             confirm_dirty: false,
         })
+    }
+
+    /// Formats a snapshot's stored `command` into a concise human-readable
+    /// label for menus, palette entries, and Undo/Redo toasts.
+    pub fn format_op_snapshot_label(command: &str) -> String {
+        let base = command
+            .strip_prefix("undo: ")
+            .or_else(|| command.strip_prefix("redo: "))
+            .unwrap_or(command)
+            .trim();
+        if base == "git commit (quick)" {
+            return "Quick Commit".to_string();
+        }
+        if base == "git commit --amend" {
+            return "Amend Commit".to_string();
+        }
+        if base.starts_with("git commit --fixup") {
+            return "Fixup Commit".to_string();
+        }
+        if base.starts_with("git commit --squash") {
+            return "Squash Commit".to_string();
+        }
+        if base == "git commit" || base.starts_with("git commit ") {
+            return "Commit".to_string();
+        }
+        if let Some(branch) = base.strip_prefix("git merge --squash ") {
+            return format!("Squash Merge '{}'", branch.trim());
+        }
+        if let Some(branch) = base.strip_prefix("git merge ") {
+            return format!("Merge '{}'", branch.trim());
+        }
+        if let Some(rest) = base.strip_prefix("git reset ") {
+            let mode = rest.split_whitespace().next().unwrap_or_default();
+            if mode.starts_with("--") {
+                return format!("Reset {mode}");
+            }
+            return "Reset".to_string();
+        }
+        if base.starts_with("git rebase") {
+            return "Rebase".to_string();
+        }
+        if base.starts_with("git cherry-pick") {
+            return "Cherry-Pick".to_string();
+        }
+        if let Some(branch) = base
+            .strip_prefix("git branch -D ")
+            .or_else(|| base.strip_prefix("git branch -d "))
+        {
+            return format!("Delete Branch '{}'", branch.trim());
+        }
+        if base.starts_with("git branch -f ") {
+            return "Force-Move Branch".to_string();
+        }
+        if base.starts_with("git switch --orphan ") {
+            return "Create Orphan Branch".to_string();
+        }
+        if base.starts_with("waylode restack") {
+            return "Restack".to_string();
+        }
+        if base.starts_with("bulk-resolve-conflicts") {
+            return "Bulk Resolve Conflicts".to_string();
+        }
+        if base == "turn_checkpoint.restore" {
+            return "Restore Checkpoint".to_string();
+        }
+        let clipped: String = base.chars().take(48).collect();
+        if clipped.is_empty() {
+            "Git Operation".to_string()
+        } else {
+            clipped
+        }
+    }
+
+    /// Returns the newest undoable operation snapshot summary with current
+    /// live ref expectations, or `None` when no snapshot exists.
+    pub fn latest_op_snapshot(repo_path: &str) -> Result<Option<LatestOpSnapshot>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let tips = list_op_ref_tips(&repo)?;
+        let Some((seq, op_ref, snapshot_oid)) = tips.into_iter().last() else {
+            return Ok(None);
+        };
+        let payload = read_op_payload(&repo, seq, &op_ref, &snapshot_oid)?;
+        let live_refs: HashMap<String, String> = read_heads_and_tags(&repo)?
+            .into_iter()
+            .map(|r| (r.refname, r.oid))
+            .collect();
+        let expected_refs = payload
+            .refs
+            .into_iter()
+            .map(|r| OpUndoExpectation {
+                expected_oid: live_refs.get(&r.refname).cloned(),
+                refname: r.refname,
+            })
+            .collect();
+        let is_redo = payload.command.starts_with("undo: ");
+        let label = Self::format_op_snapshot_label(&payload.command);
+        Ok(Some(LatestOpSnapshot {
+            seq,
+            op_ref,
+            created_at: payload.created_at,
+            command: payload.command,
+            label,
+            is_redo,
+            head_ref: payload.head_ref,
+            head_oid: payload.head_oid,
+            has_stash: payload.stash_oid.is_some(),
+            expected_refs,
+        }))
     }
 
     /// Cross-platform core of [`Self::serve_op_record`]. Records an app-side

@@ -94,6 +94,8 @@ export interface NativeMenuHandlers {
   stashPop: () => void;
   rebase: () => void;
   quickCommit: () => void;
+  undoOp: () => void;
+  redoOp: () => void;
   palette: () => void;
   focusFilter: () => void;
   openRecent: (path: string) => void;
@@ -247,6 +249,12 @@ export function dispatchNativeMenu(
       return true;
     case "quick-commit":
       handlers.quickCommit();
+      return true;
+    case "undo-op":
+      handlers.undoOp();
+      return true;
+    case "redo-op":
+      handlers.redoOp();
       return true;
     case "fleet":
       handlers.fleet();
