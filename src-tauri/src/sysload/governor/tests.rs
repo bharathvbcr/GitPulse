@@ -1512,3 +1512,39 @@ fn a_process_without_a_governor_reports_the_published_verdict() {
     let verdict = report_beside(&fresh, Some(&severe)).verdict;
     assert_eq!(verdict.reason, Reason::Healthy);
 }
+
+#[test]
+fn admit_refuses_launches_above_configured_live_session_cap() {
+    let serial = crate::test_support::env::env_serial();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo_str = repo_dir.path().to_string_lossy().into_owned();
+    let tools_json = cfg_dir.path().join("tools.json");
+    std::fs::write(
+        &tools_json,
+        r#"{"version":1,"host_load_sessions":{"warn_at":2,"refuse_at":4,"elevated_refuse_above":2}}"#,
+    )
+    .unwrap();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+        .invalidating(crate::tool_config::invalidate_cache);
+
+    let _pressure = inject(input(Level::Normal));
+
+    // At the configured cap (4 live sessions), the real admit() call refuses.
+    {
+        let _sessions = override_session_reader(|| SessionReading::Count(4));
+        let err = admit(Site::PtySpawn, &repo_str)
+            .expect_err("admit must refuse when live sessions reach refuse_at");
+        assert!(
+            err.verdict.message.contains("4 live agent sessions"),
+            "refusal should name the live session count: {}",
+            err.verdict.message
+        );
+    }
+
+    // Once the override drops, the test default (0 sessions) admits again.
+    let admitted = admit(Site::PtySpawn, &repo_str)
+        .expect("admit must succeed once live sessions drop back to default 0");
+    assert!(admitted.warning.is_none(), "{admitted:?}");
+}

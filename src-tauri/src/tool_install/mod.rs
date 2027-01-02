@@ -4065,6 +4065,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn helper_tool_status_checks_stay_off_the_network() {
+        let _serial = network_serial();
+        let before = release::network_probes();
+
+        let _ = status_all();
+        assert_eq!(
+            release::network_probes(),
+            before,
+            "status_all() must not trigger any network probe"
+        );
+
+        let _ = components::suite_status();
+        assert_eq!(
+            release::network_probes(),
+            before,
+            "components::suite_status() must not trigger any network probe"
+        );
+
+        let _ = runtime_catalog::preflight();
+        assert_eq!(
+            release::network_probes(),
+            before,
+            "runtime_catalog::preflight() must not trigger any network probe"
+        );
+    }
+
     /// Serializes the tests that care about the process-wide network probe
     /// count: those that assert it does not move, and the one that moves it.
     ///

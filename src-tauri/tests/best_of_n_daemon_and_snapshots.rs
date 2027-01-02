@@ -432,6 +432,68 @@ fn daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable() {
     server.join().expect("server thread exited cleanly");
 }
 
+#[cfg(unix)]
+#[test]
+fn daemon_unix_socket_refuses_mismatched_and_unreadable_peer_uid() {
+    let (_dir, root, _root_str) = init_trusted_repo();
+    let sock_dir = tempfile::tempdir().expect("socket tempdir");
+    let sock_path = sock_dir.path().join("wayloded-peer-uid.sock");
+    let server_sock = sock_path.clone();
+    let server_cfg = DaemonConfig::new(Some(root));
+
+    let call_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_idx_server = std::sync::Arc::clone(&call_idx);
+    let server = std::thread::spawn(move || {
+        waylode_lib::daemon::serve_unix_socket_with_peer_uid(
+            &server_sock,
+            server_cfg,
+            move |stream| {
+                let real_uid = waylode_lib::local_socket::peer_uid(stream);
+                match call_idx_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    // 1st peer: mismatched user identity.
+                    0 => real_uid.map(|uid| uid.wrapping_add(1)),
+                    // 2nd peer: unreadable credentials.
+                    1 => None,
+                    // Subsequent peers: real verified credentials.
+                    _ => real_uid,
+                }
+            },
+        )
+        .expect("serve_unix_socket_with_peer_uid");
+    });
+
+    for _ in 0..80 {
+        if sock_path.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(sock_path.exists(), "daemon socket was not created");
+
+    // 1. Mismatched peer UID must be refused without serving an RPC response.
+    let mismatched = call_daemon_rpc("daemon.ping", serde_json::json!({}), Some(&sock_path));
+    assert!(
+        mismatched.is_err(),
+        "daemon must refuse peer with mismatched UID, got: {mismatched:?}"
+    );
+
+    // 2. Unreadable peer credentials (None) must also be refused.
+    let unreadable = call_daemon_rpc("daemon.ping", serde_json::json!({}), Some(&sock_path));
+    assert!(
+        unreadable.is_err(),
+        "daemon must refuse peer with unreadable credentials, got: {unreadable:?}"
+    );
+
+    // 3. A matching peer UID still succeeds on the live daemon socket.
+    let ping = call_daemon_rpc("daemon.ping", serde_json::json!({}), Some(&sock_path))
+        .expect("matching peer UID should succeed after refusals");
+    assert_eq!(ping["ok"], true);
+
+    let _ = call_daemon_rpc("daemon.shutdown", serde_json::json!({}), Some(&sock_path));
+    let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+    server.join().expect("server thread exited cleanly");
+}
+
 #[cfg(feature = "research-patch-fusion")]
 #[test]
 fn evaluate_race_fusion_synthesizes_ephemeral_trees_for_dirty_candidates_with_zero_main_odb_writes()

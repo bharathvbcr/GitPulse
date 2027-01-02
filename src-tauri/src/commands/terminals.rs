@@ -14,6 +14,69 @@ use crate::ipc_error::CommandError;
 // harness::guard_command. See `terminal/mod.rs` for the full story.
 // ---------------------------------------------------------------------------
 
+/// The collision hook and the arguments a terminal a person opens is started
+/// with.
+#[allow(clippy::too_many_arguments)]
+fn prepare_human_terminal_launch(
+    program: Option<&str>,
+    gated_as: Option<&str>,
+    permission_mode: Option<&str>,
+    acknowledged: bool,
+    purpose: Option<crate::tool_config::LaunchPurpose>,
+    checkout_for_resume: &std::path::Path,
+    resume_session_id: Option<&str>,
+    session_id: Option<&str>,
+    is_fork: bool,
+    args: Option<Vec<String>>,
+    is_custom: bool,
+) -> (
+    crate::workbench::claude_hook::HookInjection,
+    Result<Option<Vec<String>>, String>,
+) {
+    // Expanded here, at the boundary, rather than in the caller: the flags
+    // for a mode and for resuming/starting a conversation are the
+    // workbench's single table (`terminal_command::interactive_args`) and
+    // the frontend never carries raw session/resume flags (`S2-07`).
+    //
+    // On the blocking pool with the spawn, not before it: the settings
+    // file is read and the hook binary is looked for on disk, and an
+    // `async fn` doing either parks a Tauri async-runtime worker.
+    let defaults = crate::tool_config::agent_defaults();
+    let sources = defaults.claude_setting_sources_arg();
+    let collision_hook = match gated_as {
+        Some(provider) => crate::workbench::claude_hook::for_collision_guard(provider.trim()),
+        None => crate::workbench::claude_hook::HookInjection::NotApplicable,
+    };
+    let hook = match program {
+        Some(provider) => {
+            crate::workbench::claude_hook::launch_from(provider.trim(), &collision_hook)
+        }
+        None => crate::workbench::claude_hook::HookInjection::NotApplicable,
+    };
+    // A saved launcher runs with exactly the arguments the person confirmed.
+    let built = if is_custom {
+        Ok(args)
+    } else {
+        crate::workbench::terminal_command::interactive_args(
+            program,
+            permission_mode,
+            acknowledged,
+            &crate::workbench::terminal_command::LaunchOptions {
+                notify: crate::tool_config::session_alerts().configure_agents,
+                setting_sources: sources.as_deref(),
+                model: program.and_then(|launcher| defaults.model_for_launch(launcher, purpose)),
+                hook: hook.binary(),
+            },
+            checkout_for_resume,
+            resume_session_id,
+            session_id,
+            is_fork,
+            args,
+        )
+    };
+    (collision_hook, built)
+}
+
 /// Spawns an interactive shell in the open repository inside a real PTY.
 /// Output streams back on `on_output`, a channel of raw bytes that belongs to
 /// this session alone and is open before the shell starts, so its first prompt
@@ -94,26 +157,6 @@ pub async fn cmd_terminal_spawn(
                 .map(|stem| stem.to_string_lossy().into_owned()),
             None => program.clone(),
         };
-        // Expanded here, at the boundary, rather than in the caller: the flags
-        // for a mode and for resuming/starting a conversation are the
-        // workbench's single table (`terminal_command::interactive_args`) and
-        // the frontend never carries raw session/resume flags (`S2-07`).
-        //
-        // On the blocking pool with the spawn, not before it: the settings
-        // file is read and the hook binary is looked for on disk, and an
-        // `async fn` doing either parks a Tauri async-runtime worker.
-        let defaults = crate::tool_config::agent_defaults();
-        let sources = defaults.claude_setting_sources_arg();
-        let collision_hook = match gated_as.as_deref() {
-            Some(provider) => crate::workbench::claude_hook::for_collision_guard(provider.trim()),
-            None => crate::workbench::claude_hook::HookInjection::NotApplicable,
-        };
-        let hook = match program.as_deref() {
-            Some(provider) => {
-                crate::workbench::claude_hook::launch_from(provider.trim(), &collision_hook)
-            }
-            None => crate::workbench::claude_hook::HookInjection::NotApplicable,
-        };
         let checkout_for_resume = {
             let base = std::path::PathBuf::from(&repo_path);
             match start_dir
@@ -148,6 +191,20 @@ pub async fn cmd_terminal_spawn(
                 return Err(error);
             }
         };
+        let is_fork = resume.as_ref().is_some_and(|r| r.fork);
+        let (collision_hook, built) = prepare_human_terminal_launch(
+            program.as_deref(),
+            gated_as.as_deref(),
+            permission_mode.as_deref(),
+            acknowledged.unwrap_or(false),
+            purpose,
+            &checkout_for_resume,
+            resume.as_ref().map(|r| r.session_id.as_str()),
+            session_id.as_deref(),
+            is_fork,
+            args,
+            custom.is_some(),
+        );
         let env = if let (Some(provider), Some(ref trusted)) = (gated_as.as_deref(), trusted_repo) {
             let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
                 provider.trim(),
@@ -157,30 +214,6 @@ pub async fn cmd_terminal_spawn(
             crate::workbench::terminal_command::merge_env_overrides(env, collision_env)
         } else {
             env
-        };
-        let is_fork = resume.as_ref().is_some_and(|r| r.fork);
-        // A saved launcher runs with exactly the arguments the person confirmed.
-        let built = if custom.is_some() {
-            Ok(args)
-        } else {
-            crate::workbench::terminal_command::interactive_args(
-                program.as_deref(),
-                permission_mode.as_deref(),
-                acknowledged.unwrap_or(false),
-                &crate::workbench::terminal_command::LaunchOptions {
-                    notify: crate::tool_config::session_alerts().configure_agents,
-                    setting_sources: sources.as_deref(),
-                    model: program
-                        .as_deref()
-                        .and_then(|launcher| defaults.model_for_launch(launcher, purpose)),
-                    hook: hook.binary(),
-                },
-                &checkout_for_resume,
-                resume.as_ref().map(|r| r.session_id.as_str()),
-                session_id.as_deref(),
-                is_fork,
-                args,
-            )
         };
         let args = match built {
             Ok(built) => built,
@@ -1365,6 +1398,46 @@ mod preflight_tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn human_terminal_open_injects_collision_guard_into_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("waylode-hook");
+        crate::test_support::write_hook_stand_in(&hook);
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &hook);
+
+        let (_collision_hook, built) = super::prepare_human_terminal_launch(
+            Some("claude"),
+            Some("claude"),
+            None,
+            false,
+            None,
+            dir.path(),
+            None,
+            None,
+            false,
+            None,
+            false,
+        );
+        let args = built
+            .expect("interactive_args for human claude terminal")
+            .unwrap_or_default();
+        let settings_idx = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("human claude terminal must receive --settings");
+        let object: serde_json::Value =
+            serde_json::from_str(&args[settings_idx + 1]).expect("--settings payload is JSON");
+        let gates = object["hooks"]["PreToolUse"].to_string();
+        assert!(
+            gates.contains("collision-guard") && gates.contains(hook.to_str().unwrap()),
+            "human terminal launch must inject collision-guard hook: {object}"
+        );
     }
 }
 
