@@ -61,6 +61,8 @@ export interface MaviSummary {
   readonly limit_resets_at_ms?: number;
   /** The turn it will send itself after that. */
   readonly resume?: MaviResume;
+  /** True when pre-execution command gating could not be attached (e.g., SSH or failed shim injection). */
+  readonly commands_unchecked?: boolean;
 }
 
 /** `MaviResume` in usage_limit.rs. */

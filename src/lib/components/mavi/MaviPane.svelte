@@ -44,6 +44,7 @@
   import X from "@lucide/svelte/icons/x";
   import { bringBackToMavi, canContinueInTerminal, canContinueWithAgent, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
+  import { maviGatePostureBadge } from "../../terminal/dockAgents";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -550,6 +551,7 @@
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
+  let maviGateBadge = $derived(maviGatePostureBadge(summary));
   let replayError = $derived(record ? (maviStore.replayErrors[record.key] ?? null) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
@@ -789,6 +791,9 @@
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
                 {STATUS_LABEL[status]}
               </span>
+            {/if}
+            {#if maviGateBadge}
+              <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={maviGateBadge.title} data-testid="mavi-thread-no-gate">{maviGateBadge.label}</span>
             {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">

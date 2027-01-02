@@ -143,6 +143,12 @@ export interface AgentDefaults {
    * Waylode's command check runs (in Cursor once its setting is on).
    */
   command_deny_rules?: string[];
+  /**
+   * When true, `waylode-hook command-gate` and Mavi's approval gate fail
+   * closed on unreadable commands, missing command/cwd, and timeouts.
+   * Defaults to false.
+   */
+  command_gate_fail_closed?: boolean;
 }
 
 /** Which stored model map a choice lives in: the main one, or the commit launch's. */
@@ -406,6 +412,9 @@ export function sanitizeAgentDefaults(
   if (sources) sanitized.claude_setting_sources = sources;
   const denyRules = canonicalCommandDenyRules(raw.command_deny_rules);
   if (denyRules) sanitized.command_deny_rules = denyRules;
+  if (typeof raw.command_gate_fail_closed === "boolean") {
+    sanitized.command_gate_fail_closed = raw.command_gate_fail_closed;
+  }
   for (const slot of ["models", "commit_models"] as const) {
     const stored = raw[slot];
     if (!stored || typeof stored !== "object" || Array.isArray(stored)) continue;

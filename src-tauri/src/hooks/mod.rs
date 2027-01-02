@@ -72,6 +72,7 @@ pub mod lease_shim;
 pub mod lease_wrapper;
 pub mod permission_bridge;
 pub mod pre_push;
+pub mod shell_gate;
 
 /// Whether `program args` is a build that takes a build slot: the one reading
 /// of the heavy table (`heavy_commands::leased`) the lease wrapper acts on and
@@ -3376,14 +3377,27 @@ impl Judged {
 fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     let verdict = &judged.verdict;
     let noun = what.noun();
+    let fail_closed = what == Judged::Command && crate::tool_config::command_gate_fail_closed();
     // Ahead of the refusal: a block that only says "I could not read this line"
     // is not judgement, and in an unbound checkout it is not this hook's to
-    // enforce. It is not rendered as an approval either — no decision is taken,
-    // so the host's own permission rules run, and the note says the gate did
-    // not judge it. `ask` was considered and refused: in a `claude -p` run,
-    // which is how GitPulse launches agents, the host turns `ask` into a deny,
-    // so it would have softened nothing where it matters most.
+    // enforce — unless strict fail-closed mode is enabled in `tools.json`.
     if !judged.bound && verdict.is_unreadable_construct() {
+        if fail_closed {
+            let reason = format!(
+                "GitPulse could not judge this command [{}] and command_gate_fail_closed is \
+                 enabled: {}.",
+                verdict.rule,
+                clause(&verdict.reason)
+            );
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    reason.clone(),
+                )),
+                system_message: Some(reason),
+            };
+        }
         let note = format!(
             "GitPulse could not judge this command [{}]: {}. It was left to your own \
              permission rules.",
@@ -3420,6 +3434,20 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     }
 
     if verdict.gate_failed() {
+        if fail_closed {
+            let reason = format!(
+                "{}\nBlocked because command_gate_fail_closed is enabled.",
+                verdict.gate_failure()
+            );
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    reason.clone(),
+                )),
+                system_message: Some(reason),
+            };
+        }
         return HookOutput::notice(format!(
             "{}\nThis {noun} ran UNGATED.",
             verdict.gate_failure()
@@ -3429,6 +3457,20 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     match verdict.status {
         // Reached only when `gate_failed` said "not_installed": no harness on
         // this machine, which is documented, permanent, and still not a pass.
+        PolicyStatus::Unchecked if fail_closed => {
+            let reason = format!(
+                "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
+                 Blocked because command_gate_fail_closed is enabled."
+            );
+            HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    reason.clone(),
+                )),
+                system_message: Some(reason),
+            }
+        }
         PolicyStatus::Unchecked => HookOutput::notice(format!(
             "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
              It ran UNGATED."
@@ -3660,6 +3702,12 @@ fn judge_command_for_approval_with(
         judged
     });
     if let Some(why) = failed {
+        if crate::tool_config::command_gate_fail_closed() {
+            return ApprovalVerdict::Refused(format!(
+                "Manvi could not check this command (command_gate_fail_closed is enabled): {}",
+                or_unknown(&why)
+            ));
+        }
         let note = HookOutput::notice(format!(
             "Manvi could not check this command: {}",
             or_unknown(&why)
@@ -3720,13 +3768,23 @@ fn command_gate_call_with(
     command_gate_call_with_steward(input, run, gather, || None)
 }
 
+/// Evaluates a shell command for `waylode-shell-gate` using the exact same
+/// `command_gate_call_with_steward` pipeline as `waylode-hook command-gate`.
+pub(crate) fn command_gate_call_for_shell_gate(input: &HookInput) -> HookOutput {
+    command_gate_call(input, |job| {
+        gate_wait(&input.command, within_budget_typed(BUDGET, job))
+    })
+}
+
 fn command_gate_call_with_steward(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
     gather: impl FnOnce() -> load_gate::Gathered,
     unclassified_steward: impl FnOnce() -> Option<crate::harness::steward::ActiveThrottleRecord>,
 ) -> HookOutput {
-    let guard = under_bypass(input, signal_guard::run(input));
+    // Safety guards (`signal_guard`, user deny rules, `report_guard`) enforce
+    // ahead of `under_bypass` so `bypassPermissions` cannot silently waive them.
+    let guard = signal_guard::run(input);
     if signal_guard::refuses(&guard) {
         return guard;
     }
@@ -3737,7 +3795,7 @@ fn command_gate_call_with_steward(
     if signal_guard::refuses(&user_deny) {
         return user_deny;
     }
-    let report = under_bypass(input, report_guard(&input.command));
+    let report = report_guard(&input.command);
     if signal_guard::refuses(&report) {
         return report;
     }
@@ -5675,7 +5733,12 @@ fn command_gate_with(
             system_message: None,
         };
     }
-    let output = under_bypass(input, command_gate_decided(input, run));
+    let decided = command_gate_decided(input, run);
+    let output = if crate::tool_config::command_gate_fail_closed() {
+        decided
+    } else {
+        under_bypass(input, decided)
+    };
     maybe_record_git_op(input, output)
 }
 
@@ -5997,12 +6060,34 @@ fn command_gate_decided(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
+    let fail_closed = crate::tool_config::command_gate_fail_closed();
     if input.command.is_empty() {
-        return HookOutput::notice(
-            "GitPulse did not gate this call: the tool input carried no command.",
-        );
+        let msg = "GitPulse did not gate this call: the tool input carried no command.";
+        if fail_closed {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!("{msg} Blocked because command_gate_fail_closed is enabled."),
+                )),
+                system_message: Some(msg.to_string()),
+            };
+        }
+        return HookOutput::notice(msg);
     }
     if input.cwd.is_empty() {
+        if fail_closed {
+            let reason = "GitPulse could not gate this command: the hook payload carried no cwd. \
+                          Blocked because command_gate_fail_closed is enabled.";
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    reason.to_string(),
+                )),
+                system_message: Some(reason.to_string()),
+            };
+        }
         return HookOutput::notice(
             "GitPulse could not gate this command: the hook payload carried no cwd. \
              It ran UNGATED.",
@@ -6048,6 +6133,21 @@ fn command_gate_decided(
         );
     }
     let Some(judged) = judged else {
+        if fail_closed {
+            let reason = format!(
+                "The MANVI harness did not answer within {}s, so GitPulse could not judge \
+                 this command. Blocked because command_gate_fail_closed is enabled.",
+                BUDGET.as_secs()
+            );
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    reason.clone(),
+                )),
+                system_message: Some(reason),
+            };
+        }
         // The budget can be spent, even to nothing, on a machine with no
         // Manvi: there was nobody to ask, so nothing is refused for it.
         if input.command.len() > UNJUDGED_COMMAND_MAX_BYTES
@@ -6074,6 +6174,18 @@ fn command_gate_decided(
     // Its own words: whether a Manvi is installed is not known here, and
     // nothing held the command back.
     if judged.verdict.detail_code == CHECK_NOT_RUN {
+        if fail_closed {
+            let reason = "Waylode's check of this command could not be run. \
+                          Blocked because command_gate_fail_closed is enabled.";
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    reason.to_string(),
+                )),
+                system_message: Some(reason.to_string()),
+            };
+        }
         return HookOutput::notice(
             "Waylode's check of this command could not be run. It ran UNGATED.",
         );
@@ -7127,6 +7239,9 @@ fn summary(name: &str) -> &'static str {
         "worktree-remove" => "WorktreeRemove: remove the worktree",
         "lease" => "lease -- <program> [args]: run a build once a build slot is free",
         "git-wrapper" => "git-wrapper -- [args]: run git, and note the session on a new commit",
+        "waylode-shell-gate" => {
+            "waylode-shell-gate [sh|bash] -c <cmd>: gate non-Claude shell commands before exec"
+        }
         _ => "",
     }
 }
@@ -7192,13 +7307,17 @@ pub const BINARY_MODE_LEASE: &str = "lease";
 /// The `git` wrapper's name among [`BINARY_MODES`].
 pub const BINARY_MODE_GIT_WRAPPER: &str = "git-wrapper";
 
+/// The shell-gate wrapper's name among [`BINARY_MODES`].
+pub const BINARY_MODE_SHELL_GATE: &str = "waylode-shell-gate";
+
 /// What this binary does besides answer a hook: it is the build-lease wrapper
-/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`) and the `git`
-/// wrapper of agent terminals (`git_wrapper`). Advertised on the `--version`
+/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`), the `git`
+/// wrapper of agent terminals (`git_wrapper`), and the pre-execution shell
+/// wrapper for non-Claude agents (`shell_gate`). Advertised on the `--version`
 /// line so `mcp:doctor` and the app can tell a binary that has a mode from an
 /// older one, but not a hook subcommand: no host sends it and `dispatch`
 /// refuses it.
-pub const BINARY_MODES: [&str; 2] = ["lease", "git-wrapper"];
+pub const BINARY_MODES: [&str; 3] = ["lease", "git-wrapper", "waylode-shell-gate"];
 
 /// Routes one parsed payload to its handler.
 ///
@@ -11205,13 +11324,12 @@ done
         );
     }
 
-    /// The signal guard's refusal is waived and said like every other: in
-    /// bypass mode a whole-machine kill is reported, not refused, and the
-    /// harness still judges the line; outside it the guard's refusal stands
-    /// before any harness is asked.
+    /// The signal guard's refusal stands even in `bypassPermissions` mode:
+    /// a whole-machine kill is refused unconditionally before any harness is
+    /// asked, rather than silently downgraded.
     #[cfg(unix)]
     #[test]
-    fn bypass_mode_reports_a_signal_guard_refusal_without_enforcing_it() {
+    fn bypass_mode_still_enforces_signal_guard_refusal() {
         let (dir, repo, _requests) = scoped_hook_fixture(false);
         let serial = crate::harness::sidecar::test_serial();
         let _binary = install_manvi(dir.path(), "allowing-manvi", FAKE_ALLOWING_MANVI, &serial);
@@ -11229,17 +11347,27 @@ done
             .unwrap_or_default();
         assert!(!reason.is_empty());
 
-        let waived = command_gate_call(&in_mode(call, BYPASS_PERMISSIONS), |job| Some(job()));
-        let rendered = waived.render().unwrap_or_default();
-        assert!(!signal_guard::refuses(&waived), "{rendered}");
-        let specific = waived
+        let under_bypass_out =
+            command_gate_call(&in_mode(call, BYPASS_PERMISSIONS), |job| Some(job()));
+        let rendered = under_bypass_out.render().unwrap_or_default();
+        assert!(
+            signal_guard::refuses(&under_bypass_out),
+            "signal_guard must refuse even under bypassPermissions: {rendered}"
+        );
+        let specific = under_bypass_out
             .hook_specific_output
             .as_ref()
-            .unwrap_or_else(|| panic!("the waived refusal must still be said: {rendered}"));
-        assert_eq!(specific.permission_decision, None, "{rendered}");
-        let context = specific.additional_context.as_deref().unwrap_or_default();
-        assert!(context.contains(&reason), "{rendered}");
-        assert!(context.contains("bypass permissions mode"), "{rendered}");
+            .unwrap_or_else(|| panic!("expected deny output: {rendered}"));
+        assert_eq!(
+            specific.permission_decision,
+            Some(PermissionDecision::Deny),
+            "{rendered}"
+        );
+        assert_eq!(
+            specific.permission_decision_reason.as_deref(),
+            Some(reason.as_str()),
+            "{rendered}"
+        );
     }
 
     /// Both halves of the command gate waived in one call: the answer keeps
@@ -15392,9 +15520,20 @@ done
         #[cfg(unix)]
         assert_eq!(
             BINARY_MODES,
-            [lease_wrapper::SUBCOMMAND, git_wrapper::SUBCOMMAND]
+            [
+                lease_wrapper::SUBCOMMAND,
+                git_wrapper::SUBCOMMAND,
+                shell_gate::SUBCOMMAND
+            ]
         );
-        assert_eq!(BINARY_MODES, [BINARY_MODE_LEASE, BINARY_MODE_GIT_WRAPPER]);
+        assert_eq!(
+            BINARY_MODES,
+            [
+                BINARY_MODE_LEASE,
+                BINARY_MODE_GIT_WRAPPER,
+                BINARY_MODE_SHELL_GATE
+            ]
+        );
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 
@@ -20156,5 +20295,121 @@ mod unattended_collision_policy_tests {
             .set(COLLISION_GUARD_UNATTENDED_ENV, "1")
             .set(RUN_SIBLINGS_ENV, "race/race-1-0");
         assert_eq!(read(), (true, Some(RunSiblings::Race("race-1-0".into()))));
+    }
+
+    #[test]
+    fn report_guard_enforces_under_bypass_permissions() {
+        let input = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: "/tmp".to_string(),
+            tool_name: "Bash".to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            command: "waylode-hook notify Stop".to_string(),
+            ..Default::default()
+        };
+        let out = command_gate_call_with(
+            &input,
+            |_| panic!("harness should not run after report_guard refuses"),
+            || panic!("load_gate should not run after report_guard refuses"),
+        );
+        assert!(
+            signal_guard::refuses(&out),
+            "report_guard must refuse even under bypassPermissions: {out:?}"
+        );
+    }
+
+    #[test]
+    fn command_gate_fail_closed_denies_unreadable_missing_and_timeouts() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let short_timeout_input = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: cwd.clone(),
+            tool_name: "Bash".to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            command: "echo short".to_string(),
+            ..Default::default()
+        };
+
+        // 1. Default (`command_gate_fail_closed` unset / false): short timeout fails open with notice.
+        let default_timeout = command_gate_with(&short_timeout_input, |_| None);
+        assert!(
+            !signal_guard::refuses(&default_timeout),
+            "default mode should not deny short timeout: {default_timeout:?}"
+        );
+
+        // 2. Enable strict `command_gate_fail_closed: true`.
+        std::fs::write(
+            &cfg,
+            r#"{"version":1,"agent_launch":{"command_gate_fail_closed":true}}"#,
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+
+        // Short timeout must Deny even under bypassPermissions.
+        let strict_timeout = command_gate_with(&short_timeout_input, |_| None);
+        assert!(
+            signal_guard::refuses(&strict_timeout),
+            "fail-closed mode must deny short timeout even under bypassPermissions: {strict_timeout:?}"
+        );
+
+        // Missing command must Deny.
+        let missing_cmd = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: cwd.clone(),
+            tool_name: "Bash".to_string(),
+            command: String::new(),
+            ..Default::default()
+        };
+        assert!(signal_guard::refuses(&command_gate_with(
+            &missing_cmd,
+            |_| None
+        )));
+
+        // Missing cwd must Deny.
+        let missing_cwd = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: String::new(),
+            tool_name: "Bash".to_string(),
+            command: "echo hi".to_string(),
+            ..Default::default()
+        };
+        assert!(signal_guard::refuses(&command_gate_with(
+            &missing_cwd,
+            |_| None
+        )));
+
+        // Unreadable construct in unbound checkout must Deny.
+        let unreadable = ScopedVerdict {
+            verdict: crate::harness::PolicyVerdict {
+                status: PolicyStatus::Blocked,
+                checked: true,
+                target: "echo hi".to_string(),
+                rule: "parse.unreadable".to_string(),
+                severity: String::new(),
+                reason: "heredoc could not be parsed".to_string(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+                task_id: String::new(),
+                detail: String::new(),
+                detail_code: "unreadable_construct".to_string(),
+            },
+            bound: false,
+            unscoped: None,
+        };
+        let strict_unreadable = command_gate_with(&short_timeout_input, |_| Some(unreadable));
+        assert!(
+            signal_guard::refuses(&strict_unreadable),
+            "fail-closed mode must deny unreadable construct: {strict_unreadable:?}"
+        );
     }
 }
