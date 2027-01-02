@@ -506,6 +506,7 @@ describe("headless suite archives", () => {
         "src-tauri/src/runner/cloud.rs",
         "src-tauri/src/runner/provision.rs",
         ".github/workflows/headless-release.yml",
+        ".github/workflows/headless-pr.yml",
         ".github/workflows/release.yml",
         "scripts/cloud/bootstrap.sh",
         "scripts/cloud/cloud-init.yaml",
@@ -529,16 +530,24 @@ describe("headless suite archives", () => {
       ]);
       writeFileSync(pkg, kept, "utf8");
 
-      // Reintroduce is_default_branch gating and the stale Containerfile.headless default, omit the smoke check,
-      // and drop the containment packages.
+      // Reintroduce is_default_branch gating, write permission on the PR workflow, and the stale
+      // Containerfile.headless default, omit the smoke check, and drop the containment packages.
       writeFileSync(
         path.join(dir, ".github/workflows/headless-release.yml"),
         readFileSync(path.join(dir, ".github/workflows/headless-release.yml"), "utf8")
           .replace(
-            "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+            "type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
             "type=raw,value=latest,enable={{is_default_branch}}",
           )
           .replace("wl doctor --json", "wl --version"),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(dir, ".github/workflows/headless-pr.yml"),
+        readFileSync(path.join(dir, ".github/workflows/headless-pr.yml"), "utf8").replace(
+          "contents: read",
+          "contents: read\n  packages: write",
+        ),
         "utf8",
       );
       writeFileSync(
@@ -556,6 +565,7 @@ describe("headless suite archives", () => {
       const drifted = inspectHeadlessProvisioningContract(dir);
       expect(drifted.ok).toBe(false);
       expect(drifted.violations.some((v) => v.includes("{{is_default_branch}}"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("headless-pr.yml must not grant any write permissions"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("DEVMAP_VERSION=v0.3.2"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("Containerfile.headless runtime stage must install bubblewrap and passt"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("scripts/cloud/cloud-init.yaml must declare bubblewrap in packages:"))).toBe(true);

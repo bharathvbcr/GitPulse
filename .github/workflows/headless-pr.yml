@@ -1,0 +1,112 @@
+name: Headless Linux PR
+
+on:
+  pull_request:
+    paths:
+      - 'Containerfile.headless'
+      - 'crates/waylode-cred-broker/**'
+      - 'sidecar-pins.json'
+      - 'scripts/cloud/**'
+      - '.github/workflows/headless-pr.yml'
+      - '.github/workflows/headless-release.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Fail closed: pull request builds only validate Containerfile.headless and
+# never push images or hold write permissions.
+permissions:
+  contents: read
+
+jobs:
+  oci-image:
+    name: Build Headless OCI Image
+    runs-on: ubuntu-latest
+    # Three projects for two platforms, built one after another on one runner.
+    timeout-minutes: 150
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # One compile at a time: six at once took the runner down.
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
+
+      - name: Build headless runtime base for Git smoke check
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile.headless
+          target: runtime-base
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: waylode-headless:git-smoke
+
+      - name: Smoke-test headless runtime Git floor and relative worktrees
+        run: |
+          docker run --rm --user waylode waylode-headless:git-smoke sh -eu -c '
+            git_version="$(git --version | sed -n "s/^git version \([0-9][0-9.]*\).*/\1/p")"
+            echo "headless runtime git version: ${git_version}"
+            test -n "${git_version}"
+            dpkg --compare-versions "${git_version}" ge 2.50.1
+            tmp_repo="$(mktemp -d)"
+            git init -q "${tmp_repo}"
+            git -C "${tmp_repo}" -c user.name=smoke -c user.email=smoke@example.com commit --allow-empty -q -m init
+            git -C "${tmp_repo}" worktree add -q --relative-paths "${tmp_repo}/wt" -b smoke-wt
+            git -C "${tmp_repo}" worktree list --porcelain -z >/dev/null
+            rm -rf "${tmp_repo}"
+          '
+
+      - name: Build native headless OCI image for smoke check
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile.headless
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: waylode-headless:smoke
+
+      - name: Smoke-check headless OCI containment binaries and wl doctor probes
+        run: |
+          docker run --rm waylode-headless:smoke sh -c '
+            set -eu
+            test "$(id -u)" -ne 0
+            test -x /usr/bin/bwrap
+            test -x /usr/bin/pasta
+            /usr/bin/bwrap --version
+            /usr/bin/pasta --version
+            out="$(wl doctor --json || true)"
+            printf "%s\n" "$out"
+            printf "%s\n" "$out" | grep -q "\"sandbox\""
+            printf "%s\n" "$out" | grep -q "\"allowlist_sandbox\""
+            printf "%s\n" "$out" | grep -q "\"landlock_fallback\""
+          '
+          docker run --rm \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            waylode-headless:smoke sh -c '
+              set -eu
+              /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user -- true
+            '
+
+      - name: Build multi-arch headless OCI image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile.headless
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

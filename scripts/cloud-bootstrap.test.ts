@@ -1222,39 +1222,75 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain('CMD ["--help"]');
   });
 
-  it("headless-release.yml validates multi-arch Containerfile.headless on PRs, publishes :latest on stable v* tags only, builds and GPG-signs Linux musl suite archives, and retires redundant gnu archive uploads", () => {
-    const wf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
-    expect(wf).toContain("file: Containerfile.headless");
-    expect(wf).toContain("platforms: linux/amd64,linux/arm64");
-    expect(wf).toContain("ghcr.io/bharathvbcr/waylode-headless");
-    expect(wf).toContain("packages: write");
-    expect(wf).toContain("startsWith(github.ref, 'refs/tags/v')");
-    expect(wf).toContain(
-      "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+  it("headless-release.yml publishes and attests multi-arch images on v* tags only, builds and GPG-signs Linux musl suite archives, and retires redundant gnu archive uploads, while headless-pr.yml validates Containerfile.headless read-only on PRs", () => {
+    const releaseWf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
+    expect(releaseWf).not.toMatch(/^\s*pull_request:/m);
+    expect(releaseWf).toContain("group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}");
+    expect(releaseWf).toContain("cancel-in-progress: false");
+    expect(releaseWf).toContain("github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)");
+    expect(releaseWf).toContain("startsWith(github.ref, 'refs/tags/v')");
+    expect(releaseWf).toContain("file: Containerfile.headless");
+    expect(releaseWf).toContain("platforms: linux/amd64,linux/arm64");
+    expect(releaseWf).toContain("ghcr.io/bharathvbcr/waylode-headless");
+    expect(releaseWf).toContain("packages: write");
+    expect(releaseWf).toContain("id-token: write");
+    expect(releaseWf).toContain("attestations: write");
+    expect(releaseWf).toContain("id: build");
+    expect(releaseWf).toContain("push: true");
+    expect(releaseWf).not.toContain("cache-from:");
+    expect(releaseWf).not.toContain("cache-to:");
+    expect(releaseWf).toContain("actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8");
+    expect(releaseWf).toContain("subject-name: ghcr.io/bharathvbcr/waylode-headless");
+    expect(releaseWf).toContain("subject-digest: ${{ steps.build.outputs.digest }}");
+    expect(releaseWf).toContain(
+      "type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
     );
-    expect(wf).toContain("x86_64-unknown-linux-musl");
-    expect(wf).toContain("aarch64-unknown-linux-musl");
-    expect(wf).toContain('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"');
-    expect(wf).toContain("scripts/start-packed-programs.sh");
+    expect(releaseWf).toContain("x86_64-unknown-linux-musl");
+    expect(releaseWf).toContain("aarch64-unknown-linux-musl");
+    expect(releaseWf).toContain('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"');
+    expect(releaseWf).toContain("scripts/start-packed-programs.sh");
     // The suite archive carries the same Unix programs here and in release.yml.
-    expect(wf).toContain("--manifest-path crates/waylode-cred-broker/Cargo.toml");
-    expect(wf).toMatch(/expected=\([^)]*\bwaylode-cred-broker\b[^)]*\)/);
-    expect(wf).toContain("git ls-remote --exit-code origin");
-    expect(wf).toContain("environment: release-signing");
-    expect(wf).toContain("GPG_PRIVATE_KEY");
-    expect(wf).toContain("docs/security/WAYLODE_RELEASE_GPG.asc");
-    expect(wf).toContain("Waylode_${version}_SHA256SUMS.txt.asc");
-    expect(wf).not.toContain("{{is_default_branch}}");
-    expect(wf).not.toContain("waylode-headless-*.tar.gz");
-    expect(wf).toContain("target: runtime-base");
-    expect(wf).toContain("dpkg --compare-versions");
-    expect(wf).toContain("ge 2.50.1");
-    expect(wf).toContain("worktree add -q --relative-paths");
-    expect(wf.indexOf("worktree add -q --relative-paths")).toBeLessThan(wf.indexOf("Build and push multi-arch headless OCI image"));
-    expect(wf).not.toContain("package-headless-linux.sh");
-    expect(wf).toContain("/usr/bin/bwrap --version");
-    expect(wf).toContain("/usr/bin/pasta --version");
-    expect(wf).toContain("--unshare-user");
+    expect(releaseWf).toContain("--manifest-path crates/waylode-cred-broker/Cargo.toml");
+    expect(releaseWf).toMatch(/expected=\([^)]*\bwaylode-cred-broker\b[^)]*\)/);
+    expect(releaseWf).toContain("git ls-remote --exit-code origin");
+    expect(releaseWf).toContain("environment: release-signing");
+    expect(releaseWf).toContain("GPG_PRIVATE_KEY");
+    expect(releaseWf).toContain("docs/security/WAYLODE_RELEASE_GPG.asc");
+    expect(releaseWf).toContain("Waylode_${version}_SHA256SUMS.txt.asc");
+    expect(releaseWf).toContain("target: runtime-base");
+    expect(releaseWf).toContain("dpkg --compare-versions");
+    expect(releaseWf).toContain("ge 2.50.1");
+    expect(releaseWf).toContain("worktree add -q --relative-paths");
+    expect(releaseWf.indexOf("worktree add -q --relative-paths")).toBeLessThan(releaseWf.indexOf("Build and push multi-arch headless OCI image"));
+    expect(releaseWf).not.toContain("package-headless-linux.sh");
+    expect(releaseWf).toContain("/usr/bin/bwrap --version");
+    expect(releaseWf).toContain("/usr/bin/pasta --version");
+    expect(releaseWf).toContain("--unshare-user");
+    expect(releaseWf).not.toContain("{{is_default_branch}}");
+    expect(releaseWf).not.toContain("waylode-headless-*.tar.gz");
+
+    const prWf = readFileSync(path.join(root, ".github/workflows/headless-pr.yml"), "utf8");
+    expect(prWf).toMatch(/^\s*pull_request:/m);
+    expect(prWf).toContain("'Containerfile.headless'");
+    expect(prWf).toContain("'crates/waylode-cred-broker/**'");
+    expect(prWf).toContain("'sidecar-pins.json'");
+    expect(prWf).toContain("'scripts/cloud/**'");
+    expect(prWf).toContain("'.github/workflows/headless-pr.yml'");
+    expect(prWf).toContain("'.github/workflows/headless-release.yml'");
+    expect(prWf).toContain("cancel-in-progress: true");
+    expect(prWf).toContain("contents: read");
+    expect(prWf).not.toMatch(/:\s*write\b/);
+    expect(prWf).toContain("file: Containerfile.headless");
+    expect(prWf).toContain("platforms: linux/amd64,linux/arm64");
+    expect(prWf).toContain("push: false");
+    expect(prWf).toContain("cache-from: type=gha");
+    expect(prWf).toContain("cache-to: type=gha,mode=max");
+    // A pull request runs the same Git floor and containment smoke checks a release does.
+    const smoke = (yaml: string, end: string) =>
+      yaml.slice(yaml.indexOf("      - name: Build headless runtime base for Git smoke check"), yaml.indexOf(`      - name: ${end}`));
+    const releaseSmoke = smoke(releaseWf, "Build and push multi-arch headless OCI image");
+    expect(releaseSmoke).toContain("wl doctor --json");
+    expect(smoke(prWf, "Build multi-arch headless OCI image")).toBe(releaseSmoke);
   });
 });
 
