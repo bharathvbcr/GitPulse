@@ -257,6 +257,7 @@
   let editSubUrlError = $state<string | null>(null);
   let editingRemote = $state<string | null>(null);
   let editUrl = $state("");
+  let editError = $state<string | null>(null);
   let editPush = $state(false);
   let editDropCredentials = $state(false);
   let renamingRemote = $state<string | null>(null);
@@ -285,6 +286,17 @@
     previewKey = null;
     preview = null;
     previewError = null;
+    addName = "";
+    addUrl = "";
+    addError = null;
+    editingRemote = null;
+    editUrl = "";
+    editError = null;
+    editPush = false;
+    editDropCredentials = false;
+    renamingRemote = null;
+    renameTo = "";
+    renameError = null;
     addSubUrl = "";
     addSubPath = "";
     addSubBranch = "";
@@ -360,10 +372,6 @@
       remotesTruncated = false;
       submodulesError = null;
       submodulesTruncated = false;
-      renamingRemote = null;
-      editingRemote = null;
-      editPush = false;
-      editDropCredentials = false;
       return;
     }
     void load();
@@ -691,13 +699,33 @@
       : `remote-${change.kind}-${change.name}`;
   }
 
+  function resetEditRemote() {
+    editingRemote = null;
+    editUrl = "";
+    editError = null;
+    editPush = false;
+    editDropCredentials = false;
+  }
+
+  function cancelEditRemote() {
+    resetEditRemote();
+    if (armed?.kind === "remote") armed = null;
+  }
+
   function activateRemote(change: RemoteChange) {
     const key = remoteActionKey(change);
     if (isDestructiveRemoteChange(change) && armed?.key !== key) {
       armed = { kind: "remote", key, change };
       return;
     }
-    void run(key, () => repoStore.remoteChange(change));
+    const path = repoPath;
+    void run(key, async () => {
+      const outcome = await repoStore.remoteChange(change);
+      if (outcome.ok && change.kind === "seturl" && repoPath === path) {
+        resetEditRemote();
+      }
+      return outcome;
+    });
   }
 
   function activateSubmodule(change: SubmoduleChange) {
@@ -797,10 +825,11 @@
   function submitSetUrl(name: string) {
     const urlErr = validateRemoteUrl(editUrl);
     if (urlErr) {
-      addError = urlErr;
+      editError = urlErr;
+      if (armed?.kind === "remote") armed = null;
       return;
     }
-    addError = null;
+    editError = null;
     activateRemote({
       kind: "seturl",
       name,
@@ -1277,6 +1306,7 @@
                     editingRemote = remote.name;
                     editPush = false;
                     editUrl = remote.fetch_url ?? "";
+                    editError = null;
                     editDropCredentials = false;
                     renamingRemote = null;
                     renameError = null;
@@ -1293,7 +1323,7 @@
                     renamingRemote = remote.name;
                     renameTo = remote.name;
                     renameError = null;
-                    editingRemote = null;
+                    resetEditRemote();
                     armed = null;
                   }}
                 >
@@ -1327,11 +1357,19 @@
                 {/if}
               </div>
               {#if editingRemote === remote.name}
+                <!-- Justified: Escape bubbles from any control inside the Set URL form to dismiss it. -->
+                <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                 <form
                   class="mt-2 flex flex-wrap items-center gap-1.5"
                   onsubmit={(e) => {
                     e.preventDefault();
                     submitSetUrl(remote.name);
+                  }}
+                  onkeydown={(e) => {
+                    if (e.key === "Escape" && busy === null) {
+                      e.preventDefault();
+                      cancelEditRemote();
+                    }
                   }}
                 >
                   <div class="w-full">
@@ -1345,6 +1383,7 @@
                         onclick={() => {
                           editPush = false;
                           editUrl = remote.fetch_url ?? "";
+                          editError = null;
                           editDropCredentials = false;
                           armed = null;
                         }}
@@ -1360,6 +1399,7 @@
                         onclick={() => {
                           editPush = true;
                           editUrl = remote.push_url ?? remote.fetch_url ?? "";
+                          editError = null;
                           editDropCredentials = false;
                           armed = null;
                         }}
@@ -1386,6 +1426,9 @@
                   <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
                     {armed?.key === setKey ? "Confirm URL" : "Apply URL"}
                   </button>
+                  <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null} onclick={cancelEditRemote}>
+                    Cancel
+                  </button>
                   {#if editPush && remote.push_url}
                     <button
                       type="button"
@@ -1399,6 +1442,9 @@
                     </button>
                   {/if}
                 </form>
+                {#if editError}
+                  <p role="alert" class="mt-1 text-meta text-danger">{editError}</p>
+                {/if}
               {/if}
               {#if renamingRemote === remote.name}
                 <form
