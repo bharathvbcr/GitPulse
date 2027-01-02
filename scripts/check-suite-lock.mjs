@@ -29,19 +29,30 @@ export const REQUIRED_TARGETS = [
 
 export { SUITE_BINARIES };
 
+/** Unix-only binaries bundled in Linux and macOS suite archives (excluded on Windows). */
+export const UNIX_SUITE_BINARIES = ["waylode-cred-broker"];
+
 /** Linux-only companion binaries bundled beside `manvi` in Linux suite archives. */
 export const LINUX_SUITE_BINARIES = ["manvi-proxy-bridge"];
 
 /**
  * Returns the exact required binary list for `target`:
- * on Linux targets the cross-platform list and `manvi-proxy-bridge`, elsewhere
- * the list alone.
+ * - cross-platform `SUITE_BINARIES` on all targets,
+ * - plus `UNIX_SUITE_BINARIES` (`waylode-cred-broker`) on Linux and macOS,
+ * - plus `LINUX_SUITE_BINARIES` (`manvi-proxy-bridge`) on Linux.
  *
  * @param {string} target
  * @returns {string[]}
  */
 export function expectedSuiteBinaries(target) {
-  return target.includes("linux") ? [...SUITE_BINARIES, ...LINUX_SUITE_BINARIES] : [...SUITE_BINARIES];
+  const bins = [...SUITE_BINARIES];
+  if (!target.includes("windows")) {
+    bins.push(...UNIX_SUITE_BINARIES);
+  }
+  if (target.includes("linux")) {
+    bins.push(...LINUX_SUITE_BINARIES);
+  }
+  return bins;
 }
 
 const VALID_FORMATS = new Set(["tar.gz", "zip"]);
@@ -463,16 +474,27 @@ export function checkRepositorySuiteLock(repoRoot = REPO_ROOT) {
     return { ok: false, errors: ["self-test failed: validateSuiteLock did not reject synthetic repeated-character digest"] };
   }
 
-  // Self-test: Linux targets must require manvi-proxy-bridge and non-Linux targets must reject it.
+  // Self-test: Linux targets must require manvi-proxy-bridge and non-Linux targets must reject it;
+  // Unix targets (Linux + macOS) must require waylode-cred-broker and Windows targets must reject it.
   const missingBridge = JSON.parse(JSON.stringify(generated));
-  missingBridge.targets["x86_64-unknown-linux-musl"].assets[0].binaries = [...SUITE_BINARIES];
+  missingBridge.targets["x86_64-unknown-linux-musl"].assets[0].binaries = [...SUITE_BINARIES, ...UNIX_SUITE_BINARIES];
   if (!validateSuiteLock(missingBridge).some((e) => e.includes('missing required suite binary "manvi-proxy-bridge"'))) {
     return { ok: false, errors: ["self-test failed: validateSuiteLock did not require manvi-proxy-bridge on Linux"] };
   }
   const extraBridge = JSON.parse(JSON.stringify(generated));
-  extraBridge.targets["aarch64-apple-darwin"].assets[0].binaries = [...SUITE_BINARIES, "manvi-proxy-bridge"];
+  extraBridge.targets["aarch64-apple-darwin"].assets[0].binaries = [...SUITE_BINARIES, ...UNIX_SUITE_BINARIES, "manvi-proxy-bridge"];
   if (!validateSuiteLock(extraBridge).some((e) => e.includes('unexpected binary "manvi-proxy-bridge"'))) {
     return { ok: false, errors: ["self-test failed: validateSuiteLock did not reject manvi-proxy-bridge on non-Linux target"] };
+  }
+  const missingBroker = JSON.parse(JSON.stringify(generated));
+  missingBroker.targets["aarch64-apple-darwin"].assets[0].binaries = [...SUITE_BINARIES];
+  if (!validateSuiteLock(missingBroker).some((e) => e.includes('missing required suite binary "waylode-cred-broker"'))) {
+    return { ok: false, errors: ["self-test failed: validateSuiteLock did not require waylode-cred-broker on macOS"] };
+  }
+  const extraBrokerOnWin = JSON.parse(JSON.stringify(generated));
+  extraBrokerOnWin.targets["x86_64-pc-windows-msvc"].assets[0].binaries = [...SUITE_BINARIES, "waylode-cred-broker"];
+  if (!validateSuiteLock(extraBrokerOnWin).some((e) => e.includes('unexpected binary "waylode-cred-broker"'))) {
+    return { ok: false, errors: ["self-test failed: validateSuiteLock did not reject waylode-cred-broker on Windows"] };
   }
 
   return { ok: true, version: tag, schemas, pins };

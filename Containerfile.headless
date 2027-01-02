@@ -1,8 +1,8 @@
 # Minimal headless OCI runtime for Waylode remote/container runners.
 #
 # Targets linux/amd64 and linux/arm64 without WebKitGTK, GTK 3, Xvfb, Weston,
-# or tmux. Packages the 12 headless binaries on PATH:
-#   git, wl, wayloded, waylode-mcp, waylode-hook, waylode-ptyd,
+# or tmux. Packages the 13 headless binaries on PATH:
+#   git, wl, wayloded, waylode-mcp, waylode-hook, waylode-ptyd, waylode-cred-broker,
 #   devmap, dcstore, dcverify, dcgrep, manvi, manvi-proxy-bridge
 #
 # Build (multi-arch):
@@ -38,6 +38,7 @@ COPY plugins ./plugins
 COPY .claude-plugin ./.claude-plugin
 COPY protocols ./protocols
 COPY scripts/cloud/bootstrap.sh ./scripts/cloud/bootstrap.sh
+COPY crates/waylode-cred-broker ./crates/waylode-cred-broker
 
 RUN set -eu; \
     case "${TARGETARCH}" in \
@@ -67,10 +68,17 @@ RUN set -eu; \
       --bin waylode-mcp \
       --bin waylode-hook \
       --bin waylode-ptyd; \
+    cargo build \
+      --manifest-path crates/waylode-cred-broker/Cargo.toml \
+      --locked \
+      --release \
+      --target "${RUST_TARGET}" \
+      --bin waylode-cred-broker; \
     mkdir -p /out; \
     for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do \
       install -m 0755 "src-tauri/target/${RUST_TARGET}/release/${bin}" "/out/${bin}"; \
-    done
+    done; \
+    install -m 0755 "crates/waylode-cred-broker/target/${RUST_TARGET}/release/waylode-cred-broker" "/out/waylode-cred-broker"
 
 FROM --platform=$BUILDPLATFORM rust:1.100-bookworm AS devcouncil-builder
 ARG TARGETARCH
@@ -163,6 +171,7 @@ COPY --from=waylode-builder /out/wayloded /usr/local/bin/wayloded
 COPY --from=waylode-builder /out/waylode-mcp /usr/local/bin/waylode-mcp
 COPY --from=waylode-builder /out/waylode-hook /usr/local/bin/waylode-hook
 COPY --from=waylode-builder /out/waylode-ptyd /usr/local/bin/waylode-ptyd
+COPY --from=waylode-builder /out/waylode-cred-broker /usr/local/bin/waylode-cred-broker
 COPY --from=devcouncil-builder /out/devmap /usr/local/bin/devmap
 COPY --from=devcouncil-builder /out/dcstore /usr/local/bin/dcstore
 COPY --from=devcouncil-builder /out/dcverify /usr/local/bin/dcverify

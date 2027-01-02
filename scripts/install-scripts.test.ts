@@ -264,10 +264,27 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
         const installed = path.join(env.prefixDir, "bin", bin);
         expect(existsSync(installed), `missing installed binary ${bin}`).toBe(true);
       }
-      // Verify co-located binaries execute cleanly (manvi + dcstore + wl).
+      // Verify co-located binaries execute cleanly (manvi + dcstore + wl + waylode-cred-broker).
       expect(spawnSync(path.join(env.prefixDir, "bin", "wl"), [], { encoding: "utf8" }).stdout.trim()).toBe("wl");
       expect(spawnSync(path.join(env.prefixDir, "bin", "dcstore"), [], { encoding: "utf8" }).stdout.trim()).toBe("dcstore");
       expect(spawnSync(path.join(env.prefixDir, "bin", "manvi"), [], { encoding: "utf8" }).stdout.trim()).toBe("manvi");
+      expect(
+        spawnSync(path.join(env.prefixDir, "bin", "waylode-cred-broker"), [], { encoding: "utf8" }).stdout.trim(),
+      ).toBe("waylode-cred-broker");
+
+      // Verify SHA-256 pin manifest is emitted for authorized broker clients only.
+      const pinManifestPath = path.join(env.prefixDir, "share", "waylode", "cred-broker-pins.sha256");
+      expect(existsSync(pinManifestPath)).toBe(true);
+      const pinManifest = readFileSync(pinManifestPath, "utf8");
+      for (const clientBin of ["wayloded", "waylode-mcp", "manvi"]) {
+        const expectedHash = createHash("sha256")
+          .update(readFileSync(path.join(env.prefixDir, "bin", clientBin)))
+          .digest("hex");
+        expect(pinManifest).toContain(`${expectedHash}  `);
+        expect(pinManifest).toContain(`/${clientBin}\n`);
+      }
+      expect(pinManifest).not.toContain("waylode-hook");
+      expect(pinManifest).not.toContain("waylode-ptyd");
 
       const args = readFileSync(env.verifierLog, "utf8");
       expect(args).toContain("verify-blob");

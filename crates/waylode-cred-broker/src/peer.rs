@@ -12,7 +12,19 @@
 //! supplied.
 
 use crate::protocol::Scope;
+use crate::sha256::{parse_hex_sha256, sha256_reader};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+
+/// Maximum pin manifest size loaded from `--pin-manifest` (256 KiB).
+const MAX_PIN_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Explicitly pinned canonical executable path paired with its expected SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedBinaryDigest {
+    pub canonical_path: PathBuf,
+    pub sha256: [u8; 32],
+}
 
 /// Verified identity of a connected Unix domain socket peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +106,11 @@ pub struct PeerPolicy {
     /// Explicitly pinned canonical executable paths allowed for tokenless fallback
     /// (still subject to `DENIED_BINARIES` and per-scope binary allowlists).
     pub pinned_binary_paths: Vec<PathBuf>,
+    /// Explicitly pinned canonical executable paths with expected SHA-256 digests
+    /// loaded from `--pin-manifest <PATH>`. Both canonical path and live file
+    /// SHA-256 digest are verified at authorization time (still subject to
+    /// `DENIED_BINARIES` and per-scope binary allowlists).
+    pub pinned_binary_digests: Vec<PinnedBinaryDigest>,
 }
 
 impl PeerPolicy {
@@ -104,6 +121,7 @@ impl PeerPolicy {
             extra_allowed_binaries: Vec::new(),
             trusted_binary_dirs: default_trusted_binary_dirs(),
             pinned_binary_paths: Vec::new(),
+            pinned_binary_digests: Vec::new(),
         }
     }
 
@@ -287,10 +305,29 @@ impl PeerPolicy {
         canonical_exe: &Path,
         exe_meta: &std::fs::Metadata,
     ) -> bool {
+        if self.is_pinned_digest_match(canonical_exe) {
+            return true;
+        }
         if self.is_pinned_path(canonical_exe) {
             return true;
         }
         self.is_in_trusted_dir(canonical_exe, exe_meta)
+    }
+
+    fn is_pinned_digest_match(&self, canonical_exe: &Path) -> bool {
+        let mut expected_digests = self
+            .pinned_binary_digests
+            .iter()
+            .filter(|entry| entry.canonical_path == canonical_exe)
+            .map(|entry| &entry.sha256)
+            .peekable();
+        if expected_digests.peek().is_none() {
+            return false;
+        }
+        let Ok(actual) = hash_regular_file_nofollow(canonical_exe) else {
+            return false;
+        };
+        expected_digests.any(|expected| constant_time_eq(&actual, expected))
     }
 
     fn is_pinned_path(&self, canonical_exe: &Path) -> bool {
@@ -349,6 +386,159 @@ fn is_non_writable_by_unprivileged(meta: &std::fs::Metadata, expected_uid: u32) 
 #[cfg(not(unix))]
 fn is_non_writable_by_unprivileged(_meta: &std::fs::Metadata, _expected_uid: u32) -> bool {
     false
+}
+
+/// Loads a SHA-256 pin manifest (`<64-hex-sha256>  <path>` per line, ignoring
+/// blank lines and `#` comments) for tokenless portable installs.
+///
+/// Symlinked install paths (such as Homebrew shims) are resolved to their real
+/// canonical regular-file targets at load time so the broker matches the
+/// kernel-resolved executable path reported by `/proc/<pid>/exe` or
+/// `proc_pidpath`. Entries naming [`DENIED_BINARIES`] are ignored (and remain
+/// unconditionally denied at authorization time).
+pub fn load_pin_manifest(manifest_path: &Path) -> Result<Vec<PinnedBinaryDigest>, String> {
+    let file = std::fs::File::open(manifest_path).map_err(|e| {
+        format!(
+            "failed to open pin manifest {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+    let mut raw = Vec::new();
+    let mut limited = file.take((MAX_PIN_MANIFEST_BYTES + 1) as u64);
+    limited.read_to_end(&mut raw).map_err(|e| {
+        format!(
+            "failed to read pin manifest {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+    if raw.len() > MAX_PIN_MANIFEST_BYTES {
+        return Err(format!(
+            "pin manifest {} exceeds maximum size ({MAX_PIN_MANIFEST_BYTES} bytes)",
+            manifest_path.display()
+        ));
+    }
+    let content = String::from_utf8(raw).map_err(|_| {
+        format!(
+            "pin manifest {} is not valid UTF-8",
+            manifest_path.display()
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    let mut parsed_entries = 0usize;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.len() <= 65 || !line.is_char_boundary(64) {
+            return Err(format!(
+                "pin manifest {} line {line_no}: expected '<64-hex-sha256>  <absolute-path>'",
+                manifest_path.display()
+            ));
+        }
+        let digest_hex = &line[..64];
+        let sha256 = parse_hex_sha256(digest_hex).map_err(|err| {
+            format!(
+                "pin manifest {} line {line_no}: {err}",
+                manifest_path.display()
+            )
+        })?;
+        let rest = &line[64..];
+        if !rest.starts_with(' ') && !rest.starts_with('\t') {
+            return Err(format!(
+                "pin manifest {} line {line_no}: expected whitespace between digest and path",
+                manifest_path.display()
+            ));
+        }
+        let raw_path = rest.trim_start_matches([' ', '\t']);
+        let raw_path = raw_path.strip_prefix('*').unwrap_or(raw_path);
+        if raw_path.is_empty() || raw_path.contains('\0') || !Path::new(raw_path).is_absolute() {
+            return Err(format!(
+                "pin manifest {} line {line_no}: path must be an absolute path",
+                manifest_path.display()
+            ));
+        }
+
+        let canonical_path = std::fs::canonicalize(raw_path).map_err(|e| {
+            format!(
+                "pin manifest {} line {line_no}: cannot canonicalize '{}': {e}",
+                manifest_path.display(),
+                raw_path
+            )
+        })?;
+        let target_meta = std::fs::symlink_metadata(&canonical_path).map_err(|e| {
+            format!(
+                "pin manifest {} line {line_no}: cannot stat '{}': {e}",
+                manifest_path.display(),
+                canonical_path.display()
+            )
+        })?;
+        if target_meta.file_type().is_symlink() || !target_meta.is_file() {
+            return Err(format!(
+                "pin manifest {} line {line_no}: '{}' is not a regular file",
+                manifest_path.display(),
+                canonical_path.display()
+            ));
+        }
+
+        parsed_entries += 1;
+
+        // Defense-in-depth: never trust entries naming DENIED_BINARIES even if
+        // listed in the manifest (authorize_scope also rejects them first).
+        let is_denied = [
+            Path::new(raw_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(strip_deleted_suffix),
+            canonical_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(strip_deleted_suffix),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|name| DENIED_BINARIES.contains(&name));
+        if is_denied {
+            continue;
+        }
+
+        entries.push(PinnedBinaryDigest {
+            canonical_path,
+            sha256,
+        });
+    }
+
+    if parsed_entries == 0 {
+        return Err(format!(
+            "pin manifest {} contains no entries",
+            manifest_path.display()
+        ));
+    }
+
+    Ok(entries)
+}
+
+fn hash_regular_file_nofollow(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target is not a regular file",
+        ));
+    }
+    sha256_reader(&mut file)
 }
 
 /// Strips Linux `" (deleted)"` suffix ONLY when evaluating [`DENIED_BINARIES`]

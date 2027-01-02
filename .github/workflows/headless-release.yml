@@ -13,6 +13,7 @@ on:
   pull_request:
     paths:
       - 'Containerfile.headless'
+      - 'crates/waylode-cred-broker/**'
       - 'sidecar-pins.json'
       - 'scripts/cloud/**'
       - '.github/workflows/headless-release.yml'
