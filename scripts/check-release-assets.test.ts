@@ -537,7 +537,7 @@ describe("headless suite archives", () => {
             "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
             "type=raw,value=latest,enable={{is_default_branch}}",
           )
-          .replace("wl doctor --json", "wl --version"),
+          .replaceAll("wl doctor --json", "wl --version"),
         "utf8",
       );
       writeFileSync(

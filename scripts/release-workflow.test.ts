@@ -1090,7 +1090,14 @@ it("restores no cache into any job that builds, attests or publishes what is rel
     return cacheRestoreProblems(yaml.replace(from, to), jobs);
   };
   const image = "oci-image / Build and push multi-arch headless OCI image";
-  expect(problemsAfter(headless, "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}", "type=gha"))
+  const gated = "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}";
+  // The step that loads the image for the smoke check comes first, and the push takes its layers.
+  const smoke = "oci-image / Load native linux/amd64 image for containment smoke check";
+  expect(problemsAfter(headless, gated, "type=gha")).toEqual([`${smoke}: cache-from is used on a tag`]);
+  const pushAt = headless.indexOf("Build and push multi-arch headless OCI image");
+  const push = headless.slice(pushAt);
+  expect(push).toContain(gated);
+  expect(cacheRestoreProblems(headless.slice(0, pushAt) + push.replace(gated, "type=gha")))
     .toEqual([`${image}: cache-from is used on a tag`]);
   expect(problemsAfter(headless, "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}", "type=gha,mode=max"))
     .toEqual([`${image}: cache-to is used on a tag`]);

@@ -803,7 +803,8 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     for (const option of ["--bin-dir", "--waylode-version", "--gpg-key", "--trust-folder", "--from-source", "--skip-manvi"]) {
       expect(help.stdout).toContain(option);
     }
-    expect(help.stdout.trimEnd().split("\n").every((line) => line.startsWith("#"))).toBe(true);
+    // Comments only: the line numbers in the script have to follow its header.
+    expect(help.stdout.split("\n").filter((line) => line !== "" && !line.startsWith("#"))).toEqual([]);
   });
 
   it("bootstrap.sh names each missing containment program on stderr and still succeeds", () => {

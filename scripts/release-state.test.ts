@@ -1010,7 +1010,7 @@ describe("attest stage", () => {
 
     const fullDraft = draft();
     const verifiedSums = verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")});
-    expect(verifiedSums.size).toBe(43); // 13 installers (+macOS .pkg) + 2 headless Linux bundles + 5 headless CLI archives + 5 headless suite archives + 7 updater signatures + 6 Linux GPG .asc signatures + the update metadata and its signature + 2 SBOMs + suite-lock.json
+    expect(verifiedSums.size).toBe(45); // 13 installers (+macOS .pkg) + 2 headless Linux bundles + 5 headless CLI archives + 5 headless suite archives + 9 updater signatures + 6 Linux GPG .asc signatures + the update metadata and its signature + 2 SBOMs + suite-lock.json
     expect(verifiedSums.has("Waylode_1.2.3_linux_x86_64_headless.tar.gz")).toBe(true);
     expect(verifiedSums.has("Waylode_1.2.3_linux_aarch64_headless.tar.gz")).toBe(true);
     expect(verifiedSums.has("waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz")).toBe(true);
