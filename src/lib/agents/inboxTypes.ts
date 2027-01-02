@@ -259,6 +259,8 @@ export interface AgentInboxThread {
   from_agent: string;
   to_agent: string | null;
   updated_at_ms: number;
+  /** The seqs of the asks that still wait on it. A thread that no backend listed says nothing. */
+  open_asks?: number[];
 }
 
 export interface InboxSnapshot {

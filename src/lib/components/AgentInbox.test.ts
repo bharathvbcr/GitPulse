@@ -203,6 +203,32 @@ describe("AgentInbox", () => {
     }
   });
 
+  it("shows the answer form of the newest agent's ask that still waits, and of no ended one", () => {
+    const ask = (seq: number, from: string, to: string | null, body: string) => ({
+      ...mockThreads[0].messages[0],
+      seq,
+      from_agent: from,
+      to_agent: to,
+      body,
+    });
+    const decide = (question: string) => JSON.stringify({ ask_type: "decide", question, options: ["Yes", "No"] });
+    const show = (messages: AgentInboxThread["messages"], open_asks: number[]) => {
+      const thread = { ...mockThreads[0], title: "t", messages, latest_msg: messages[messages.length - 1], open_asks };
+      const html = render(AgentInbox, { props: { initialThreads: [thread] } }).body;
+      return html.split('data-testid="structured-ask-box"')[1]?.split('data-testid="confirm-decision-btn"')[0];
+    };
+    const older = ask(1, "claude-a", "developer", decide("Older one?"));
+    const newer = ask(2, "claude-b", "developer", decide("Newer one?"));
+
+    // The person's own ask, or one agent's question to another, keeps the thread open.
+    expect(show([ask(1, "developer", "claude-a", "how far?"), newer], [1])).toBeUndefined();
+    expect(show([ask(1, "claude-a", "claude-c", "how far?"), newer], [1])).toBeUndefined();
+
+    expect(show([older, newer], [1, 2])).toContain("Newer one?");
+    expect(show([older, newer], [1])).toContain("Older one?");
+    expect(show([older, ask(2, "developer", "claude-a", decide("My own?"))], [1, 2])).toContain("Older one?");
+  });
+
   it("renders thread status pills and withdraw trigger button", () => {
     const html = render(AgentInbox, { props: { initialThreads: mockThreads } }).body;
     expect(html).toContain("open");

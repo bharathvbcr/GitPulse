@@ -1151,6 +1151,12 @@ fn every_hook_event_carries_its_semantic_urgency_and_timestamp() {
             .unannounced
             .as_ref()
             .expect("expected announcement");
+        // It is for the terminal alone and answers no question, so what was asked still stands.
+        if event.name == "turn_interrupted" {
+            assert_eq!(unannounced.event, Some("agent_needs_input"));
+            assert_eq!(unannounced.at, 1_000);
+            continue;
+        }
         assert_eq!(
             unannounced.urgency,
             event.urgency.as_str(),

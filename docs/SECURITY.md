@@ -810,7 +810,9 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   `waylode_agent_wait` with `ack` claim mailbox entries and acknowledge bus
   rows *as the named reader*, so they are held to the caller-identity evidence
   a send is (`refuse_spoofed_sender`, plus the caller's session id against the
-  reader's). A caller bound to another session or process gets a peek from
+  reader's). A mailbox goes by the session id alone, so a session that Claude
+  Code's own list shows in another process, in any repository, is only peeked at
+  as well. A caller bound to another session or process gets a peek from
   `waylode_agent_wait` (whose default is to acknowledge) and a
   `reader_spoof_refused` error from an explicit `ack: true`. A caller with no
   identity evidence at all (a person's shell, a script) is treated as for a send.
@@ -849,6 +851,12 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   name and its claims. A claim is written without looking at the session list,
   so one that such an agent makes before it registers again is bound to neither
   its session nor its process, and lasts until it is released or expires.
+  The hooks take the session id from their input and do not check who calls
+  them. A same-uid process that runs `waylode-hook peer-inbox` with the id of
+  another session gets that session's pending messages, and its own process is
+  recorded as that peer's. It then passes as the peer until a hook of the peer
+  itself runs, unless Claude Code's session list shows it running another
+  session.
   Two limits: an agent that reaches a remote or shared MCP server has no agent process above
   the call, so it cannot show who it is and can only refresh its record. Sessions that share
   one app process cannot be told apart by it, so one of them can change another's record.

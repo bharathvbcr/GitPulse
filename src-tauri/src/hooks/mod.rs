@@ -8171,6 +8171,11 @@ pub(crate) const NOTIFY_BUDGET: Duration = Duration::from_millis(1500);
 /// read and the report, 0.3 s each, end 0.4 s before it.
 pub(crate) const SESSION_END_NOTIFY_BUDGET: Duration = Duration::from_millis(300);
 
+/// [`NOTIFY_BUDGET`] for `turn_interrupted`: Codex gives an `Interrupt` hook 3 s
+/// at most (`notify_input::INTERRUPT_HOST_TIMEOUT`). A report lost for it only leaves the
+/// terminal as unsure of that turn as without the hook.
+pub(crate) const INTERRUPT_NOTIFY_BUDGET: Duration = Duration::from_secs(1);
+
 /// Tells the running GitPulse that this agent wants the user.
 ///
 /// The argument, not the payload, carries the reason. The plugin registers

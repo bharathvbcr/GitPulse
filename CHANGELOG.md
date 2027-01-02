@@ -11,6 +11,54 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Changed
+
+- **The answer form is shown only for an ask that still waits**, so a second click no
+  longer answers an ended one or, instead, what an agent asked another. The app also
+  says whose session is over, since that agent reads a reply only once the session is
+  resumed.
+
+### Fixed
+
+- **One agent can no longer change what another has through a claim transfer, an inbox
+  or a registration.** `waylode_claim_transfer` moved the receiver's lane to the
+  `worktree_path` it was given, and one that did not exist dropped every claim that
+  agent had. The path has to be a worktree of the repository now, and a lane that names
+  a worktree stays there, also when the receiver accepts a handoff that names another.
+  Accepting one takes no claims that the offer did not give. The mail of a session that
+  another Claude Code process runs in another repository can only be peeked at. A
+  registration that only says that a running peer is there no longer changes its
+  provider or surface. A message sent to a terminal id is refused as ambiguous when one
+  peer registered that terminal and another is seen to run in it, and an agent cannot
+  take such a terminal id as its own `peer_id`, role or callsign.
+- **Files given to an agent are held where it works.** An agent that had no lane yet
+  could get one in the giver's worktree, and lost its claims when that was removed. A
+  running agent now holds them in the worktree it registered in. For one without a
+  recorded process, a new lane goes to the given worktree, unless that is the giver's
+  own and the agent is registered in another or accepts from one. A new lane names
+  the branch of the worktree it is in. Files given to an agent that has ended and whose
+  worktree is gone are no longer held by nobody.
+- **The name of an agent that has ended is free for the next one**, together with claims
+  a kickoff kept for it, when the next one registers with its own session id. That goes
+  for a name it had before it took another too. The name stays closed while the agent
+  runs on in another repository, and while the running Claude Code sessions cannot be
+  read. It can stay closed where neither a hook nor its recorded process shows that it
+  ended. The next one gets no role, run id, terminal or wake mode of the one before.
+- **A Claude Code agent is still known after a clock step on Linux**, which moves the
+  recorded start of every process.
+- **`waylode_terminal_wait` no longer reports a terminal as finished when only an agent
+  that another one started there has ended its turn.** An Antigravity agent at work is
+  no longer taken for idle because an earlier conversation of the same process is.
+- **An agent can clear the line after Escape.** The agent there may have put the
+  interrupted prompt back on its line, so a send is refused. It is now refused with
+  `input_pending`, which says how to go on, and an agent can end it with the key
+  `ctrl+c`. Before, only a person typing there or a new report of the interrupted agent
+  did. An agent's own Escape in Claude Code can bring the prompt back too, and now holds
+  the line as well.
+- **A packet for another clone masks more spellings of this machine's paths**: a Windows
+  checkout as Git Bash writes it and, in JSON text, a path behind a flag or another root
+  after a line break, or right after an escape such as `\u2014`.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade
@@ -1021,15 +1069,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   second one ended or finished, the terminal read as idle, so `waylode_terminal_send` with
   `if_idle` could type into the first one's turn, and a close could end it. Each agent in
   a terminal now has its own turn, and the terminal is busy while any of them is in one.
-  Where the reports cannot tell, Waylode looks at the agent's record and its process. An
-  interrupted Codex turn is reported by nothing, so the terminal counts as busy until the
-  next turn there ends.
+  Where the reports cannot tell, Waylode looks at the agent's record and its process. After
+  an interrupted Codex turn the terminal counts as busy until the next turn there ends.
 - **A killed agent keeps no terminal open.** Closing was refused with `agent_at_work` after
   an agent was killed in a shell you opened. The terminal now closes once its command is
   over or the agent is seen to be gone, unless it works on in the background. A
   Claude Code turn that you interrupted with Ctrl-C no longer holds back a send with
   `if_idle`. After Escape the send waits until you send or clear the line, because the
-  agent may have put your prompt back there.
+  agent may have put your prompt back there. Where you interrupted Codex and went on in a
+  new conversation, Escape in that one could hold the tab until you typed again. Codex
+  0.150 and later now report the interruption, once you trust that hook in `/hooks`, and one
+  that comes more than five seconds after its prompt no longer does that.
 - **An agent that waits in the background keeps its status**, also after many other agents
   ran in the same terminal.
 - **A result that arrives after its handoff ran out is shown**, also when the handoff's

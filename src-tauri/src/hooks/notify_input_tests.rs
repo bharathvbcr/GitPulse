@@ -195,7 +195,15 @@ fn the_whole_run_ends_a_margin_before_the_host_timeout() {
 
     let manifest: Value =
         serde_json::from_str(include_str!("../../../plugins/waylode/hooks/hooks.json")).unwrap();
-    let shipped = notify_timeouts(&manifest["hooks"]);
+    let mut shipped = notify_timeouts(&manifest["hooks"]);
+    let codex: Value = serde_json::from_str(include_str!(
+        "../../../plugins/waylode/hooks/codex-hooks.json"
+    ))
+    .unwrap();
+    shipped.extend(notify_timeouts(&codex["hooks"]));
+    assert!(shipped
+        .iter()
+        .any(|(a, t)| a == "turn_interrupted" && *t <= 3.0));
     assert!(
         shipped.len() >= 10,
         "only {} notify entries read",
