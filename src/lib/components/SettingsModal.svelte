@@ -823,7 +823,7 @@
    */
   let canRollBack = $derived(canUpdateInPlace(updaterChannelInfo));
   let rollbackDisabled = $derived(
-    updaterActionBusy || !inPlaceUpdates || !updaterChannelInfo?.rollback_available,
+    updaterActionBusy || !canRollBack || !updaterChannelInfo?.rollback_available,
   );
   let applyStagedDisabled = $derived(
     updaterActionBusy ||
