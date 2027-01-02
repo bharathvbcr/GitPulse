@@ -797,3 +797,210 @@ fn a_prompt_that_was_drawn_again_lower_down_does_not_cut_what_stands_above_it() 
     t.resize(30, 10);
     assert_eq!([times(&t, &notice), times(&t, INFO.trim_end())], [1, 2]);
 }
+
+/* ------------------------------------------- Unicode 15+ graphemes & Mode 2027 */
+
+fn cell_widths(t: &Terminal, line: i32, cols: usize) -> Vec<u8> {
+    let mut buf = RowBuf::default();
+    t.read_row(line, &mut buf);
+    (0..cols)
+        .map(|col| {
+            let cell = buf.cells[col];
+            if cell.is_wide() {
+                2
+            } else if cell.is_wide_tail() {
+                0
+            } else {
+                1
+            }
+        })
+        .collect()
+}
+
+fn replies(t: &mut Terminal) -> Vec<String> {
+    let mut out = Vec::new();
+    t.drain_events(|event| {
+        if let Event::Reply(bytes) = event {
+            out.push(String::from_utf8_lossy(bytes).into_owned());
+        }
+    });
+    out
+}
+
+#[test]
+fn mode_2027_stage1_parity_fixtures() {
+    // All 11 cases from crates/waylode-gpui-term/fixtures/stage1-parity-fixtures.json (graphemes_mode_2027).
+    let width_cases: &[(&str, &str, usize, &[u8])] = &[
+        ("zwj_family_emoji_clustered", "👨‍👩‍👧‍👦x", 3, &[2, 0, 1]),
+        ("vs16_heart_widened", "❤️x", 3, &[2, 0, 1]),
+        ("regional_indicator_flag_pair", "🇺🇸x", 3, &[2, 0, 1]),
+        ("fitzpatrick_skin_tone_modifier", "👍🏽x", 3, &[2, 0, 1]),
+        (
+            "combining_acute_clustered",
+            "cafe\u{0301}x",
+            5,
+            &[1, 1, 1, 1, 1],
+        ),
+        (
+            "mode_2027_unset_falls_back_to_single_scalar_zwj",
+            "\x1b[?2027l👨‍👩‍👧‍👦x",
+            9,
+            &[2, 0, 2, 0, 2, 0, 2, 0, 1],
+        ),
+        (
+            "mode_2027_unset_falls_back_to_single_scalar_vs16",
+            "\x1b[?2027l❤️x",
+            2,
+            &[1, 1],
+        ),
+        (
+            "mode_2027_toggle_off_then_on",
+            "\x1b[?2027l\x1b[?2027h👨‍👩‍👧‍👦x",
+            3,
+            &[2, 0, 1],
+        ),
+    ];
+
+    for &(name, stream, expected_x, expected_widths) in width_cases {
+        let t = term(40, 4, stream);
+        assert_eq!(t.cursor().col, expected_x, "{name}: cursor_x");
+        assert_eq!(
+            cell_widths(&t, 0, expected_x),
+            expected_widths,
+            "{name}: widths"
+        );
+    }
+
+    let reply_cases: &[(&str, &str, &str)] = &[
+        (
+            "decrqm_mode_2027_default_set",
+            "\x1b[?2027$p",
+            "\x1b[?2027;1$y",
+        ),
+        (
+            "decrqm_mode_2027_after_unset",
+            "\x1b[?2027l\x1b[?2027$p",
+            "\x1b[?2027;2$y",
+        ),
+        (
+            "decrqm_mode_2027_after_re_enable",
+            "\x1b[?2027l\x1b[?2027h\x1b[?2027$p",
+            "\x1b[?2027;1$y",
+        ),
+    ];
+
+    for &(name, stream, expected_reply) in reply_cases {
+        let mut t = term(40, 4, stream);
+        assert_eq!(replies(&mut t), vec![expected_reply.to_owned()], "{name}");
+    }
+}
+
+#[test]
+fn mode_2027_additional_clusters_and_unicode_15_emoji() {
+    // Unicode 14/15 emoji U+1FAE0 (melting face): width 2 when Mode 2027 is on, width 1 when off.
+    let on = term(20, 2, "\u{1fae0}x");
+    assert_eq!(on.cursor().col, 3);
+    assert_eq!(cell_widths(&on, 0, 3), vec![2, 0, 1]);
+
+    let off = term(20, 2, "\x1b[?2027l\u{1fae0}x");
+    assert_eq!(off.cursor().col, 2);
+    assert_eq!(cell_widths(&off, 0, 2), vec![1, 1]);
+
+    // Keycap sequence: 1 + VS16 + U+20E3 -> width 2.
+    let keycap = term(20, 2, "1\u{fe0f}\u{20e3}x");
+    assert_eq!(keycap.cursor().col, 3);
+    assert_eq!(cell_widths(&keycap, 0, 3), vec![2, 0, 1]);
+
+    // Subdivision flag tag sequence (Scotland): U+1F3F4 + tags + cancel tag -> width 2.
+    let scotland = term(
+        20,
+        2,
+        "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}x",
+    );
+    assert_eq!(scotland.cursor().col, 3);
+    assert_eq!(cell_widths(&scotland, 0, 3), vec![2, 0, 1]);
+
+    // Adjacent flag pairs pair cleanly without merging across pairs.
+    let flags = term(20, 2, "🇺🇸🇯🇵x");
+    assert_eq!(flags.cursor().col, 5);
+    assert_eq!(cell_widths(&flags, 0, 5), vec![2, 0, 2, 0, 1]);
+}
+
+#[test]
+fn mode_2027_right_margin_widening_autowrap_and_no_autowrap() {
+    // Autowrap ON: 1-cell base at col 3 (cols=4) widened by VS16 wraps cleanly to row 1.
+    let wrapped = term(4, 3, "abc❤️z");
+    assert_eq!(wrapped.cursor().line, 1);
+    assert_eq!(wrapped.cursor().col, 3);
+    assert_eq!(row(&wrapped, 0), ("abc".to_owned(), false));
+    assert_eq!(row(&wrapped, 1), ("❤️z".to_owned(), true));
+    assert_eq!(cell_widths(&wrapped, 1, 3), vec![2, 0, 1]);
+
+    // Same when split across feed() calls at the VS16 boundary.
+    let mut split = Terminal::new(4, 3, 10);
+    split.feed("abc❤".as_bytes());
+    split.feed("\u{fe0f}z".as_bytes());
+    assert_eq!(split.cursor().line, 1);
+    assert_eq!(split.cursor().col, 3);
+    assert_eq!(row(&split, 0), ("abc".to_owned(), false));
+    assert_eq!(row(&split, 1), ("❤️z".to_owned(), true));
+    assert_eq!(cell_widths(&split, 1, 3), vec![2, 0, 1]);
+
+    // Autowrap ON: Regional Indicator pair at col 3 wraps cleanly to row 1.
+    let ri_wrapped = term(4, 3, "abc🇺🇸z");
+    assert_eq!(ri_wrapped.cursor().line, 1);
+    assert_eq!(ri_wrapped.cursor().col, 3);
+    assert_eq!(row(&ri_wrapped, 1), ("🇺🇸z".to_owned(), true));
+    assert_eq!(cell_widths(&ri_wrapped, 1, 3), vec![2, 0, 1]);
+
+    // Autowrap OFF: widening scalar at col 3 must not overflow row bounds or wrap.
+    let no_wrap = term(4, 3, "\x1b[?7labc❤️");
+    assert_eq!(no_wrap.cursor().line, 0);
+    assert!(no_wrap.cursor().col <= 4);
+    assert_eq!(row(&no_wrap, 0), ("abc❤️".to_owned(), false));
+    assert_eq!(cell_widths(&no_wrap, 0, 4)[3], 1);
+}
+
+#[test]
+fn mode_2027_pack_unpack_and_serialize_round_trip() {
+    // Scroll clustered & Unicode 15+ rows into packed history, then verify unpacked widths and text.
+    let payload = "👨‍👩‍👧‍👦|❤️|🇺🇸|👍🏽|\u{1fae0}|x";
+    let mut t = Terminal::new(40, 2, 10);
+    t.feed(format!("{payload}\r\nline1\r\nline2").as_bytes());
+    assert_eq!(t.history_rows(), 1);
+    assert_eq!(row(&t, 0), (payload.to_owned(), false));
+    assert_eq!(
+        cell_widths(&t, -1, 16),
+        vec![2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 1]
+    );
+
+    // Serialize round-trip with Mode 2027 enabled.
+    let bytes = t.serialize();
+    let mut restored = Terminal::new(40, 2, 10);
+    restored.feed(&bytes);
+    assert_eq!(restored.history_rows(), 1);
+    assert_eq!(row(&restored, 0), (payload.to_owned(), false));
+    assert_eq!(
+        cell_widths(&restored, -1, 16),
+        vec![2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 1]
+    );
+    restored.feed(b"\x1b[?2027$p");
+    assert_eq!(replies(&mut restored), vec!["\x1b[?2027;1$y".to_owned()]);
+
+    // Serialize round-trip with Mode 2027 disabled.
+    let mut off = Terminal::new(40, 2, 10);
+    off.feed(b"\x1b[?2027l");
+    off.feed("❤️|\u{1fae0}|x".as_bytes());
+    let off_col = off.cursor().col;
+    assert_eq!(off_col, 5);
+    let off_bytes = off.serialize();
+    let mut off_restored = Terminal::new(40, 2, 10);
+    off_restored.feed(&off_bytes);
+    assert_eq!(off_restored.cursor().col, off_col);
+    assert_eq!(cell_widths(&off_restored, 0, off_col), vec![1, 1, 1, 1, 1]);
+    off_restored.feed(b"\x1b[?2027$p");
+    assert_eq!(
+        replies(&mut off_restored),
+        vec!["\x1b[?2027;2$y".to_owned()]
+    );
+}
