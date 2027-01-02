@@ -13,7 +13,7 @@ pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
-use crate::engine::git_cli::validate_repo;
+use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
     bounded_pr_page_size, is_github_host, outcome, remote_choice, ssh_alias, validate_gh_body,
     GitHubContext, IssueInfo, PrMergeMethod, PrState, PullRequestDetail, PullRequestDiff,
@@ -619,6 +619,114 @@ pub(crate) fn discover_named_forge_remote(
         }
         picked => Ok(picked),
     }
+}
+
+/// Refuses to open a pull or merge request from `branch` when that branch is
+/// pushed to another project than `named`: only its bare name is sent, which
+/// would mean whatever `named` has under it. `head_remote` is the remote the
+/// branch is pushed to for this request. Without it, git's configuration and
+/// what was last seen on the remotes say where the branch is; a branch they say
+/// nothing about is left to the forge.
+pub(crate) fn ensure_head_in_project(
+    repo_path: &str,
+    named: &NamedForgeRemote,
+    branch: &str,
+    head_remote: Option<&str>,
+) -> Result<(), CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let pushed_to = match head_remote.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => name.to_string(),
+        None => match branch_push_remote(&repo, &named.remote_name, branch)? {
+            Some(name) => name,
+            None => return Ok(()),
+        },
+    };
+    let remote_v = git_text(&repo, &["remote", "-v"])?;
+    if pushes_to_project(
+        &remote_v,
+        &pushed_to,
+        &named.repo,
+        &configured_self_hosted_gitlab_hosts(),
+    ) {
+        return Ok(());
+    }
+    let noun = named.repo.kind.pr_noun().to_ascii_lowercase();
+    Err(CommandError::plain(format!(
+        "A {noun} into {} cannot be opened from `{branch}` on the remote `{pushed_to}`: that remote does not push to this project, and opening one from a fork is not supported on {} yet. Push `{branch}` to {0} first, then try again.",
+        named.repo.slug(),
+        named.repo.kind.label()
+    )))
+}
+
+/// The remote git pushes `branch` to. None when git names no remote, or when the
+/// branch is on `home` whatever git names: there at its local tip, or there and
+/// never seen on the remote git names.
+fn branch_push_remote(
+    repo: &std::path::Path,
+    home: &str,
+    branch: &str,
+) -> Result<Option<String>, CommandError> {
+    let local = format!("refs/heads/{branch}");
+    let listed = git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(push:remotename)",
+            &local,
+        ],
+    )?;
+    let Some((tip, configured)) = listed.trim().split_once(' ') else {
+        return Ok(None);
+    };
+    // `.` is a branch that follows another local one.
+    if matches!(configured, "" | ".") {
+        return Ok(None);
+    }
+    if configured == home {
+        return Ok(Some(home.to_string()));
+    }
+    let on_home = format!("refs/remotes/{home}/{branch}");
+    let on_configured = format!("refs/remotes/{configured}/{branch}");
+    let seen = git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            &on_home,
+            &on_configured,
+        ],
+    )?;
+    let oid_of = |wanted: &str| {
+        seen.lines()
+            .filter_map(|line| line.trim().split_once(' '))
+            .find_map(|(oid, name)| (name == wanted).then_some(oid))
+    };
+    let at_home =
+        oid_of(&on_home).is_some_and(|oid| oid == tip || oid_of(&on_configured).is_none());
+    Ok((!at_home).then(|| configured.to_string()))
+}
+
+/// Whether one of the URLs `remote` pushes to is `project`. A remote can push to
+/// another repository than it fetches from.
+fn pushes_to_project(
+    remote_v: &str,
+    remote: &str,
+    project: &ForgeRepoRef,
+    self_hosted_gitlab_hosts: &[String],
+) -> bool {
+    remote_v
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (name, url) = (parts.next()?, parts.next()?);
+            (name == remote && parts.next() == Some("(push)")).then_some(url)
+        })
+        .filter_map(|url| classify_remote_url(url, self_hosted_gitlab_hosts))
+        .any(|pushed| {
+            pushed.kind == project.kind
+                && pushed.host.eq_ignore_ascii_case(&project.host)
+                && pushed.full_path.eq_ignore_ascii_case(&project.full_path)
+        })
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -1476,6 +1584,67 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert_eq!(picked.remote_name, "origin");
         assert_eq!(picked.repo.kind, ForgeKind::GitLab);
         assert_eq!(picked.repo.slug(), "acme/service");
+    }
+
+    /// Only the bare branch name is sent, so a branch that is on a fork would
+    /// open from whatever the project has under that name.
+    #[test]
+    fn a_head_branch_pushed_to_another_project_is_refused() {
+        use crate::test_support::git_in;
+
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let path = repo.to_string_lossy().to_string();
+        for (name, url) in [
+            ("origin", "https://gitlab.com/acme/app.git"),
+            ("same", "git@gitlab.com:Acme/App.git"),
+            ("fork", "https://gitlab.com/me/app.git"),
+            ("split", "https://gitlab.com/acme/app.git"),
+        ] {
+            git_in(repo, &["remote", "add", name, url]);
+        }
+        git_in(
+            repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "split",
+                "https://gitlab.com/me/app.git",
+            ],
+        );
+        git_in(repo, &["commit", "--allow-empty", "-m", "base"]);
+        git_in(repo, &["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+        git_in(repo, &["commit", "--allow-empty", "-m", "newer"]);
+        git_in(repo, &["branch", "feat"]);
+
+        let named =
+            pick_forge_remote("origin\thttps://gitlab.com/acme/app.git (fetch)\n", &[]).unwrap();
+        let judge = |head_remote: Option<&str>| {
+            ensure_head_in_project(&path, &named, "feat", head_remote)
+                .map_err(CommandError::into_message)
+        };
+
+        judge(Some("origin")).expect("the project itself");
+        judge(Some("same")).expect("the same project under another name");
+        for elsewhere in ["fork", "split", "gone"] {
+            let refused = judge(Some(elsewhere)).unwrap_err();
+            assert!(
+                refused.contains(&format!("on the remote `{elsewhere}`")),
+                "{refused}"
+            );
+        }
+
+        // Without a remote in the request, git's configuration says where it is.
+        judge(None).expect("nothing says the branch is elsewhere");
+        git_in(repo, &["config", "branch.feat.remote", "fork"]);
+        git_in(repo, &["config", "branch.feat.merge", "refs/heads/feat"]);
+        judge(None).expect("seen on the project only");
+        git_in(repo, &["update-ref", "refs/remotes/fork/feat", "feat"]);
+        let refused = judge(None).unwrap_err();
+        assert!(refused.contains("on the remote `fork`"), "{refused}");
+        git_in(repo, &["update-ref", "refs/remotes/origin/feat", "feat"]);
+        judge(None).expect("the project has the same commit");
     }
 
     #[test]

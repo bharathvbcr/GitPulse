@@ -750,10 +750,11 @@ fn resolve_non_github_source_branch(
 /// gate checks used by GitHub actions.
 fn run_non_github_pr_action(
     repo_path: &str,
-    repo: &crate::github::forge::ForgeRepoRef,
+    named: &crate::github::forge::NamedForgeRemote,
     action: &crate::github::PrAction,
     shown_repository: &str,
 ) -> Result<Guarded<String>, CommandError> {
+    let repo = &named.repo;
     verify_shown_non_github_forge(repo, shown_repository)?;
     let provider = crate::github::forge::non_github_provider(repo.kind)?;
     let caps = provider.capabilities();
@@ -768,6 +769,7 @@ fn run_non_github_pr_action(
             override_preflight,
             override_reason,
             head,
+            head_remote,
             labels,
             ..
         } => {
@@ -779,6 +781,12 @@ fn run_non_github_pr_action(
                 )));
             }
             let source_branch = resolve_non_github_source_branch(repo_path, head.as_deref())?;
+            crate::github::forge::ensure_head_in_project(
+                repo_path,
+                named,
+                &source_branch,
+                head_remote.as_deref(),
+            )?;
             coordinator.enforce_create_gate(
                 repo_path,
                 &crate::github::PrCreateGate {
@@ -969,7 +977,7 @@ pub async fn cmd_github_pr_action(
         if crate::github::discover_github_remote(&repo_path)?.is_none() {
             if let Some(named) = crate::github::forge::discover_named_forge_remote(&repo_path)? {
                 if named.repo.kind != crate::github::forge::ForgeKind::GitHub {
-                    return run_non_github_pr_action(&repo_path, &named.repo, &action, &repository);
+                    return run_non_github_pr_action(&repo_path, &named, &action, &repository);
                 }
             }
         }
@@ -1135,12 +1143,19 @@ pub async fn cmd_github_pr_create_check(
                         override_preflight,
                         override_reason,
                         head,
+                        head_remote,
                         ..
                     } = &action
                     else {
                         return Err("Only a new pull request is checked before it is sent".into());
                     };
                     let branch = resolve_non_github_source_branch(&repo_path, head.as_deref())?;
+                    crate::github::forge::ensure_head_in_project(
+                        &repo_path,
+                        &named,
+                        &branch,
+                        head_remote.as_deref(),
+                    )?;
                     crate::github::PrCoordinator::for_repo(&repo_path).check_create_gate(
                         &repo_path,
                         &crate::github::PrCreateGate {
