@@ -274,6 +274,26 @@ mod contract_digest_tests {
             "non-string contract_digest must be rejected as a protocol error"
         );
     }
+
+    #[test]
+    fn contract_takes_tickets_and_digest_matches_synced_schema() {
+        use sha2::{Digest as _, Sha256};
+
+        const {
+            assert!(
+                CONTRACT_TAKES_TICKETS,
+                "CONTRACT_TAKES_TICKETS must be true when synced with a ticket-capable Manvi serve.ops.schema.json"
+            );
+        }
+        let schema_bytes =
+            include_bytes!("../../../packages/shared-contracts/serve.ops.schema.json");
+        let digest = Sha256::digest(schema_bytes);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            COMPILED_CONTRACT_DIGEST, hex,
+            "COMPILED_CONTRACT_DIGEST must match packages/shared-contracts/serve.ops.schema.json"
+        );
+    }
 }
 
 #[cfg(test)]
