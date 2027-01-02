@@ -63,7 +63,7 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
-  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadSidebarPullRequests, loadSidebarPushMenu,loadSlotHost, loadWorktreesPanel } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadSidebarPullRequests, loadSidebarPushMenu, loadSlotHost, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
