@@ -43,6 +43,7 @@ pub enum PackEntryKind {
     LedgerSqlite,
     TerminalSessionsSqlite,
     TerminalSessionsJsonl,
+    RepoRecordsSqlite,
     DevmapSqlite,
     StackLeaseJson,
     StackBaseSqlite,
@@ -109,6 +110,8 @@ pub struct UnpackReport {
     pub dest_repo_path: String,
     pub restored_entries: Vec<String>,
     pub rebound_terminal_rows: usize,
+    #[serde(default)]
+    pub rebound_campaign_rows: usize,
     pub includes_refs: bool,
     /// Trust entries the archive held, none of which was installed.
     pub trust_entries_ignored: usize,
@@ -349,6 +352,20 @@ pub fn pack_workspace(opts: &PackOptions) -> Result<PackReport, String> {
             add_staged(
                 PackEntryKind::TerminalSessionsJsonl,
                 crate::terminal::session_ledger::SESSION_LEDGER_FILE,
+                dst,
+            )?;
+        }
+
+        // 3b. Unified campaign & restack records (`repo-records.v1.sqlite`)
+        let repo_records_src = crate::repo_records_store::db_path_in(&opts.profile_dir);
+        if repo_records_src.is_file() {
+            let dst = stage.join(crate::repo_records_store::REPO_RECORDS_DB_FILE);
+            snapshot_sqlite(&repo_records_src, &dst)?;
+            verify_sqlite_quick_check(&dst)?;
+            crate::repo_records_store::validate_sqlite_store(&dst)?;
+            add_staged(
+                PackEntryKind::RepoRecordsSqlite,
+                crate::repo_records_store::REPO_RECORDS_DB_FILE,
                 dst,
             )?;
         }
@@ -625,6 +642,19 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                     verify_sqlite_quick_check(path)?;
                     crate::terminal::session_ledger::validate_sqlite_session_ledger(path)?;
                 }
+                PackEntryKind::RepoRecordsSqlite => {
+                    verify_sqlite_quick_check(path)?;
+                    crate::repo_records_store::validate_sqlite_store(path)?;
+                    if !opts.force {
+                        let existing = crate::repo_records_store::db_path_in(&opts.profile_dir);
+                        if existing.exists() {
+                            return Err(format!(
+                                "destination profile already contains live state ({}); refusing to overwrite without `--force`",
+                                existing.display()
+                            ));
+                        }
+                    }
+                }
                 PackEntryKind::DevmapSqlite => {
                     devmap_store::seed::verify_staged_integrity(path).map_err(|e| {
                         format!("unpacked devmap.sqlite failed integrity check: {e}")
@@ -712,6 +742,10 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                     opts.profile_dir
                         .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
                 ),
+                PackEntryKind::RepoRecordsSqlite => (
+                    &opts.profile_dir,
+                    crate::repo_records_store::db_path_in(&opts.profile_dir),
+                ),
                 PackEntryKind::LedgerSqlite => {
                     (&dest_canon, dest_canon.join(".devcouncil/ledger.sqlite"))
                 }
@@ -742,6 +776,7 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
         // Phase 3: Atomically install verified staged artifacts into destination.
         let mut restored_entries = Vec::new();
         let mut rebound_terminal_rows = 0usize;
+        let mut rebound_campaign_rows = 0usize;
         let mut trust_entries_ignored = 0usize;
         for ((entry, path), place) in extracted.iter().zip(&places) {
             let Some((folder, dest)) = place else {
@@ -806,6 +841,18 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                     remove_sqlite_logs(dest);
                     restored_entries.push(entry.rel_path.clone());
                 }
+                PackEntryKind::RepoRecordsSqlite => {
+                    rebound_campaign_rows = crate::repo_records_store::rebind_campaigns_for_repo(
+                        path,
+                        &manifest.repo_id,
+                        Some(Path::new(&manifest.source_repo_root)),
+                        &dest_canon,
+                    )?;
+                    verify_sqlite_quick_check(path)?;
+                    install(folder, path, dest, Some(0o600))?;
+                    remove_sqlite_logs(dest);
+                    restored_entries.push(entry.rel_path.clone());
+                }
                 PackEntryKind::DevmapSqlite => {
                     install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
@@ -839,6 +886,7 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
             dest_repo_path: dest_canon.to_string_lossy().into_owned(),
             restored_entries,
             rebound_terminal_rows,
+            rebound_campaign_rows,
             includes_refs: manifest.includes_refs,
             trust_entries_ignored,
         })
@@ -1559,5 +1607,111 @@ mod tests {
             .expect("rebound sqlite session row must be visible");
         assert_eq!(offer.repo_path, repo_b_canon.to_string_lossy());
         assert_eq!(offer.cwd, repo_b_canon.join("crates/app").to_string_lossy());
+    }
+
+    #[test]
+    fn pack_and_unpack_roundtrip_with_repo_records_sqlite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        let profile_a = tmp.path().join("profile-a");
+        let profile_b = tmp.path().join("profile-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::create_dir_all(&profile_a).unwrap();
+        fs::create_dir_all(&profile_b).unwrap();
+        let git_a = make_git_dir(&repo_a);
+        let _git_b = make_git_dir(&repo_b);
+        let repo_a_canon = repo_a.canonicalize().unwrap();
+        let repo_b_canon = repo_b.canonicalize().unwrap();
+
+        let repo_id = crate::portable_repo_id::ensure_for_common_dir(&git_a).unwrap();
+        let db_a = crate::repo_records_store::db_path_in(&profile_a);
+        let conn_a = crate::repo_records_store::open_db(&db_a).unwrap();
+        let camp_payload = serde_json::json!({
+            "dag": {
+                "id": "camp-pack",
+                "repo_path": repo_a_canon.to_string_lossy(),
+                "nodes": [
+                    {
+                        "id": "n1",
+                        "worktree_path": repo_a_canon.join("lanes/n1").to_string_lossy()
+                    }
+                ]
+            }
+        })
+        .to_string();
+        crate::repo_records_store::put_campaign(&conn_a, &repo_id, "camp-pack", &camp_payload, 5)
+            .unwrap();
+        crate::repo_records_store::put_restack(
+            &conn_a,
+            &repo_id,
+            "2000-1",
+            r#"{"record":{"id":"2000-1","created_at_ms":2000}}"#,
+            2000,
+        )
+        .unwrap();
+        drop(conn_a);
+
+        let archive_path = tmp.path().join("records.waylode-pack");
+        let pack_report = pack_workspace(&PackOptions {
+            repo_path: repo_a_canon,
+            profile_dir: profile_a,
+            out_path: archive_path.clone(),
+            include_refs: false,
+        })
+        .unwrap();
+        assert!(
+            pack_report
+                .entries
+                .iter()
+                .any(|e| e == crate::repo_records_store::REPO_RECORDS_DB_FILE),
+            "expected repo-records.v1.sqlite in pack entries: {:?}",
+            pack_report.entries
+        );
+
+        // Refuse to overwrite an existing repo-records.v1.sqlite without `--force`.
+        let existing_profile = tmp.path().join("existing-profile");
+        fs::create_dir_all(&existing_profile).unwrap();
+        let _ = crate::repo_records_store::open_db(&crate::repo_records_store::db_path_in(
+            &existing_profile,
+        ))
+        .unwrap();
+        let err = unpack_workspace(&UnpackOptions {
+            archive_path: archive_path.clone(),
+            dest_repo_path: repo_b_canon.clone(),
+            profile_dir: existing_profile,
+            force: false,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains(crate::repo_records_store::REPO_RECORDS_DB_FILE),
+            "{err}"
+        );
+
+        let unpack_report = unpack_workspace(&UnpackOptions {
+            archive_path,
+            dest_repo_path: repo_b_canon.clone(),
+            profile_dir: profile_b.clone(),
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(unpack_report.rebound_campaign_rows, 1);
+
+        let db_b = crate::repo_records_store::db_path_in(&profile_b);
+        let conn_b = crate::repo_records_store::open_db(&db_b).unwrap();
+        let raw = crate::repo_records_store::get_campaign(&conn_b, &repo_id, "camp-pack")
+            .unwrap()
+            .expect("rebound campaign must be present");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["dag"]["repo_path"].as_str().unwrap(),
+            repo_b_canon.to_string_lossy()
+        );
+        assert_eq!(
+            parsed["dag"]["nodes"][0]["worktree_path"].as_str().unwrap(),
+            repo_b_canon.join("lanes/n1").to_string_lossy()
+        );
+        assert!(crate::repo_records_store::has_restack(&conn_b, &repo_id, "2000-1").unwrap());
     }
 }

@@ -2355,15 +2355,28 @@ fn the_backup_of_a_restack_stays_as_long_as_it_can_be_undone() {
 
     // Where the records cannot be read, nothing says which one is still needed.
     let extra = later("three");
-    let at = Store::open(repo.path())
-        .unwrap()
-        .dir
-        .join(format!("{id}.json"));
-    let record = std::fs::read(&at).unwrap();
-    std::fs::write(&at, "not json").unwrap();
+    let store = Store::open(repo.path()).unwrap();
+    let conn = rusqlite::Connection::open(&store.db_path).unwrap();
+    let record: String = conn
+        .query_row(
+            "SELECT payload_json FROM restacks WHERE record_id = ?1",
+            rusqlite::params![&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "UPDATE restacks SET payload_json = 'not json' WHERE record_id = ?1",
+        rusqlite::params![&id],
+    )
+    .unwrap();
     GitWriter::prune_op_snapshots(repo.arg(), now + 3600, 1, 60).unwrap_err();
     assert!(there(&backup) && there(&extra));
-    std::fs::write(&at, record).unwrap();
+    conn.execute(
+        "UPDATE restacks SET payload_json = ?1 WHERE record_id = ?2",
+        rusqlite::params![&record, &id],
+    )
+    .unwrap();
+    drop(conn);
 
     assert!(undo(repo.arg(), repo.path(), &id, &FREE).unwrap().undone);
     prune(now + 3600, 1);
@@ -2523,9 +2536,10 @@ fn an_interrupted_restack_is_reported_and_never_continued() {
         pid_identity: None,
         stack_before: Vec::new(),
     };
-    std::fs::write(
-        store.dir.join(format!("{}.json", record.id)),
-        serde_json::to_vec(&crashed).unwrap(),
+    let conn = rusqlite::Connection::open(&store.db_path).unwrap();
+    conn.execute(
+        "UPDATE restacks SET payload_json = ?1 WHERE record_id = ?2",
+        rusqlite::params![serde_json::to_string(&crashed).unwrap(), &record.id],
     )
     .unwrap();
     let tips: Vec<String> = steps.iter().map(|s| repo.tip(&s.branch)).collect();
@@ -2550,7 +2564,13 @@ fn an_interrupted_restack_is_reported_and_never_continued() {
     acknowledge(repo.path(), &record.id).unwrap();
     assert!(!records(repo.path()).unwrap()[0].interrupted);
 
-    std::fs::write(store.dir.join("0-broken.json"), b"{").unwrap();
+    let repo_id = crate::portable_repo_id::ensure_for_common_dir(&store.common_git_dir).unwrap();
+    conn.execute(
+        "INSERT INTO restacks (repo_id, record_id, payload_json, created_at_ms) VALUES (?1, ?2, ?3, 0)",
+        rusqlite::params![&repo_id, "0-broken", "{"],
+    )
+    .unwrap();
+    drop(conn);
     records(repo.path()).expect_err("an unreadable record is not an empty list");
 }
 
@@ -2565,8 +2585,9 @@ fn a_record_id_is_one_file_name() {
     let absolute = other_dir.path().join("beside");
     let absolute_str = absolute.to_string_lossy().into_owned();
     let overlong = "a".repeat(MAX_RECORD_ID_LEN + 1);
-    std::fs::create_dir_all(&store.dir).unwrap();
-    let beside = store.dir.join("../kept.json");
+    let state_parent = store.db_path.parent().unwrap();
+    std::fs::create_dir_all(state_parent).unwrap();
+    let beside = state_parent.join("kept.json");
     std::fs::write(&beside, b"{}").unwrap();
     store.remove("../kept");
     assert!(beside.exists(), "Store::remove stays inside the store");
@@ -2614,7 +2635,7 @@ fn a_record_id_is_one_file_name() {
             .expect_err(&format!("undo must reject id '{bad_id}'"));
     }
 
-    assert!(!store.dir.join("../../beside.json").exists());
+    assert!(!state_parent.join("../../beside.json").exists());
     assert!(!other_dir.path().join("beside.json").exists());
 }
 
@@ -2637,7 +2658,6 @@ fn only_full_commit_ids_of_a_record_reach_git() {
 
     // Nor is a record in the store read when one of its commits is not.
     let store = Store::open(repo.path()).unwrap();
-    std::fs::create_dir_all(&store.dir).unwrap();
     let stored = Stored {
         record: RestackRecord {
             id: "1700000000000-1".to_string(),
@@ -2667,11 +2687,17 @@ fn only_full_commit_ids_of_a_record_reach_git() {
         pid_start_ns: None,
         pid_identity: None,
     };
-    std::fs::write(
-        store.dir.join(format!("{}.json", stored.record.id)),
-        serde_json::to_vec_pretty(&stored).unwrap(),
+    let repo_id = crate::portable_repo_id::ensure_for_common_dir(&store.common_git_dir).unwrap();
+    let conn = crate::repo_records_store::open_db(&store.db_path).unwrap();
+    crate::repo_records_store::put_restack(
+        &conn,
+        &repo_id,
+        &stored.record.id,
+        &serde_json::to_string(&stored).unwrap(),
+        stored.record.created_at_ms,
     )
     .unwrap();
+    drop(conn);
     let error = undo(repo.arg(), repo.path(), &stored.record.id, &FREE)
         .expect_err("undo must not use the record");
     assert!(
@@ -2687,7 +2713,7 @@ fn a_record_with_a_bad_field_is_neither_written_nor_read() {
     let old_tip = repo.child("feat/child", "feat/parent");
     let fork = repo.tip("feat/parent");
     let store = Store::open(repo.path()).unwrap();
-    std::fs::create_dir_all(&store.dir).unwrap();
+    let scratch_dir = tempfile::tempdir().unwrap();
 
     let valid = RestackRecord {
         id: "1700000000000-7".to_string(),
@@ -2721,8 +2747,15 @@ fn a_record_with_a_bad_field_is_neither_written_nor_read() {
     assert_eq!(store.read_all().unwrap().len(), 1);
 
     // Mismatched file stem on disk must be rejected by read_record.
-    let wrong_stem = store.dir.join("1700000000000-999.json");
-    std::fs::copy(store.dir.join(format!("{}.json", valid.id)), &wrong_stem).unwrap();
+    let valid_stored = Stored {
+        record: valid.clone(),
+        stack_before: valid.stack_before.clone(),
+        pid: std::process::id(),
+        pid_start_ns: None,
+        pid_identity: None,
+    };
+    let wrong_stem = scratch_dir.path().join("1700000000000-999.json");
+    std::fs::write(&wrong_stem, serde_json::to_vec(&valid_stored).unwrap()).unwrap();
     read_record(&wrong_stem).expect_err("read_record must reject file stem mismatch");
     std::fs::remove_file(&wrong_stem).unwrap();
 
@@ -2784,7 +2817,7 @@ fn a_record_with_a_bad_field_is_neither_written_nor_read() {
         store
             .write(&bad)
             .expect_err(&format!("Store::write must reject {label}"));
-        let raw_path = store.dir.join(format!("{}.json", bad.id));
+        let raw_path = scratch_dir.path().join(format!("{}.json", bad.id));
         let stored = Stored {
             record: bad.clone(),
             stack_before: bad.stack_before.clone(),
@@ -2872,8 +2905,12 @@ fn a_restack_is_recorded_in_the_state_folder_and_not_in_the_repository() {
     assert!(!repo.path().join(".git/gitpulse/restacks").exists());
     let store = Store::open(repo.path()).unwrap();
     let state_dir = crate::path_layout::state_dir().unwrap();
-    assert!(store.dir.starts_with(state_dir.join("restacks")));
-    assert!(store.dir.join(format!("{id}.json")).is_file());
+    assert_eq!(
+        store.db_path,
+        state_dir.join(crate::repo_records_store::REPO_RECORDS_DB_FILE)
+    );
+    assert!(store.db_path.is_file());
+    assert!(store.has_record_in_store(&id));
 }
 
 #[test]
@@ -2887,8 +2924,12 @@ fn linked_worktree_shares_host_state_dir_restack_store() {
     let main_store = Store::open(repo.path()).unwrap();
     let wt_store = Store::open(&wt).unwrap();
     assert_eq!(
-        main_store.dir, wt_store.dir,
+        main_store.db_path, wt_store.db_path,
         "linked worktree and main checkout must resolve the same host-only restack store"
+    );
+    assert_eq!(
+        main_store.common_git_dir, wt_store.common_git_dir,
+        "linked worktree and main checkout must share one common git directory"
     );
 
     let after = repo.after(PostLandRestackMode::Auto, &FREE);

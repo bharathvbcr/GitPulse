@@ -1898,3 +1898,139 @@ fn an_export_can_leave_out_the_index() {
     assert_eq!(export(false), with_index);
     assert!(with_index.contains(&"workbench.sqlite".to_string()));
 }
+
+#[test]
+fn export_import_rebind_roundtrips_campaign_and_restack_sqlite_store() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("host-a").join("repo");
+    let repo_b = tmp.path().join("host-b").join("moved-repo");
+    let cfg_a = tmp.path().join("cfg-a");
+    let cfg_b = tmp.path().join("cfg-b");
+    fs::create_dir_all(&cfg_a).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_a);
+    create_minimal_git_repo(&repo_b);
+    let repo_a = repo_a.canonicalize().unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+
+    let repo_id =
+        waylode_lib::portable_repo_id::ensure_for_checkout(&repo_a).expect("portable_repo_id");
+    let db_a = waylode_lib::repo_records_store::db_path_in(&cfg_a);
+    let conn = waylode_lib::repo_records_store::open_db(&db_a).unwrap();
+    let camp_payload = serde_json::json!({
+        "dag": {
+            "id": "camp-migrate",
+            "title": "Migrate",
+            "repo_path": repo_a.to_string_lossy(),
+            "base_oid": "a".repeat(40),
+            "max_concurrency": 2,
+            "nodes": [
+                {
+                    "id": "n1",
+                    "worktree_path": repo_a.join(".worktrees/n1").to_string_lossy()
+                }
+            ],
+            "created_at_ms": 1,
+            "updated_at_ms": 2
+        }
+    })
+    .to_string();
+    waylode_lib::repo_records_store::put_campaign(
+        &conn,
+        &repo_id,
+        "camp-migrate",
+        &camp_payload,
+        2,
+    )
+    .unwrap();
+    waylode_lib::repo_records_store::put_restack(
+        &conn,
+        &repo_id,
+        "1000-1",
+        r#"{"record":{"id":"1000-1","created_at_ms":1000}}"#,
+        1000,
+    )
+    .unwrap();
+    drop(conn);
+
+    let archive = tmp.path().join("records-roundtrip.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: repo_a.clone(),
+        config_dir: cfg_a.clone(),
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .unwrap();
+    assert!(
+        export_rep
+            .included_stores
+            .iter()
+            .any(|s| s == waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE),
+        "expected repo-records.v1.sqlite in {:?}",
+        export_rep.included_stores
+    );
+
+    // `no_replace: true` must refuse to overwrite an existing profile's repo-records DB.
+    let existing_cfg = tmp.path().join("existing-cfg");
+    fs::create_dir_all(&existing_cfg).unwrap();
+    let existing_db = waylode_lib::repo_records_store::db_path_in(&existing_cfg);
+    let _ = waylode_lib::repo_records_store::open_db(&existing_db).unwrap();
+    let err = import_workspace(&ImportOptions {
+        archive_path: archive.clone(),
+        repo_root: repo_b.clone(),
+        config_dir: existing_cfg,
+        no_replace: true,
+    })
+    .unwrap_err();
+    assert!(
+        err.contains(waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE),
+        "{err}"
+    );
+
+    // Clean import into cfg_b restores both DB and portable_repo_id.
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .unwrap();
+    assert!(import_rep
+        .restored_stores
+        .iter()
+        .any(|s| s == waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE));
+    assert_eq!(
+        waylode_lib::portable_repo_id::read_for_checkout(&repo_b).as_deref(),
+        Some(repo_id.as_str())
+    );
+
+    // Rebind updates repo_path and in-repo worktree_path atomically.
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: repo_a,
+        new_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+    })
+    .unwrap();
+    assert!(rebind_rep.ok);
+    assert_eq!(rebind_rep.campaign_rows_updated, 1);
+
+    let db_b = waylode_lib::repo_records_store::db_path_in(&cfg_b);
+    let conn_b = waylode_lib::repo_records_store::open_db(&db_b).unwrap();
+    let raw = waylode_lib::repo_records_store::get_campaign(&conn_b, &repo_id, "camp-migrate")
+        .unwrap()
+        .expect("campaign must survive roundtrip");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["dag"]["repo_path"].as_str().unwrap(),
+        repo_b.to_string_lossy()
+    );
+    assert_eq!(
+        parsed["dag"]["nodes"][0]["worktree_path"].as_str().unwrap(),
+        repo_b.join(".worktrees/n1").to_string_lossy()
+    );
+    assert!(
+        waylode_lib::repo_records_store::has_restack(&conn_b, &repo_id, "1000-1").unwrap(),
+        "restack record must survive roundtrip"
+    );
+}

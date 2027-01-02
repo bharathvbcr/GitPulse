@@ -318,9 +318,10 @@ fn saves_and_loads_supervisor_in_host_state_dir() {
     assert!(saved_path.exists());
 
     let state_dir = crate::path_layout::state_dir().expect("state_dir");
-    assert!(
-        saved_path.starts_with(state_dir.join("campaigns")),
-        "campaign state must live under host state_dir: {}",
+    assert_eq!(
+        saved_path,
+        state_dir.join(crate::repo_records_store::REPO_RECORDS_DB_FILE),
+        "campaign state must live in the unified SQLite store under host state_dir: {}",
         saved_path.display()
     );
     let legacy_path = std::path::Path::new(repo_path)

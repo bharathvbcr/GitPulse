@@ -7,8 +7,10 @@
 //! folder a later version writes down is found as well, and a record that
 //! cannot be read is an error, not an answer.
 
-use crate::campaigns::dag::{campaign_store_dir, old_record_files, record_files, MAX_RECORD_BYTES};
+use crate::campaigns::dag::{campaign_store_dir, old_campaign_dir, record_files, MAX_RECORD_BYTES};
+use crate::engine::git_cli::resolve_git_common_dir;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// What the campaigns of a repository have to do with a folder.
@@ -24,14 +26,62 @@ pub(crate) enum NamedBy {
 /// Asks `names` about every text in the campaign records of `repo`, those that only an
 /// earlier version wrote included: their worktrees are found by their folders too.
 pub(crate) fn named_by(repo: &Path, names: &dyn Fn(&str) -> bool) -> Result<NamedBy, String> {
-    let mut files = campaign_store_dir(repo)
-        .and_then(|dir| record_files(&dir))
-        .map_err(|e| e.to_string())?;
-    files.extend(old_record_files(repo, &files).map_err(|e| e.to_string())?);
-    let mut found = NamedBy::Nothing;
-    for path in files {
+    let common = resolve_git_common_dir(repo).map_err(|e| e.into_message())?;
+    let mut records: Vec<(String, Value)> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    match crate::repo_records_store::resolve_repo_id_for_read(&common) {
+        crate::repo_records_store::ReadRepoIdentity::Portable(repo_id) => {
+            let db_path = crate::repo_records_store::db_path()?;
+            let mut conn = crate::repo_records_store::open_db(&db_path)?;
+            let outcome =
+                crate::repo_records_store::import_legacy_campaigns(&mut conn, &repo_id, &common)?;
+            if let Some((path, err)) = outcome.errors.first() {
+                return Err(format!(
+                    "the campaign record {} is unreadable: {err}",
+                    path.display()
+                ));
+            }
+            for (record_id, raw) in crate::repo_records_store::list_campaigns(&conn, &repo_id)? {
+                let record: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("the campaign record {record_id} is unreadable: {e}"))?;
+                seen_ids.insert(record_id.clone());
+                records.push((record_id, record));
+            }
+        }
+        crate::repo_records_store::ReadRepoIdentity::ReadOnlyFallback => {
+            let files = campaign_store_dir(repo)
+                .and_then(|dir| record_files(&dir))
+                .map_err(|e| e.to_string())?;
+            for path in files {
+                let record = read(&path).map_err(|e| {
+                    format!("the campaign record {} is unreadable: {e}", path.display())
+                })?;
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    seen_ids.insert(stem.to_owned());
+                    records.push((stem.to_owned(), record));
+                }
+            }
+        }
+    }
+
+    let old_dir = old_campaign_dir(repo).map_err(|e| e.to_string())?;
+    let old_files = record_files(&old_dir).map_err(|e| e.to_string())?;
+    for path in old_files {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if seen_ids.contains(stem) {
+            continue;
+        }
         let record = read(&path)
             .map_err(|e| format!("the campaign record {} is unreadable: {e}", path.display()))?;
+        records.push((stem.to_owned(), record));
+    }
+
+    let mut found = NamedBy::Nothing;
+    for (_id, record) in records {
         if !mentions(&record, names) {
             continue;
         }
