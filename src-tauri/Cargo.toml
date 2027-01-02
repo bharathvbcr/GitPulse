@@ -945,4 +945,9 @@ required-features = ["gui"]
 name = "incremental_graph_session_parity"
 required-features = ["gui"]
 
+# Calls waylode_lib::commands::cmd_github_pr_sync_refs, which the headless build omits.
+[[test]]
+name = "pr_sync_policy_gate"
+required-features = ["gui"]
+
 
