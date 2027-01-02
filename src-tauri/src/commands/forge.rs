@@ -322,6 +322,30 @@ pub async fn cmd_github_manvi_review(
     .await
 }
 
+/// Has Manvi review a local `base..head` branch range before opening a pull
+/// request. Enforces the same opt-in setting, policy lock, egress consent,
+/// model confirmation, and secret scan as [`cmd_github_manvi_review`].
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_github_manvi_review_branch(
+    repo_path: String,
+    base_ref: String,
+    head_ref: String,
+    title: String,
+    body: String,
+    consent: bool,
+    confirmed: crate::github::manvi_review::ManviReviewTarget,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::manvi_review::ManviReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::github::manvi_review::review_local_branch(
+            &workbench, &repo_path, &base_ref, &head_ref, &title, &body, consent, &confirmed,
+        )
+    })
+    .await
+}
+
 /// One page of a pull request's changed files, for a diff too large to load
 /// whole. Read-only and ungated, like [`cmd_github_pr_diff`].
 #[tauri::command(async)]

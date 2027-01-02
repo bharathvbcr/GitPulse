@@ -408,8 +408,9 @@
             return {
               number: args.number, head_oid: args.headOid, target: args.confirmed, recommendation: "changes_required", withheld: null,
               summary: "Two problems.", files_reviewed: 1, files_omitted: [], spent_usd: null, warnings: [],
+              comments: [], unanchored_findings: [], redaction: null, degraded: [], attestation: { status: "missing", key_id: "", detail: "" },
               findings: [2, 40].map(line => ({
-                severity: "high", summary: `Bad line ${line}`, note: "", quote: "", persona: "", path: "src/search.ts", line, line_at_head: true,
+                id: `f-${line}`, severity: "high", summary: `Bad line ${line}`, note: "", quote: "", persona: "", confidence: "", path: "src/search.ts", line, line_at_head: true,
               })),
             };
           case "cmd_lappi_pr_triage":
@@ -560,6 +561,7 @@
           completePrompt(true);
           const findingLinks = () => open.querySelectorAll('[data-testid="manvi-pr-review-jump"]');
           await until(() => findingLinks().length === 2);
+          inDiff("manvi-summary-jump-list").open = true;
           findingLinks()[1].click();
           await until(() => !!inDiff("pr-diff-jump-notice"));
           check("a finding on a line the diff leaves out says so", () =>
