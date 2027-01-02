@@ -117,6 +117,7 @@ const MAX_RELATED = 25;
 const relatedTasks = () => Array.from({length: relatedCount}, (_, i) => ({item_id: `ft-rel-${String(i).padStart(3, "0")}`, title: `Related task ${i}`, status: "todo"}));
 const unreviewedRelated = input => relatedTasks().filter(related => !(input.reviewed_related ?? []).includes(related.item_id)).slice(0, MAX_RELATED);
 const verdicts = new Map(), verdictReads = [], verificationRuns = [];
+let verifyRunFault = null;
 // Parent links as the store holds them (child id -> parent id). `items.lineage`
 // derives each card's parent and subtask progress from these and from the
 // tasks' status, as the host's one read over `work_item_links` does.
@@ -310,7 +311,7 @@ mockIPC(async (cmd, args) => {
       verdictReads.push([...input.ids]);
       return JSON.stringify({ok: true, items: Object.fromEntries(input.ids.filter(id => verdicts.has(id)).map(id => [id, verdicts.get(id)]))});
     }
-    case "verifications.run": verificationRuns.push(structuredClone(input)); return JSON.stringify({ok: true});
+    case "verifications.run": if (verifyRunFault) throw verifyRunFault; verificationRuns.push(structuredClone(input)); return JSON.stringify({ok: true});
     case "verifications.status": return JSON.stringify(verdicts.get(input.id) ?? {ok: true, state: "none", stale: false, record: null});
     // Each named live card's parent and how many of its live subtasks are Done.
     // A card the store does not hold is left out, so the board shows it as unknown.
@@ -1247,6 +1248,16 @@ if (params.has("check")) {
     check("the task sheet shows the verdict, a Verify action and the refine action",
       editor().querySelector('[data-testid="verification-chip"]').dataset.state === "passed"
       && Boolean(editor().querySelector('[data-testid="task-verify"]')) && Boolean(editor().querySelector('[data-testid="task-refine-ask"]')));
+    // A check that cannot start leaves no verdict behind, so the sheet's own line
+    // is the only place its reason can be read.
+    const noParent = "the commit has no parent, so there is no earlier revision to compare it with";
+    verifyRunFault = {code: "repository_unavailable", message: noParent};
+    editor().querySelector('[data-testid="task-verify"]').click(); await settle(300);
+    const verifyReason = () => editor().querySelector('[data-testid="task-verify-error"]')?.textContent ?? "";
+    check("a check that cannot start says why, and still does once the verdict is read again", verifyReason().includes(noParent));
+    verifyRunFault = null;
+    editor().querySelector('[data-testid="task-verify"]').click(); await settle(300);
+    check("the reason goes when the next press starts a check", verifyReason() === "" && verificationRuns.length > 0);
     // Post verify result: off until the repository opted in, and it asks first.
     const postButton = () => editor().querySelector('[data-testid="task-verify-post"]');
     check("Post verify result is disabled while the repository has not opted in", Boolean(postButton()) && postButton().disabled === true && verifyPosts.length === 0);

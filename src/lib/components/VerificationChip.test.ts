@@ -54,6 +54,14 @@ describe("the verdict chip", () => {
     expect(html(at("running"))).not.toContain("<details");
   });
 
+  it("says outright why a check could not run, not folded under a count of no criteria", () => {
+    const why = "the claimed commit has no parent, so there is no earlier revision to diff against";
+    const out = html(at("could_not_run", { record: { ...record, criteria: [], degraded: [why] } }));
+    expect(out).toContain(why);
+    expect(out).not.toContain("<details");
+    expect(out).not.toContain("0 criteria");
+  });
+
   it("says when the verdict is for an earlier commit", () => {
     expect(html(at("passed", { stale: true }))).toContain("for an earlier commit");
     expect(html(at("none", { stale: true }))).not.toContain("for an earlier commit");

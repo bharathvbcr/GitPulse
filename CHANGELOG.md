@@ -16,6 +16,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Page Down, End and the arrow keys scroll a diff after you click into it** in the main
   window, as they do in the diff's own window. The same goes for the other lists and
   files in a view.
+- **Verify says why a check could not start**, for example in a repository with a single
+  commit, where there is nothing to compare with. The reason used to disappear as soon
+  as the verdict was read again, and on a card an agent finished it was folded away
+  under "0 criteria".
 
 ## [0.2.0-beta.2] - 2026-12-27
 
