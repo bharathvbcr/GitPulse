@@ -9,9 +9,9 @@
     "Jarvis"
   ],
   "schemas": {
-    "devmap_store_current": 49,
+    "devmap_store_current": 48,
     "min_reader_schema_version": 48,
-    "extraction_schema_version": "161",
+    "extraction_schema_version": "159",
     "dc_store_schema": 12,
     "workbench_schema": 20,
     "host_contract_version": 4,

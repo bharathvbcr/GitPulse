@@ -379,7 +379,9 @@ mod tests {
     use std::process::Command;
 
     fn git_in(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let mut command = Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let out = command
             .args(args)
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "Test User")

@@ -2510,12 +2510,27 @@ fn evaluate_contract_compatibility(
     }
 }
 
+/// The DevCouncil-owned files of a shared-contracts bundle published before
+/// `devmap` reported them one by one: bundle version, bundle digest,
+/// `schema-versions/v1.json`, `devmap-tools.json`.
+///
+/// The `devmap` at `sidecar-pins.json` `devmap_rev` reports only the bundle. Its
+/// bundle digest covers Manvi's file and the release train too, so without this
+/// an edit to either would make Waylode refuse the build it pins itself.
+const DEVCOUNCIL_FILES_BY_BUNDLE: [(&str, &str, &str, &str); 1] = [(
+    "1.2.0",
+    "16cdecba6372ccc793ba86140b9db285003770d1ce80baa223ffcba54c2c6c6d",
+    "965313279b1bfc099bf6c2d6c2015937877fd7bea0403da897af11dda5af3f52",
+    "1b3f3e78f709a56f62d50d60e9bc3e6456bb65a9ad18f54b0cd57f126f7714ba",
+)];
+
 /// Validates `devmap` against DevCouncil-owned file digests (`schema-versions/v1.json`
 /// and `devmap-tools.json`) rather than the combined monolithic bundle digest so edits
 /// to Manvi's `serve.ops.schema.json` never invalidate `devmap` handshakes.
 ///
-/// Falls back to [`evaluate_contract_compatibility`] only when a legacy `devmap` binary
-/// omits both per-owner file digest fields.
+/// A `devmap` that omits both per-owner digests but names a bundle listed in
+/// [`DEVCOUNCIL_FILES_BY_BUNDLE`] is judged by that bundle's files, just as strictly.
+/// Any other falls back to [`evaluate_contract_compatibility`].
 fn evaluate_devmap_contract_compatibility(
     expected: &ExpectedContractManifest,
     actual_schema_versions_digest: Option<&str>,
@@ -2527,10 +2542,21 @@ fn evaluate_devmap_contract_compatibility(
     fn norm(opt: Option<&str>) -> Option<&str> {
         opt.map(str::trim).filter(|s| !s.is_empty())
     }
-    match (
+    let reported = (
         norm(actual_schema_versions_digest),
         norm(actual_devmap_tools_digest),
-    ) {
+    );
+    let files = match reported {
+        (None, None) => DEVCOUNCIL_FILES_BY_BUNDLE
+            .iter()
+            .find(|(version, digest, _, _)| {
+                norm(actual_version) == Some(*version)
+                    && norm(actual_bundle_digest) == Some(*digest)
+            })
+            .map_or((None, None), |(_, _, sv, tools)| (Some(*sv), Some(*tools))),
+        _ => reported,
+    };
+    match files {
         (Some(sv), Some(tools)) => {
             let mut mismatches = Vec::new();
             if sv != expected.schema_versions_digest {
@@ -4813,6 +4839,51 @@ done
             }
             other => panic!("expected devmap-tools mismatch, got {other:?}"),
         }
+    }
+
+    /// The `devmap` this build pins reports its bundle and no files. It has to be
+    /// accepted, and only while the DevCouncil files it was built with are ours.
+    #[test]
+    fn the_pinned_devmap_is_judged_by_the_files_of_the_bundle_it_names() {
+        let (version, digest, schema_versions, tools) = DEVCOUNCIL_FILES_BY_BUNDLE[0];
+        let check = |expected: &ExpectedContractManifest, digest: &str| {
+            evaluate_devmap_contract_compatibility(
+                expected,
+                None,
+                None,
+                Some(version),
+                Some(digest),
+                true,
+            )
+        };
+        let ours = ExpectedContractManifest {
+            version: env!("WAYLODE_CONTRACT_PACKAGE_VERSION").into(),
+            digest: env!("WAYLODE_CONTRACT_MANIFEST_DIGEST").into(),
+            schema_versions_digest: env!("WAYLODE_COMPAT_MANIFEST_DIGEST").into(),
+            devmap_tools_digest: env!("WAYLODE_DEVMAP_TOOLS_DIGEST").into(),
+            serve_ops_digest: env!("WAYLODE_SERVE_CONTRACT_DIGEST").into(),
+        };
+        assert_eq!(check(&ours, digest), ContractCheck::Match);
+
+        for moved in [
+            ExpectedContractManifest {
+                schema_versions_digest: "c".repeat(64),
+                devmap_tools_digest: tools.into(),
+                ..ours.clone()
+            },
+            ExpectedContractManifest {
+                schema_versions_digest: schema_versions.into(),
+                devmap_tools_digest: "d".repeat(64),
+                ..ours.clone()
+            },
+        ] {
+            assert!(matches!(check(&moved, digest), ContractCheck::Mismatch(_)));
+        }
+        // The same version with another digest is not that bundle.
+        assert!(matches!(
+            check(&ours, &"f".repeat(64)),
+            ContractCheck::Mismatch(_)
+        ));
     }
 
     #[test]
