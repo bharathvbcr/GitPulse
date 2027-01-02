@@ -6,6 +6,21 @@ rust-version = "1.100"
 description = "Isolated Stage 3 native GPUI view crate for Waylode (gated on Stages 1 & 2 owner sign-off)"
 license = "MIT OR Apache-2.0"
 
+# One crate for each part of the app, so that a change to one does not build the
+# others again. They share this crate's widgets (`src/kit`) and its lockfile.
+[workspace]
+members = ["surfaces/*"]
+resolver = "2"
+
+[workspace.dependencies]
+waylode-gpui-views = { path = "." }
+waylode = { path = "../../src-tauri", default-features = false }
+waylode-explorer = { path = "../../src-tauri/crates/waylode-explorer" }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+
 [lib]
 name = "waylode_gpui_views"
 path = "src/lib.rs"
@@ -31,6 +46,7 @@ window = ["dep:gpui_platform"]
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 rune = { version = "=0.14.2", default-features = false, features = ["std", "emit"] }
 waylode = { path = "../../src-tauri", default-features = false, optional = true }
 # Headless explorer model shared with the Tauri app (std + serde only).

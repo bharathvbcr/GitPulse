@@ -127,4 +127,4 @@ macro_rules! impl_buffer_input {
     };
 }
 
-pub(super) use impl_buffer_input;
+pub(crate) use impl_buffer_input;
