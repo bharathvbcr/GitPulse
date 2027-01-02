@@ -9,7 +9,9 @@
 //!
 //! Falls back transparently to `git_cli` for shallow repositories, grafts,
 //! replace refs, non-UTF-8 commit encodings, oversized commit graphs exceeding
-//! [`MAX_INPROCESS_HISTORY_WALK_COMMITS`], or any unreadable object/ref.
+//! [`MAX_INPROCESS_HISTORY_WALK_COMMITS`], pages past the caller's byte cap, or
+//! any unreadable object/ref. A walk whose caller has gone is refused, as a
+//! `git log` child would be stopped.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -18,6 +20,7 @@ use gix::bstr::ByteSlice;
 
 use crate::engine::gix_pool;
 use crate::engine::gix_refs::GixRead;
+use crate::engine::process::read_cancel;
 use crate::graph::RefScope;
 use crate::ipc_error::CommandError;
 
@@ -56,14 +59,77 @@ pub(crate) fn with_max_walk_commits<T>(cap: usize, body: impl FnOnce() -> T) -> 
     body()
 }
 
+/// Every in-process history walk that was started, answered or not: it leaves
+/// nothing in the process spawn log, so a test counting walks adds these to the
+/// `git log` children.
+#[cfg(test)]
+pub(crate) mod walk_log {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    /// The `(skip, count)` of each walk, by directory.
+    type Walks = HashMap<PathBuf, Vec<(usize, usize)>>;
+    static WALKS: Mutex<Option<Walks>> = Mutex::new(None);
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    fn key(dir: &Path) -> PathBuf {
+        crate::engine::process::canonicalize_plain(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(super) fn record(dir: &Path, skip: usize, count: usize) {
+        WALKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .entry(key(dir))
+            .or_default()
+            .push((skip, count));
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow().as_ref() {
+                hook();
+            }
+        });
+    }
+
+    /// The walks started in `dir` so far, in order.
+    pub(crate) fn walks_in(dir: &Path) -> Vec<(usize, usize)> {
+        WALKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|walks| walks.get(&key(dir)))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Runs `body`, calling `hook` as each of this thread's walks starts.
+    pub(crate) fn with_hook<T>(hook: impl Fn() + 'static, body: impl FnOnce() -> T) -> T {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let _clear = std::mem::DropGuard::new((), |()| {
+            HOOK.with(|slot| slot.borrow_mut().take());
+        });
+        body()
+    }
+}
+
 /// Runs an unfiltered topological history walk for `scope` and emits the
 /// `\x01`/`\x00`-delimited wire payload matching
 /// `git log --topo-order --skip=<skip> -n<count> --format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00`.
+///
+/// A page of more than `max_bytes` is not returned but left to `git_cli`, which
+/// cuts it at that cap. `Err` when trust or admission refuses the read, or when
+/// the caller is gone before the walk ends.
 pub(crate) fn topo_history_payload(
     repo: &Path,
     skip: usize,
     count: usize,
     scope: RefScope,
+    max_bytes: usize,
 ) -> Result<GixRead<String>, CommandError> {
     #[cfg(test)]
     if crate::engine::process::forced_failure_matches_arg("log") {
@@ -85,6 +151,9 @@ pub(crate) fn topo_history_payload(
         return Ok(GixRead::Value(String::new()));
     }
 
+    #[cfg(test)]
+    walk_log::record(repo, skip, count);
+
     let walk_cap = max_walk_commits();
     let mut parents_map: HashMap<gix::ObjectId, Vec<gix::ObjectId>> = HashMap::new();
     let mut committer_ts: HashMap<gix::ObjectId, i64> = HashMap::new();
@@ -103,6 +172,7 @@ pub(crate) fn topo_history_payload(
         if parents_map.contains_key(&oid) {
             continue;
         }
+        read_cancel::check()?;
         if parents_map.len() >= walk_cap {
             return Ok(GixRead::Fallback("walk_cap_exceeded"));
         }
@@ -173,6 +243,7 @@ pub(crate) fn topo_history_payload(
     // parsed by `git_reader::parse_history_record`.
     let mut out = String::with_capacity(selected.len() * 160);
     for (idx, oid) in selected.iter().enumerate() {
+        read_cancel::check()?;
         let Ok(obj) = gix_repo.find_object(*oid) else {
             return Ok(GixRead::Fallback("commit_lookup"));
         };
@@ -216,6 +287,9 @@ pub(crate) fn topo_history_payload(
         out.push('\x01');
         out.push_str(&String::from_utf8_lossy(author.email.as_ref()));
         out.push('\x00');
+        if out.len() > max_bytes {
+            return Ok(GixRead::Fallback("output_cap"));
+        }
     }
 
     Ok(GixRead::Value(out))
@@ -458,7 +532,8 @@ mod tests {
         let path_str = p.to_str().unwrap();
 
         with_max_walk_commits(2, || {
-            let res = topo_history_payload(p, 0, 50, RefScope::All).expect("topo_history_payload");
+            let res = topo_history_payload(p, 0, 50, RefScope::All, usize::MAX)
+                .expect("topo_history_payload");
             assert!(matches!(res, GixRead::Fallback("walk_cap_exceeded")));
 
             let (commits, labels) = spawn_labels_during(|| {
@@ -473,13 +548,47 @@ mod tests {
         });
     }
 
+    /// The page is whole or left to git: never a prefix passed off as a page.
+    #[test]
+    fn a_page_past_its_byte_cap_falls_back_to_git_cli() {
+        let dir = init_trusted_repo();
+        let p = dir.path();
+        let read = |cap| topo_history_payload(p, 0, 50, RefScope::All, cap).expect("read");
+        let GixRead::Value(page) = read(usize::MAX) else {
+            panic!("an uncapped page is answered in-process");
+        };
+        assert!(matches!(read(page.len()), GixRead::Value(text) if text == page));
+        assert!(matches!(
+            read(page.len() - 1),
+            GixRead::Fallback("output_cap")
+        ));
+    }
+
+    /// A caller that leaves while the walk runs gets the cancellation, neither
+    /// rows nor a fallback that would start a `git log` for nobody.
+    #[test]
+    fn a_walk_whose_caller_leaves_is_cancelled() {
+        let dir = init_trusted_repo();
+        let p = dir.path();
+        let scope = read_cancel::ReadScope::open(Some("rc-gix-history"));
+        let _in = scope.enter();
+        let read = walk_log::with_hook(
+            || {
+                read_cancel::cancel("rc-gix-history");
+            },
+            || topo_history_payload(p, 0, 50, RefScope::All, usize::MAX),
+        );
+        assert!(read.is_err_and(|err| read_cancel::is_cancelled_error(&err)));
+    }
+
     #[test]
     fn forced_failure_hook_routes_to_git_cli() {
         let dir = init_trusted_repo();
         let p = dir.path();
 
         with_forced_spawn_failure_of("log", || {
-            let res = topo_history_payload(p, 0, 50, RefScope::All).expect("topo_history_payload");
+            let res = topo_history_payload(p, 0, 50, RefScope::All, usize::MAX)
+                .expect("topo_history_payload");
             assert!(matches!(res, GixRead::Fallback("forced_spawn_failure")));
         });
     }

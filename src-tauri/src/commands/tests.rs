@@ -2232,7 +2232,8 @@ fn a_detached_head_still_repairs_the_stack() {
 
 /// S4-04 at the command's own arithmetic: the page the graph asks for at a
 /// cap that equals one history chunk (the default 5,000 over a 5,000-row
-/// chunk) is one `git log`, probe row included.
+/// chunk) is one walk, probe row included, whether it runs in-process or as a
+/// `git log`.
 #[test]
 fn the_default_graph_page_is_one_history_walk() {
     let _held = crate::engine::ref_cache::retention();
@@ -2240,6 +2241,8 @@ fn the_default_graph_page_is_one_history_walk() {
     let path = repo.to_str().unwrap();
     let chunk = 10;
     let before = crate::engine::process::spawn_log::spawns_in(&repo).len();
+    let in_process = || crate::engine::gix_history::walk_log::walks_in(&repo).len();
+    let walked_before = in_process();
     let rows = crate::engine::git_reader::with_history_chunk(chunk, || {
         crate::engine::ref_cache::eager(|| {
             GitReader::read_commit_history_paged(
@@ -2262,7 +2265,11 @@ fn the_default_graph_page_is_one_history_walk() {
         .iter()
         .filter(|argv| argv.iter().any(|a| a == "log"))
         .count();
-    assert_eq!(logs, 1, "cap + 1 rows over a chunk of cap rows");
+    assert_eq!(
+        logs + in_process() - walked_before,
+        1,
+        "cap + 1 rows over a chunk of cap rows"
+    );
 }
 
 // ---------------------------------------------------------------------------

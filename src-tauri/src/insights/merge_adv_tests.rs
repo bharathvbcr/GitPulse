@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::engine::process::{spawn_log, with_forced_spawn_failure_of};
+use crate::engine::worktree::read_log;
 use crate::test_support::{git_in, repo_with_worktrees, trust_repo, write};
 use std::path::{Path, PathBuf};
 
@@ -24,11 +25,14 @@ fn clock() -> worktree::ScanDeadline {
     worktree::ScanDeadline::after(Instant::now(), Duration::from_secs(120))
 }
 
+/// Per-HEAD reads of `repo` by either route: a `rev-list` child, or a walk in
+/// this process.
 fn head_reads(repo: &Path) -> usize {
-    spawn_log::spawns_in(repo)
+    let children = spawn_log::spawns_in(repo)
         .iter()
         .filter(|argv| argv.iter().any(|a| a == "--left-right"))
-        .count()
+        .count();
+    children + read_log::reads_of(read_log::Kind::AheadBehind, repo)
 }
 
 #[test]

@@ -1456,7 +1456,7 @@ mod tests {
     }
 
     /// The listings a refresh asks for all ride the cache: asked three times
-    /// over an idle repository, each starts one process.
+    /// over an idle repository, each is read once, in-process or by one child.
     #[test]
     fn every_refresh_listing_spawns_once_over_an_idle_repository() {
         let _held = retention();
@@ -1504,6 +1504,11 @@ mod tests {
         );
         assert_eq!(
             count("%(refname:short)%00%(objectname)%00%(contents"),
+            0,
+            "tag listing by child"
+        );
+        assert_eq!(
+            read_log::reads_of(read_log::Kind::TagListing, &fx.main),
             1,
             "tag listing"
         );
@@ -1517,7 +1522,12 @@ mod tests {
             "graph decorations"
         );
         // One walk per scope, however often the graph reloads.
-        assert_eq!(count("--topo-order"), 2, "history walks");
+        assert_eq!(count("--topo-order"), 0, "history walks by child");
+        assert_eq!(
+            crate::engine::gix_history::walk_log::walks_in(&fx.main),
+            [(0, 50), (0, 50)],
+            "history walks"
+        );
         let exact = |args: &[&str]| {
             spawned
                 .iter()

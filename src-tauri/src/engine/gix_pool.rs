@@ -571,7 +571,8 @@ pub(crate) fn is_ancestor(
 
 /// In-process equivalent of `git rev-list --left-right --count <base>...<tip>`,
 /// returning `(ahead, behind)` where `ahead` is commits reachable from `tip`
-/// only and `behind` is commits reachable from `base` only.
+/// only and `behind` is commits reachable from `base` only. A caller that has
+/// gone is refused, so a pass over many tips stops as it did on git children.
 pub(crate) fn ahead_behind_revs(
     repo_path: &Path,
     tip_rev: &str,
@@ -581,6 +582,7 @@ pub(crate) fn ahead_behind_revs(
     if crate::engine::process::forced_failure_matches_arg("rev-list") {
         return Ok(None);
     }
+    crate::engine::process::read_cancel::check()?;
     let Some(repo) = open_repo(repo_path, "gix rev-list")? else {
         return Ok(None);
     };
@@ -1483,12 +1485,22 @@ mod tests {
         assert!(unborn.commits.is_empty());
         assert!(!unborn.truncated);
 
-        git_in(&repo, &["config", "user.name", "Test"]);
-        git_in(&repo, &["config", "user.email", "one@example.com"]);
+        // `git_in` names its own identity on the command line, over any the
+        // repository configures, so the author is named on the commit. The
+        // committer stays `git_in`'s: the sample must hold the author.
         for i in 1..=3 {
             write(&repo, &format!("f{i}.txt"), &format!("{i}\n"));
             git_in(&repo, &["add", "."]);
-            git_in(&repo, &["commit", "-q", "-m", &format!("c{i}")]);
+            git_in(
+                &repo,
+                &[
+                    "commit",
+                    "-q",
+                    "--author=One <one@example.com>",
+                    "-m",
+                    &format!("c{i}"),
+                ],
+            );
         }
         let head = git_stdout(&repo, &["rev-parse", "HEAD"]).trim().to_string();
 
