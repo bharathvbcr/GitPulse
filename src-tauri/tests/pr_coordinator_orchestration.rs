@@ -340,3 +340,435 @@ fn plan_dry_run_unifies_devmap_and_stacked_order_surfaces_metadata_and_quarantin
     assert_eq!(plan1.plan_hash, plan2.plan_hash);
     assert!(plan2.order_from_cache);
 }
+
+/// Seeds a live DevMap SQLite store + CSR sidecar without `code_graph.json` or
+/// `repo_map.json`, recording `src/app.rs::app` -> `src/core.rs::core`.
+fn seed_live_devmap_store_and_csr(repo: &Path) -> String {
+    let canon = repo.canonicalize().unwrap();
+    let head_sha = git(&canon, &["rev-parse", "HEAD"]);
+    let scanned = devmap_extract::scan_tree(&canon).unwrap();
+    let hashes: std::collections::BTreeMap<String, u64> = scanned
+        .file_hashes()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+    let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+        grammar: "rust".to_string(),
+        grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+    })
+    .unwrap();
+
+    let db = waylode_lib::codeintel::devmap_db_path(&canon.to_string_lossy());
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = devmap_store::Store::open(&db).unwrap();
+    store.bind_repo_root(&canon).unwrap();
+    drop(store);
+
+    let root_str = canon.to_string_lossy().into_owned();
+    let app_len = fs::read_to_string(canon.join("src/app.rs")).unwrap().len() as i64;
+    let core_len = fs::read_to_string(canon.join("src/core.rs")).unwrap().len() as i64;
+    let ui_len = fs::read_to_string(canon.join("src/ui.rs")).unwrap().len() as i64;
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+         VALUES (1, 1.0, ?1, ?2, ?3)",
+        (
+            &head_sha,
+            r#"{"total_files":3,"total_symbols":3,"total_edges":1,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+            &root_str,
+        ),
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE generations SET analysis_json = json_set(analysis_json, '$.resolver_epoch', ?1)",
+        [devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH],
+    )
+    .unwrap();
+
+    let entries = [
+        ("src/app.rs", "app", app_len),
+        ("src/core.rs", "core", core_len),
+        ("src/ui.rs", "ui", ui_len),
+    ];
+    for (idx, (path, sym, span_end)) in entries.iter().enumerate() {
+        let id = (idx + 1) as i64;
+        let raw_hash = *hashes.get(*path).expect("scanned hash");
+        conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
+            .unwrap();
+        let extraction_json = serde_json::json!({
+            "file_path": *path,
+            "language": "rust",
+            "content_hash": raw_hash,
+            "parse_outcome": "Clean",
+            "symbols": [{
+                "name": *sym,
+                "qualified_name": format!("{path}::{sym}"),
+                "kind": "Function",
+                "span": { "start_byte": 0, "end_byte": *span_end as usize },
+                "is_exported": true
+            }],
+            "imports": [],
+            "calls": []
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language,
+                parse_outcome_json, engine_json, extraction_json,
+                entry_wiring_json, grammar_version, analyzer_version)
+             VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+            (
+                id,
+                raw_hash as i64,
+                &engine_json,
+                &extraction_json,
+                &grammar_ver,
+                &analyzer_ver,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+             VALUES (?1, ?1, 1, NULL)",
+            [id],
+        )
+        .unwrap();
+        let qname = format!("{path}::{sym}");
+        conn.execute(
+            "INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind,
+                span_start, span_end, is_exported)
+             VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+            (id, *sym, &qname, *span_end),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+             VALUES (?1, ?2, ?3, ?4)",
+            (id << 24, *sym, &qname, *path),
+        )
+        .unwrap();
+    }
+    conn.execute_batch(include_str!("fixtures/devmap_edge_rows.sql"))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO edge_rows
+           (edge_id, source_file_id, target_file_id,
+            source_symbol, target_symbol, edge_kind, confidence,
+            valid_from, valid_to)
+         VALUES
+           (0, 1, 2, 'app', 'core', 'Calls', 0.95, 1, NULL)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = devmap_store::Store::open(&db).unwrap();
+    let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+    let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+    edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+    drop(store);
+    head_sha
+}
+
+#[test]
+fn live_devmap_store_orders_callee_before_caller_and_feeds_dry_run_with_stacked_branch() {
+    common::unmetered_spawns();
+    let dir = init_repo();
+    let repo = dir.path();
+    let base_sha = seed_live_devmap_store_and_csr(repo);
+
+    assert!(!waylode_lib::devmap::viz::code_graph_path(repo).exists());
+    assert!(!waylode_lib::devmap::repo_map_path(repo).exists());
+
+    // PR #10 modifies caller (src/app.rs); PR #20 modifies callee (src/core.rs);
+    // PR #21 is stacked on PR #20.
+    let _sha10 = commit_pr_ref(
+        repo,
+        10,
+        "main",
+        "src/app.rs",
+        "pub fn app() -> i32 { 20 }\n",
+        "pr10 caller",
+    );
+    let _sha20 = commit_pr_ref(
+        repo,
+        20,
+        "main",
+        "src/core.rs",
+        "pub fn core() -> i64 { 10 }\n",
+        "pr20 callee",
+    );
+    let _sha21 = commit_pr_ref(
+        repo,
+        21,
+        &format!("{PR_REF_PREFIX}20"),
+        "src/ui.rs",
+        "pub fn ui() -> i32 { 30 }\n",
+        "pr21 stacked on pr20",
+    );
+
+    let objects_before = collect_git_objects(repo);
+    let req = PrPlanRequest {
+        repo_path: repo.to_string_lossy().to_string(),
+        base_ref: Some("main".to_string()),
+        ..Default::default()
+    };
+    let plan = plan_dry_run(&req).expect("plan_dry_run with live DevMap store");
+    let objects_after = collect_git_objects(repo);
+    assert_eq!(
+        objects_before, objects_after,
+        "live DevMap dry-run must not mutate .git/objects"
+    );
+    assert!(
+        plan.devmap_available,
+        "expected live DevMap store to be available; warnings={:?}",
+        plan.warnings
+    );
+    assert!(
+        plan.cycles.is_empty(),
+        "unexpected cycles: {:?}",
+        plan.cycles
+    );
+
+    let pos = |pr: u64| {
+        plan.actions
+            .iter()
+            .position(|a| a.pr_number == pr)
+            .unwrap_or_else(|| panic!("PR #{pr} missing"))
+    };
+    assert!(
+        pos(20) < pos(10),
+        "callee PR #20 must precede caller PR #10 via live DevMap CSR; deps={:?}",
+        plan.dependencies
+    );
+    assert!(
+        pos(20) < pos(21),
+        "stacked parent PR #20 must precede child PR #21"
+    );
+    assert!(
+        plan.dependencies.iter().any(|e| {
+            e.upstream_pr == 20
+                && e.downstream_pr == 10
+                && e.basis == "symbol_call"
+                && !e.evidence.is_empty()
+        }),
+        "expected symbol_call edge 20 -> 10 with symbol evidence, got: {:?}",
+        plan.dependencies
+    );
+    assert!(plan
+        .dependencies
+        .iter()
+        .any(|e| { e.upstream_pr == 20 && e.downstream_pr == 21 && e.basis == "stacked_branch" }));
+
+    // Advancing the live DevMap store generation without touching JSON exports
+    // must invalidate PrCoordinator cache.
+    let plan_cached = plan_dry_run(&req).expect("cached plan_dry_run");
+    assert!(plan_cached.order_from_cache);
+
+    let canon = repo.canonicalize().unwrap();
+    let db = waylode_lib::codeintel::devmap_db_path(&canon.to_string_lossy());
+    let root_str = canon.to_string_lossy().into_owned();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+         VALUES (2, 2.0, ?1, ?2, ?3)",
+        (
+            &base_sha,
+            r#"{"total_files":3,"total_symbols":3,"total_edges":1,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+            &root_str,
+        ),
+    )
+    .unwrap();
+    drop(conn);
+    let store = devmap_store::Store::open(&db).unwrap();
+    let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+    let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+    edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+    drop(store);
+
+    let plan_after_gen = plan_dry_run(&req).expect("post-generation plan_dry_run");
+    assert!(
+        !plan_after_gen.order_from_cache,
+        "advancing live DevMap store generation must invalidate cached PrOrderReport"
+    );
+}
+
+#[test]
+fn repo_map_symmetric_subsystem_neighbors_avoid_false_cycles_in_snapshot() {
+    common::unmetered_spawns();
+    let dir = init_repo();
+    let repo = dir.path();
+    let base_sha = git(repo, &["rev-parse", "main"]);
+
+    let sha10 = commit_pr_ref(
+        repo,
+        10,
+        "main",
+        "src/app.rs",
+        "pub fn app() -> i32 { 100 }\n",
+        "pr10",
+    );
+    let sha20 = commit_pr_ref(
+        repo,
+        20,
+        "main",
+        "src/core.rs",
+        "pub fn core() -> i32 { 200 }\n",
+        "pr20",
+    );
+
+    let rm_path = waylode_lib::devmap::repo_map_path(repo);
+    fs::create_dir_all(rm_path.parent().unwrap()).unwrap();
+    fs::write(
+        &rm_path,
+        serde_json::to_string(&serde_json::json!({
+            "subsystems": [
+                {
+                    "area": "app_sub",
+                    "entry_points": ["src/app.rs"],
+                    "neighbors": ["core_sub"]
+                },
+                {
+                    "area": "core_sub",
+                    "entry_points": ["src/core.rs"],
+                    "neighbors": ["app_sub"]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cache_dir = TempDir::new().unwrap();
+    let coord = PrCoordinator::with_cache_dir(
+        repo.to_path_buf(),
+        cache_dir.path().to_path_buf(),
+        10 * 1024 * 1024,
+    );
+    let entries = vec![
+        PrSnapshotEntry {
+            number: 10,
+            title: "PR 10".into(),
+            head_ref: "pr-10".into(),
+            base_ref: "main".into(),
+            head_oid: sha10,
+            base_oid: Some(base_sha.clone()),
+            url: String::new(),
+            is_draft: false,
+        },
+        PrSnapshotEntry {
+            number: 20,
+            title: "PR 20".into(),
+            head_ref: "pr-20".into(),
+            base_ref: "main".into(),
+            head_oid: sha20,
+            base_oid: Some(base_sha),
+            url: String::new(),
+            is_draft: false,
+        },
+    ];
+
+    let report = coord.order_snapshot_from_entries(repo, entries, PrSnapshotOptions::default());
+    assert!(report.devmap_available);
+    assert!(
+        report.cycles.is_empty(),
+        "symmetric repo_map.json neighbors must produce zero false cycles: {:?}",
+        report.cycles
+    );
+    let nums: Vec<u64> = report.order.iter().map(|e| e.number).collect();
+    assert_eq!(nums, vec![10, 20]);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("symmetric") && w.contains("repo_map")),
+        "expected advisory warning for symmetric repo_map neighbors, got: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn live_devmap_store_missing_csr_falls_back_to_code_graph_with_warning() {
+    common::unmetered_spawns();
+    let dir = init_repo();
+    let repo = dir.path();
+    let base_sha = seed_live_devmap_store_and_csr(repo);
+
+    // Remove the CSR sidecar while leaving the live SQLite database and a
+    // static code_graph.json in place.
+    let canon = repo.canonicalize().unwrap();
+    let db = waylode_lib::codeintel::devmap_db_path(&canon.to_string_lossy());
+    let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+    fs::remove_file(&csr_path).expect("remove csr sidecar");
+    write_devmap_edge(repo, "src/app.rs", "src/core.rs");
+
+    let sha10 = commit_pr_ref(
+        repo,
+        10,
+        "main",
+        "src/app.rs",
+        "pub fn app() -> i32 { 101 }\n",
+        "pr10",
+    );
+    let sha20 = commit_pr_ref(
+        repo,
+        20,
+        "main",
+        "src/core.rs",
+        "pub fn core() -> i32 { 202 }\n",
+        "pr20",
+    );
+
+    let cache_dir = TempDir::new().unwrap();
+    let coord = PrCoordinator::with_cache_dir(
+        repo.to_path_buf(),
+        cache_dir.path().to_path_buf(),
+        10 * 1024 * 1024,
+    );
+    let entries = vec![
+        PrSnapshotEntry {
+            number: 10,
+            title: "PR 10".into(),
+            head_ref: "pr-10".into(),
+            base_ref: "main".into(),
+            head_oid: sha10,
+            base_oid: Some(base_sha.clone()),
+            url: String::new(),
+            is_draft: false,
+        },
+        PrSnapshotEntry {
+            number: 20,
+            title: "PR 20".into(),
+            head_ref: "pr-20".into(),
+            base_ref: "main".into(),
+            head_oid: sha20,
+            base_oid: Some(base_sha),
+            url: String::new(),
+            is_draft: false,
+        },
+    ];
+
+    let report = coord.order_snapshot_from_entries(repo, entries, PrSnapshotOptions::default());
+    assert!(report.devmap_available);
+    let nums: Vec<u64> = report.order.iter().map(|e| e.number).collect();
+    assert_eq!(
+        nums,
+        vec![20, 10],
+        "fallback to code_graph.json must still order callee #20 before caller #10"
+    );
+    assert!(report
+        .dependencies
+        .iter()
+        .any(|d| d.upstream_pr == 20 && d.downstream_pr == 10 && d.basis == "file_import"));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("CSR sidecar") && w.contains("falling back")),
+        "expected honest degradation warning when CSR sidecar is missing, got: {:?}",
+        report.warnings
+    );
+}
