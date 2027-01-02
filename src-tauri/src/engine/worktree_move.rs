@@ -230,6 +230,7 @@ fn follow_index(moved: &Relocated) -> Result<(), String> {
         old_root: moved.from[0].clone(),
         new_root: moved.to.clone(),
         config_dir,
+        old_common_git_dir: None,
     })
 }
 
