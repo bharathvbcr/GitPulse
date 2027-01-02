@@ -237,9 +237,10 @@ flowchart TD
     (`land_queue.post_land_restack` in `tools.json`), and turning on `auto` in the app
     asks in a system dialog. `auto` counts for landings in the app only: one with
     `waylode_worktree_merge_batch` or `waylode-worktree land-batch` names the branches
-    stacked on what landed, saves where each was cut, and moves none of them. The same holds for the switch that settles conflicts by
+    stacked on what landed, saves where each was cut, and moves none of them. The switch that settles conflicts by
     rule in single merges and restacks (`land_queue.auto_resolve_conflicts`, off by
-    default): no tool or repository turns it on, and once it is on,
+    default) is the person's too: no tool or repository turns it on, and turning it on in
+    the app asks in a system dialog. Unlike `auto`, it also counts for agents: once it is on,
     `waylode_worktree_merge` follows it and names the files it settled, in its answer and
     in the merge commit. Such a merge first has to pass the CI steps the merged tree itself
     defines, as in the Land Queue; a lane merged for a task has to pass the task's own
