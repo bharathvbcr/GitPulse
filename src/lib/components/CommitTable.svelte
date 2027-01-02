@@ -18,6 +18,8 @@
   import { isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
+  import { copyText } from "../desktop/clipboard";
+  import { toastStore } from "../stores/toastStore";
   import {
     AVATAR_STYLES,
     GRAPH_DENSITY_CONFIGS,
@@ -35,6 +37,7 @@
     buildRefsByCommit,
     countCommitsByAuthor,
   } from "../graph/graphDecorations";
+  import { resolveGraphRowAt } from "../graph/rowLookup";
   import { formatTimestamp } from "../ui/timestampStyle";
   import { acquireGpu2dContext } from "../canvas/gpuContext";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -43,9 +46,20 @@
     createOffscreenSurface,
   } from "../canvas/graphCache";
   import { paintGraphFrame } from "../canvas/graphComposite";
+  import {
+    computeCommitRowLayout,
+    createTextMeasureCache,
+    hitTestCommitRow,
+    paintCommitRowOverlay,
+    paintCommitRowStatic,
+    paintCommitSkeletonRow,
+    type CommitRowHit,
+    type PaintedRowsSummary,
+  } from "../canvas/commitRowCanvas";
   import { createFrameScheduler } from "../motion/frameScheduler";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
+  import { isKeyboardFocus } from "../dom/focusVisibility";
   import { prefersReducedMotion } from "../motion/easing";
   import { INITIAL_GRAPH_PAINT, stepGraphPaint, type GraphPaintState } from "../motion/graphPaint";
   import { nextLoadLimit } from "../stores/graphLimits";
@@ -83,23 +97,19 @@
     computeWindow,
     ensureNonEmptyWindow,
   } from "../dom/virtualWindow";
-
-  /**
-   * Rows drawn beyond the viewport on each side.
-   *
-   * The previous math used an asymmetric 5-above / 10-total band, which meant
-   * scrolling up exposed an unpainted edge sooner than scrolling down. The
-   * shared window applies this symmetrically.
-   */
-  const COMMIT_OVERSCAN = 8;
   import { LAYERS } from "../ui/layers";
   import GitCommit from "@lucide/svelte/icons/git-commit";
   import Loader from "@lucide/svelte/icons/loader";
-  import CommitRow from "./CommitRow.svelte";
+  import CommitContextMenu from "./CommitContextMenu.svelte";
   import EmptyState from "./EmptyState.svelte";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import GraphClipNotice from "./GraphClipNotice.svelte";
+
+  /** Rows drawn beyond the viewport on each side. */
+  const COMMIT_OVERSCAN = 8;
+  /** Gap between the graph gutter and the commit row text region (matches `pl-2`). */
+  const ROW_LEFT_PADDING = 8;
 
   let isLoadingMore = $state(false);
 
@@ -126,17 +136,15 @@
   let canvas: HTMLCanvasElement | null = $state(null);
   let scrollTop = $state(0);
   let containerHeight = $state(600);
+  let containerWidth = $state(1_200);
   let rootWidth = $state(1_200);
 
   const renderer = new GraphRenderer(GRAPH_DENSITY_CONFIGS[get(interfaceStore).density]);
   const scheduler = createFrameScheduler();
+  const textMeasureCache = createTextMeasureCache();
 
   // Every store field the canvas, the windowing math or an effect below keys
-  // on is read through a strictly-equal derived. graphStore, repoStore and
-  // interfaceStore publish a fresh object per emission (repoStore on every
-  // commit-message keystroke and status poll), so a bare `$store.field`
-  // inside an effect or a derived re-runs it on every unrelated publish:
-  // a repaint, a duplicate viewport IPC, or a lane-width re-measure.
+  // on is read through a strictly-equal derived.
   const uiDensity = $derived($interfaceStore.density);
   const graphWidthMode = $derived($interfaceStore.graphWidthMode);
   const timestampStyle = $derived($interfaceStore.timestampStyle);
@@ -146,6 +154,7 @@
   const graphHeadId = $derived($graphStore.headId);
   const graphLoading = $derived($graphStore.isLoading);
   const graphRefs = $derived($graphStore.refs);
+  const graphRowWindow = $derived($graphStore.rowWindow);
   const repoTags = $derived($repoStore.tags);
 
   let rowHeight = $derived(GRAPH_DENSITY_CONFIGS[uiDensity].rowHeight);
@@ -153,17 +162,22 @@
   let gpuCtx: CanvasRenderingContext2D | null = null;
   let attachedCanvas: HTMLCanvasElement | null = null;
   let hoveredCommitId: string | null = null;
-  let tooltipRow: (typeof filteredRows)[number] | null = $state(null);
+  let hoveredShaCommitId: string | null = null;
+  let copiedShaCommitId = $state<string | null>(null);
+  let copiedShaTimer: ReturnType<typeof setTimeout> | null = null;
+  let listHasKeyboardFocus = $state(false);
+  let activeCursorIndex = $state(-1);
+
+  let contextMenuState = $state<{
+    row: VisualCommitRow;
+    anchor: { x: number; y: number };
+  } | null>(null);
+
+  let tooltipRow: VisualCommitRow | null = $state(null);
   /** What the pointer landed on; shapes the tooltip's context strip. */
   let tooltipHitKind: GraphHitKind = $state("node");
   /** Connector hits: the merge point the hovered descent lands on. */
   let tooltipMergeTarget: VisualCommitRow | null = $state(null);
-  /**
-   * Who owns the open tooltip. Pointer cards are decorative duplicates of
-   * on-screen content and stay aria-hidden; a keyboard-focus card IS the
-   * user's UI, is exposed to assistive tech, and survives pointer misses
-   * until the row blurs or Escape dismisses it.
-   */
   let tooltipSource: "pointer" | "focus" = $state("pointer");
   /** Live-region text announcing the focused commit's graph context. */
   let focusAnnouncement = $state("");
@@ -171,9 +185,6 @@
   let tooltipTop = $state(0);
   let tooltipAnchorX = $state(16);
   let tooltipPlacement: TooltipPlacement = $state("below");
-  // Measured box of the rendered tooltip; the old hardcoded 320×190 lied
-  // about real height (wrapped summaries, ref-chip rows), so "fits below"
-  // could pin a taller box against the pane bottom with its caret adrift.
   let tooltipBoxWidth = $state(320);
   let tooltipBoxHeight = $state(190);
   let tooltipPointer: { x: number; y: number } | null = null;
@@ -183,31 +194,25 @@
   let lastFrameTime = 0;
 
   // Theme is resolved from the stylesheet once per theme change, never inside
-  // the per-frame paint path (getComputedStyle every frame thrashes style).
+  // the per-frame paint path.
   let cachedTheme: GraphTheme | null = null;
-  // Cached layout rects: getBoundingClientRect at pointer frequency forces
-  // synchronous layout; they are re-read only after scroll/resize/theme flips.
-  let gutterRect: DOMRect | null = null;
+  // Cached layout rects: re-read only after scroll/resize/theme flips.
+  let containerRect: DOMRect | null = null;
   let rootRect: DOMRect | null = null;
   // Pointer events are coalesced: the latest position wins, one hit test/frame.
   let pendingPointer: { x: number; y: number } | null = null;
-  // Last seen cursor position, kept so a scroll can RE-hit instead of
-  // killing the tooltip (wheel-over-gutter forwards here; a null→remount
-  // cycle replayed the tooltip entrance on every scroll frame).
   let lastPointer: { x: number; y: number } | null = null;
-  // Row-data version for the static-layer cache key: bumps when the filtered
-  // array identity changes (new payload, filter edit, repo switch).
+  // Row-data & decoration versions for the static-layer cache key.
   let rowsVersion = 0;
   let versionedRows: VisualCommitRow[] | null = null;
+  let versionedSliceStart = -1;
+  let versionedRowWindowSize = -1;
+  let decorationsVersion = 0;
+  let versionedRefs: unknown = null;
+  let versionedSuspects: unknown = null;
 
-  // The payload is the view: every filter term runs in the backend
-  // (`cmd_get_commit_graph` applies it with git-style history
-  // simplification, so survivors stay connected), and nothing is dropped
-  // here after lanes were solved. The store keeps the array identity across
-  // identical reloads (signature check), which is what keeps the strip cache
-  // alive between watcher refreshes.
+  // The payload is the view: every filter term runs in the backend.
   let filteredRows = $derived($graphStore.rows);
-  // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
   /** Parents a row's stubs point at, so the spoken context can name them. */
@@ -218,14 +223,6 @@
     });
   }
 
-  /**
-   * Author-avatar column (Settings → Commit Graph → "Author avatars").
-   *
-   * The column sits right of the lanes: rows align by node Y, so authorship
-   * stays attributable at a glance without ever colliding with dense lane
-   * traffic. The caller owns its geometry — the renderer only receives the
-   * column centre X.
-   */
   let showAvatars = $derived($interfaceStore.showGraphAvatars);
   let densityMode = $derived<DensityMode>($densityStore);
   let avatarSlot = $derived.by(() => {
@@ -235,11 +232,6 @@
     return { gap, radius: style.radius, width: gap + style.radius * 2 };
   });
 
-  // Single owner of gutter math (GraphRenderer.measureWidth): the highest
-  // column occupied by a node, pass-through, or live connector. Lanes are
-  // stable columns (the solver's interval allocation keeps width equal to
-  // peak concurrent occupancy), so the gutter genuinely reaches every
-  // branch — transient holes included — and never shifts under a hover.
   let laneAreaWidth = $derived(renderer.measureWidth(filteredRows, graphMaxLane));
   let graphLayout = $derived(
     resolveGraphLayout({
@@ -255,6 +247,10 @@
   let graphOverflow = $derived(
     resolveGraphOverflow(graphScrollLeft, graphViewportWidth, graphContentWidth),
   );
+  let canvasWidth = $derived(Math.max(1, containerWidth || rootWidth));
+  let rowContentX = $derived(graphViewportWidth + ROW_LEFT_PADDING);
+  let rowContentWidth = $derived(Math.max(0, canvasWidth - rowContentX));
+
   let gutterPan: {
     x: number;
     y: number;
@@ -270,29 +266,19 @@
       : null,
   );
 
-  /**
-   * Ref chips, taken from the graph payload rather than derived from the
-   * branch list.
-   *
-   * The backend resolves them in one `for-each-ref` pass, which is the only
-   * place two cases are answered correctly: an annotated tag has to be peeled
-   * to the commit it points at before it can decorate a row, and a detached
-   * HEAD belongs to no branch tip at all. A derivation from `branches` shows
-   * the first on no row and the second nowhere.
-   */
-  /**
-   * Commits per author identity across the loaded (filtered) history, for
-   * the avatar-hover tooltip. Keyed by the canonical identity key (email
-   * first, then name) so display-name changes do not split one person's
-   * count. Memoized on `filteredRows` identity by `$derived`.
-   */
   let authorCommitCounts = $derived(countCommitsByAuthor(filteredRows));
-
-  /** Merge destination per closing commit; see `buildCloseTargets`. */
   let closeTargetById = $derived(buildCloseTargets(filteredRows));
 
   function authorCountFor(row: VisualCommitRow): number | null {
     return authorCountIn(authorCommitCounts, row);
+  }
+
+  let refsByCommit = $derived(buildRefsByCommit(graphRefs, repoTags));
+  let totalCommits = $derived($graphStore.totalRows || filteredRows.length);
+  let sliceStart = $derived($graphStore.sliceStart);
+
+  function rowAt(absIndex: number): VisualCommitRow | null {
+    return resolveGraphRowAt(absIndex, filteredRows, sliceStart, graphRowWindow);
   }
 
   /** One spoken sentence carrying what the tooltip card shows. */
@@ -301,13 +287,10 @@
     const parts = [
       `${kind} ${row.id.slice(0, 7)}: ${row.summary || "no commit message"}.`,
       `By ${row.author_name || "unknown"}, ${
-        formatTimestamp(row.timestamp, $interfaceStore.timestampStyle) || "unknown time"
+        formatTimestamp(row.timestamp, timestampStyle) || "unknown time"
       }.`,
     ];
     if (row.is_mainline) {
-      // The straight column-0 rail; named so a screen reader hears which
-      // branch's first-parent history the row belongs to, as the tooltip
-      // chip shows sighted users.
       const name = $graphStore.mainlineName?.trim() || "the mainline";
       parts.push(`On ${name}, the first-parent line.`);
     }
@@ -317,9 +300,10 @@
     }
     const missing = missingParentsOf(row);
     if (missing.length > 0) {
-      const which = missing.length === 1
-        ? `Parent ${missing[0].slice(0, 7)} is`
-        : `Parent ${missing[0].slice(0, 7)} and ${missing.length - 1} more are`;
+      const which =
+        missing.length === 1
+          ? `Parent ${missing[0].slice(0, 7)} is`
+          : `Parent ${missing[0].slice(0, 7)} and ${missing.length - 1} more are`;
       parts.push(
         `${which} outside the loaded history${$graphStore.hasMore ? "; load older history to follow it" : ""}.`,
       );
@@ -333,32 +317,57 @@
     return parts.join(" ");
   }
 
-  /**
-   * Keyboard focus on a commit row shows the same tooltip card the pointer
-   * gets — anchored beside the row — and announces its content. Click
-   * focus (`keyboardVisible` false) only announces; the pointer already
-   * has its own affordance and a second card would double the UI.
-   */
-  function handleRowFocus(
-    row: VisualCommitRow,
-    element: HTMLElement,
-    keyboardVisible: boolean,
-  ) {
+  /** Accessible label for the single active-row ARIA option proxy. */
+  function composeAccessibleRowLabel(row: VisualCommitRow): string {
+    const refs = refsByCommit.get(row.id) ?? [];
+    const parts: string[] = [];
+    if (row.supernode) {
+      parts.push(`+${row.supernode.commit_count} collapsed commits`);
+    } else {
+      parts.push(row.id.slice(0, 7));
+    }
+    if (refs.length > 0) {
+      parts.push(`refs: ${refs.map((r) => r.name).join(", ")}`);
+    }
+    const suspect = suspectByCommit.get(row.id) ?? null;
+    if (suspect) {
+      parts.push(`suspect #${suspect.rank} (${suspect.title})`);
+    }
+    parts.push(row.summary || "No commit message");
+    if (row.author_name) parts.push(`by ${row.author_name}`);
+    const ts = formatTimestamp(row.timestamp, timestampStyle);
+    if (ts) parts.push(ts);
+    const mergeTarget = closeTargetById.get(row.id);
+    if (mergeTarget) {
+      parts.push(`Merges into ${mergeTarget.id.slice(0, 7)} — ${mergeTarget.summary || "no commit message"}`);
+    }
+    if (selectedCommitIds.size > 1 && selectedCommitIds.has(row.id)) {
+      parts.push(`multi-selected (${selectedCommitIds.size} commits)`);
+    } else if (currentId === row.id) {
+      parts.push("selected");
+    }
+    return parts.join(", ");
+  }
+
+  function handleRowFocus(row: VisualCommitRow, absIndex: number, keyboardVisible: boolean) {
     focusAnnouncement = composeFocusAnnouncement(row);
-    if (!keyboardVisible || !root) return;
+    if (!keyboardVisible || !root || !container) return;
     tooltipSource = "focus";
     tooltipRow = row;
     tooltipHitKind = "node";
     tooltipMergeTarget = closeTargetById.get(row.id) ?? null;
     hoveredCommitId = row.id;
     schedulePaint();
-    const rect = element.getBoundingClientRect();
-    tooltipPointer = { x: rect.left + 24, y: rect.top + rect.height / 2 };
+    const rect = getContainerRect();
+    if (!rect) return;
+    const rowY = absIndex * rowHeight - scrollTop + rowHeight / 2;
+    tooltipPointer = { x: rect.left + rowContentX + 24, y: rect.top + rowY };
     placeTooltip(tooltipPointer.x, tooltipPointer.y);
   }
 
   function handleRowBlur() {
     focusAnnouncement = "";
+    listHasKeyboardFocus = false;
     if (tooltipSource !== "focus") return;
     tooltipSource = "pointer";
     tooltipRow = null;
@@ -368,31 +377,10 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit(graphRefs, repoTags));
-
-  let totalCommits = $derived($graphStore.totalRows || filteredRows.length);
-
-  /**
-   * True when a reload for a NEW query, branch or scope failed: the rows on
-   * screen belong to the previous filter while the filter box shows the new
-   * one, so they are dimmed and the banner says so rather than letting stale
-   * rows pass for the answer.
-   */
   let previousFilterShown = $derived(
     $graphStore.error !== null && $graphStore.errorRequest?.refining === true,
   );
 
-  /**
-   * Windowing math from the shared owner rather than a third hand-rolled copy.
-   *
-   * This pane kept its own arithmetic and had drifted from it in two ways that
-   * mattered: no `clampScrollTop`, so a filter change that shrinks the list
-   * under a deep scroll anchor painted one frame of nothing before the
-   * browser's async clamp round-tripped; and no `ensureNonEmptyWindow`, so the
-   * residual float edge at the very bottom could yield an empty band. The
-   * canvas overlay is still positioned from `startIndex`, which is why the
-   * names stay — only their derivation moves.
-   */
   let commitWindow = $derived.by(() => {
     const clamped = clampScrollTop(scrollTop, totalCommits, rowHeight, containerHeight);
     return ensureNonEmptyWindow(
@@ -404,45 +392,106 @@
   });
   let startIndex = $derived(commitWindow.start);
   let endIndex = $derived(commitWindow.end);
-  let sliceStart = $derived($graphStore.sliceStart);
-  let visibleStartIndex = $derived(
-    sliceStart === 0 && filteredRows.length >= totalCommits
-      ? startIndex
-      : Math.max(startIndex, sliceStart),
-  );
-  let visibleRows = $derived.by(() => {
-    if (sliceStart === 0 && filteredRows.length >= totalCommits) {
-      return filteredRows.slice(startIndex, endIndex);
-    }
-    const localStart = Math.max(0, visibleStartIndex - sliceStart);
-    const localEnd = Math.max(localStart, Math.min(filteredRows.length, endIndex - sliceStart));
-    return filteredRows.slice(localStart, localEnd);
-  });
 
-  /**
-   * The loaded GitHub picture for a row's author, or null for the initials
-   * disc. Never waits on the network: an image still loading answers null and
-   * the load callback below repaints when it lands.
-   */
   function avatarImageFor(row: VisualCommitRow): HTMLImageElement | null {
     const url = avatarUrlFor(row.author_email);
     return url === null ? null : avatarImage(url);
   }
 
+  function measureCanvasText(ctx: CanvasRenderingContext2D | null): (font: string, text: string) => number {
+    return (font, text) => textMeasureCache.measure(ctx, font, text);
+  }
+
+  function layoutForRow(
+    ctx: CanvasRenderingContext2D | null,
+    row: VisualCommitRow,
+    rowY: number,
+    theme: GraphTheme,
+  ) {
+    return computeCommitRowLayout({
+      row,
+      rowX: rowContentX,
+      rowY,
+      rowWidth: rowContentWidth,
+      rowHeight,
+      density: densityMode,
+      timestampStyle,
+      refs: refsByCommit.get(row.id) ?? [],
+      suspect: suspectByCommit.get(row.id) ?? null,
+      theme,
+      measure: measureCanvasText(ctx),
+    });
+  }
+
+  function paintStaticRowsRange(
+    ctx: CanvasRenderingContext2D,
+    fromAbsRow: number,
+    toAbsRowExcl: number,
+    yOffsetCss: number,
+    theme: GraphTheme,
+  ): void {
+    const total = totalCommits;
+    const end = Math.min(total, toAbsRowExcl);
+    const measure = measureCanvasText(ctx);
+    for (let absIdx = Math.max(0, fromAbsRow); absIdx < end; absIdx++) {
+      const rowY = absIdx * rowHeight - yOffsetCss;
+      const row = rowAt(absIdx);
+      if (!row) {
+        paintCommitSkeletonRow(
+          ctx,
+          absIdx,
+          rowContentX,
+          rowY,
+          rowContentWidth,
+          rowHeight,
+          densityMode,
+          theme,
+        );
+        continue;
+      }
+      const layout = computeCommitRowLayout({
+        row,
+        rowX: rowContentX,
+        rowY,
+        rowWidth: rowContentWidth,
+        rowHeight,
+        density: densityMode,
+        timestampStyle,
+        refs: refsByCommit.get(row.id) ?? [],
+        suspect: suspectByCommit.get(row.id) ?? null,
+        theme,
+        measure,
+      });
+      paintCommitRowStatic(ctx, {
+        row,
+        layout,
+        density: densityMode,
+        theme,
+        measure,
+        avatarImage: avatarImageFor(row),
+      });
+    }
+  }
+
   /**
-   * Offscreen static layer: connectors, nodes and decorations are tile-rendered
-   * once per data/width/density/theme/dpr change; scroll frames just blit the
-   * visible strips and stroke the live emphasis rings on top.
+   * Offscreen static layer: graph lanes, gutter avatars, and static commit row
+   * strips are tile-rendered once per data/width/density/theme/timestamp/dpr
+   * change; scroll frames blit cached strips with zero per-row DOM mounts or
+   * text re-measurement.
    */
   const graphCache = createGraphStaticCache(
     (req) => {
-      // Prime with LOOKBACK_ROWS so short connectors crossing strip seams stay
-      // continuous; render() culls to the strip's own height. Long connectors
-      // are excluded here on purpose — paintGraphFrame draws them whole in the
-      // live overlay, since a span beyond the primed lookback cannot be baked
-      // into a tile without a mid-edge seam clip.
-      const total = $graphStore.totalRows || filteredRows.length;
+      const theme = currentTheme();
+      const total = totalCommits;
       const range = primedRowRange(req.firstRow, req.rowCount, total);
+
+      // 1. Paint graph lanes & gutter avatars clipped to `[0, graphViewportWidth)`.
+      req.ctx.save();
+      req.ctx.beginPath();
+      req.ctx.rect(0, 0, graphViewportWidth, req.viewportCssHeight);
+      req.ctx.clip();
+      const sx = Math.max(0, Math.round(graphScrollLeft));
+      if (sx > 0) req.ctx.translate(-sx, 0);
       renderer.render(
         req.ctx,
         filteredRows,
@@ -451,18 +500,22 @@
         req.stripTopCss,
         undefined,
         {
-          theme: currentTheme(),
+          theme,
           viewportHeight: req.viewportCssHeight,
           skipLongConnectors: true,
           showAvatars,
           avatarX: avatarCenterX,
           avatarImageFor,
-          crossingEdges: $graphStore.crossingEdges,
-          rowOffset: $graphStore.sliceStart,
+          crossingEdges: graphCrossingEdges,
+          rowOffset: sliceStart,
           totalRows: total,
         },
         null,
       );
+      req.ctx.restore();
+
+      // 2. Paint static commit rows (or skeleton bars for rows still loading) across the row area.
+      paintStaticRowsRange(req.ctx, req.firstRow, req.firstRow + req.rowCount, req.stripTopCss, theme);
     },
     createOffscreenSurface,
   );
@@ -473,31 +526,39 @@
   }
 
   function currentRowsVersion(): number {
-    if (filteredRows !== versionedRows) {
+    const rwSize = graphRowWindow?.size ?? 0;
+    if (
+      filteredRows !== versionedRows ||
+      sliceStart !== versionedSliceStart ||
+      rwSize !== versionedRowWindowSize
+    ) {
       versionedRows = filteredRows;
+      versionedSliceStart = sliceStart;
+      versionedRowWindowSize = rwSize;
       rowsVersion += 1;
     }
     return rowsVersion;
   }
 
-  function canvasRect(): DOMRect | null {
-    // Viewport box, not the canvas: the canvas is the full content width and
-    // its left edge moves with overflow pan. Caching that desynced hit-testing
-    // from painted branch nodes after a horizontal scroll. The viewport box is
-    // stable; scrollLeft is added at hit time.
-    if (!graphViewport) return null;
-    if (!gutterRect) gutterRect = graphViewport.getBoundingClientRect();
-    return gutterRect;
+  function currentDecorationsVersion(): number {
+    if (refsByCommit !== versionedRefs || suspectByCommit !== versionedSuspects) {
+      versionedRefs = refsByCommit;
+      versionedSuspects = suspectByCommit;
+      decorationsVersion += 1;
+    }
+    return decorationsVersion;
+  }
+
+  function getContainerRect(): DOMRect | null {
+    if (!container) return null;
+    if (!containerRect) containerRect = container.getBoundingClientRect();
+    return containerRect;
   }
 
   function ensureContext(): CanvasRenderingContext2D | null {
     if (!canvas) return null;
     if (attachedCanvas !== canvas) {
       attachedCanvas = canvas;
-      // An opaque backing store skips per-pixel blending, which is why it is
-      // the default — but it also paints every pixel, so the graph cannot sit
-      // on glass while it is on. The stylesheet decides, through the same
-      // `--bg-main` the theme already reads.
       gpuCtx = acquireGpu2dContext(canvas, currentTheme().background !== null);
     }
     return gpuCtx;
@@ -505,7 +566,7 @@
 
   /**
    * The commit every pane describes: row highlight, canvas ring, header and
-   * diff all key on this one id (see graph/currentCommit.ts).
+   * diff all key on this one id.
    */
   const repoSelectedId = $derived($repoStore.selectedCommitId);
   const graphSelectedId = $derived($graphStore.selectedCommit?.id ?? null);
@@ -520,6 +581,22 @@
       : [],
   );
 
+  // Active row for the minimal accessible DOM overlay (`aria-activedescendant`).
+  let activeRowAbsIndex = $derived.by(() => {
+    if (activeCursorIndex >= 0 && activeCursorIndex < totalCommits) {
+      return activeCursorIndex;
+    }
+    if (currentId) {
+      const local = filteredRows.findIndex((r) => r.id === currentId);
+      if (local >= 0) return sliceStart + local;
+    }
+    return totalCommits > 0 ? startIndex : -1;
+  });
+  let activeRow = $derived(activeRowAbsIndex >= 0 ? rowAt(activeRowAbsIndex) : null);
+  let activeMergeTarget = $derived(
+    activeRow ? (closeTargetById.get(activeRow.id) ?? null) : null,
+  );
+
   function clearMultiSelection() {
     if (selectedCommitIds.size > 0 || selectionAnchorId !== null) {
       selectedCommitIds = new Set();
@@ -531,34 +608,124 @@
     return currentId;
   }
 
+  function paintLiveRowsOverlay(ctx: CanvasRenderingContext2D, theme: GraphTheme): void {
+    const firstVis = Math.max(0, Math.floor(scrollTop / Math.max(1, rowHeight)));
+    const lastVis = Math.min(
+      totalCommits,
+      Math.ceil((scrollTop + containerHeight) / Math.max(1, rowHeight)),
+    );
+
+    let paintedRowCount = 0;
+    let skeletonRowCount = 0;
+    const samples: PaintedRowsSummary["samples"] = [];
+    const curSel = selectedId();
+    const multiCount = selectedCommitIds.size;
+    const hoverId = paintState.displayHoverId;
+
+    for (let absIdx = firstVis; absIdx < lastVis; absIdx++) {
+      const rowY = absIdx * rowHeight - scrollTop;
+      const row = rowAt(absIdx);
+      if (!row) {
+        skeletonRowCount += 1;
+        if (samples.length < 32) {
+          samples.push({ index: absIdx, id: null, sha: null, summary: null, skeleton: true });
+        }
+        continue;
+      }
+
+      paintedRowCount += 1;
+      if (samples.length < 32) {
+        const suspectMark = suspectByCommit.get(row.id) ?? null;
+        samples.push({
+          index: absIdx,
+          id: row.id,
+          sha: row.supernode ? `+${row.supernode.commit_count}` : row.id.slice(0, 7),
+          summary: row.summary || "No commit message",
+          skeleton: false,
+          suspect: suspectMark
+            ? { label: `suspect #${suspectMark.rank}`, title: suspectMark.title }
+            : null,
+        });
+      }
+
+      const isSelected = curSel === row.id;
+      const isMultiSelected = multiCount > 1 && selectedCommitIds.has(row.id);
+      const isHovered = hoverId === row.id;
+      const isFocused = listHasKeyboardFocus && absIdx === activeRowAbsIndex;
+      const isShaHovered = hoveredShaCommitId === row.id;
+      const isShaCopied = copiedShaCommitId === row.id;
+
+      if (isSelected || isMultiSelected || isHovered || isFocused || isShaHovered || isShaCopied) {
+        const shaW = densityMode === "compact" ? 64 : 80;
+        const padX = densityMode === "compact" ? 10 : 12;
+        paintCommitRowOverlay(ctx, {
+          rowRect: { x: rowContentX, y: rowY, w: rowContentWidth, h: rowHeight },
+          shaRect: row.supernode
+            ? null
+            : { x: rowContentX + padX, y: rowY + 3, w: shaW, h: Math.max(12, rowHeight - 6) },
+          theme,
+          isSelected,
+          isMultiSelected,
+          isHovered,
+          isFocused,
+          isShaHovered,
+          isShaCopied,
+        });
+      }
+    }
+
+    if (root) {
+      const summary: PaintedRowsSummary = {
+        startIndex: firstVis,
+        endIndex: lastVis,
+        paintedRowCount,
+        skeletonRowCount,
+        emptyRowCount: Math.max(0, lastVis - firstVis - paintedRowCount - skeletonRowCount),
+        samples,
+      };
+      (root as unknown as { __gpCommitTableFrame?: PaintedRowsSummary }).__gpCommitTableFrame =
+        summary;
+    }
+  }
+
   function paintNow() {
     const ctx = ensureContext();
     if (!ctx || !canvas) return;
+    const theme = currentTheme();
+    const clampedScroll = clampScrollTop(scrollTop, totalCommits, rowHeight, containerHeight);
 
-    // Layering (background → strip blits → dangling stubs → emphasis rings)
-    // lives in paintGraphFrame; see graphComposite.ts.
     paintGraphFrame(ctx, canvas, renderer, graphCache, {
       rows: filteredRows,
       dataVersion: currentRowsVersion(),
-      widthCss: graphContentWidth,
+      widthCss: canvasWidth,
       heightCss: containerHeight,
       dpr: window.devicePixelRatio || 1,
       densitySignature: $densityStore,
-      theme: currentTheme(),
-      scrollTop,
+      theme,
+      scrollTop: clampedScroll,
       startIndex,
       endIndex,
       selectedCommitId: selectedId(),
-      headCommitId: $graphStore.headId,
+      headCommitId: graphHeadId,
       hoveredCommitId: paintState.displayHoverId,
       hoverStrength: paintState.hoverStrength,
       selectionStrength: paintState.selectionStrength,
       showAvatars,
       avatarX: avatarCenterX,
       avatarImageFor,
-      crossingEdges: $graphStore.crossingEdges,
-      rowOffset: $graphStore.sliceStart,
+      crossingEdges: graphCrossingEdges,
+      rowOffset: sliceStart,
       totalRows: totalCommits,
+      graphViewportWidth,
+      graphScrollLeft,
+      timestampStyle,
+      decorationsVersion: currentDecorationsVersion(),
+      paintStaticRowsBypass: (bypassCtx) => {
+        paintStaticRowsRange(bypassCtx, startIndex, endIndex, clampedScroll, theme);
+      },
+      paintLiveRowOverlay: (overlayCtx) => {
+        paintLiveRowsOverlay(overlayCtx, theme);
+      },
     });
   }
 
@@ -570,8 +737,6 @@
     if (pointer) processPointer(pointer.x, pointer.y);
 
     const currentSelected = selectedId();
-    // The first observed frame only LEARNS the selection; treating it as a
-    // change played a phantom grow-in pulse on every mount and repo switch.
     const selectionReset = selectionSeen && currentSelected !== lastSelectedId;
     selectionSeen = true;
     lastSelectedId = currentSelected;
@@ -591,35 +756,44 @@
     scheduler.schedule(onFrame);
   }
 
+  // Scroll-only path: zero DOM mounts, zero layout reads, only schedules a canvas repaint.
   function handleScroll(e: Event) {
     const target = e.target as HTMLDivElement;
     scrollTop = target.scrollTop;
-    gutterRect = null;
+    containerRect = null;
     if (lastPointer) {
       pendingPointer = lastPointer;
     } else {
       tooltipRow = null;
       tooltipMergeTarget = null;
       hoveredCommitId = null;
+      hoveredShaCommitId = null;
     }
     schedulePaint();
   }
 
-  function handleGraphWheel(e: WheelEvent) {
+  function handleTableWheel(e: WheelEvent) {
     if (!container || !graphViewport) return;
-    if (applyGraphGutterWheel(e, graphViewport, container, rowHeight)) {
-      e.preventDefault();
+    const rect = getContainerRect();
+    if (!rect) return;
+    const localX = e.clientX - rect.left;
+    if (localX < graphViewportWidth && graphLayout.isHorizontallyScrollable) {
+      if (applyGraphGutterWheel(e, graphViewport, container, rowHeight)) {
+        e.preventDefault();
+      }
     }
   }
 
-  function hitAt(clientX: number, clientY: number) {
-    const rect = canvasRect();
-    if (!rect || !graphViewport) return null;
+  function hitGraphAt(clientX: number, clientY: number) {
+    const rect = getContainerRect();
+    if (!rect) return null;
+    const scrollLeft = graphViewport?.scrollLeft ?? graphScrollLeft;
     const { x, y } = canvasPointFromClient(clientX, clientY, {
       left: rect.left,
       top: rect.top,
-      scrollLeft: graphViewport.scrollLeft,
+      scrollLeft,
     });
+    if (clientX - rect.left >= graphViewportWidth) return null;
     return renderer.getGraphHitAtPoint(
       x,
       y,
@@ -628,29 +802,44 @@
       endIndex,
       scrollTop,
       showAvatars ? avatarCenterX : null,
-      $graphStore.sliceStart,
-      $graphStore.crossingEdges,
+      sliceStart,
+      graphCrossingEdges,
       totalCommits,
     );
   }
 
+  function hitRowAt(clientX: number, clientY: number): CommitRowHit | null {
+    const rect = getContainerRect();
+    if (!rect || rowHeight <= 0) return null;
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < graphViewportWidth || x > canvasWidth || y < 0 || y > containerHeight) return null;
+    const absIdx = Math.floor((y + scrollTop) / rowHeight);
+    if (absIdx < 0 || absIdx >= totalCommits) return null;
+    const row = rowAt(absIdx);
+    if (!row) return null;
+    const rowY = absIdx * rowHeight - scrollTop;
+    const layout = layoutForRow(ensureContext(), row, rowY, currentTheme());
+    return hitTestCommitRow(x, y, row, absIdx, layout, timestampStyle);
+  }
+
   function handleGraphScroll() {
-    // Re-hit under the parked pointer so a newly revealed branch node gets
-    // its tooltip instead of keeping a miss from the previous content offset.
-    gutterRect = null;
+    containerRect = null;
     if (graphViewport) graphScrollLeft = graphViewport.scrollLeft;
     if (lastPointer && !gutterPan?.moved) {
       pendingPointer = lastPointer;
-      schedulePaint();
     } else if (!gutterPan?.moved) {
       tooltipRow = null;
       tooltipMergeTarget = null;
       hoveredCommitId = null;
     }
+    schedulePaint();
   }
 
-  function handleGraphPointerDown(e: PointerEvent) {
+  function handleTablePointerDown(e: PointerEvent) {
     if (e.button !== 0 || !graphViewport) return;
+    const rect = getContainerRect();
+    if (!rect || e.clientX - rect.left >= graphViewportWidth) return;
     if (graphViewport.scrollWidth <= graphViewport.clientWidth + 0.5) return;
     suppressGraphClick = false;
     gutterPan = {
@@ -662,10 +851,25 @@
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
   }
 
-  function handleGraphPointerUp() {
+  function handleTablePointerUp() {
     if (gutterPan?.moved) suppressGraphClick = true;
     gutterPan = null;
     graphPanning = false;
+  }
+
+  async function copyRowSha(row: VisualCommitRow) {
+    if (!(await copyText(row.id))) {
+      toastStore.error("Couldn't copy the commit SHA.");
+      return;
+    }
+    copiedShaCommitId = row.id;
+    toastStore.info(`Copied SHA ${row.id.slice(0, 7)}`, undefined, 2000);
+    if (copiedShaTimer) clearTimeout(copiedShaTimer);
+    copiedShaTimer = setTimeout(() => {
+      copiedShaCommitId = null;
+      schedulePaint();
+    }, 1500);
+    schedulePaint();
   }
 
   function activateRow(row: VisualCommitRow, modifiers?: SelectionModifiers) {
@@ -692,30 +896,63 @@
     repoStore.selectHistoryCommit(row.id);
   }
 
-  function handleCanvasClick(e: MouseEvent) {
+  function handleTableClick(e: MouseEvent) {
     if (suppressGraphClick) {
       suppressGraphClick = false;
       return;
     }
-    // Connector hits attribute to the commit that owns the descent, so
-    // clicking anywhere along a branch's closing line selects that commit.
-    // Supernode pill hits expand the collapsed span in-place.
-    const hit = hitAt(e.clientX, e.clientY);
-    if (hit) {
-      activateRow(hit.row, {
-        shiftKey: e.shiftKey,
-        metaKey: e.metaKey,
-        ctrlKey: e.ctrlKey,
-      });
+    const rect = getContainerRect();
+    if (!rect) return;
+    const localX = e.clientX - rect.left;
+    const modifiers: SelectionModifiers = {
+      shiftKey: e.shiftKey,
+      metaKey: e.metaKey,
+      ctrlKey: e.ctrlKey,
+    };
+
+    if (localX < graphViewportWidth) {
+      const hit = hitGraphAt(e.clientX, e.clientY);
+      if (hit) {
+        const localIdx = filteredRows.findIndex((r) => r.id === hit.row.id);
+        if (localIdx >= 0) activeCursorIndex = sliceStart + localIdx;
+        activateRow(hit.row, modifiers);
+      }
+      return;
     }
+
+    const rowHit = hitRowAt(e.clientX, e.clientY);
+    if (!rowHit) return;
+    activeCursorIndex = rowHit.rowIndex;
+
+    if (rowHit.kind === "sha") {
+      void copyRowSha(rowHit.row);
+      return;
+    }
+    if (rowHit.kind === "collapsed-run" && rowHit.row.collapsed_run) {
+      const path = $repoStore.currentPath;
+      if (path) void graphStore.expandLinearRun(path, rowHit.row.collapsed_run.start_id);
+      return;
+    }
+    activateRow(rowHit.row, modifiers);
   }
 
-  /**
-   * Pointer moves only record the latest position; the frame callback below
-   * performs at most one hit test per vsync (latest-wins). A drag that
-   * exceeds the pan threshold pans extra lanes instead of selecting.
-   */
-  function handleCanvasMouseMove(e: PointerEvent) {
+  function handleTableContextMenu(e: MouseEvent) {
+    const rect = getContainerRect();
+    if (!rect) return;
+    const y = e.clientY - rect.top;
+    const absIdx = Math.floor((y + scrollTop) / Math.max(1, rowHeight));
+    const row = rowAt(absIdx);
+    if (!row) return;
+    e.preventDefault();
+    e.stopPropagation();
+    tooltipRow = null;
+    tooltipMergeTarget = null;
+    tooltipPointer = null;
+    activeCursorIndex = absIdx;
+    contextMenuState = { row, anchor: { x: e.clientX, y: e.clientY } };
+  }
+
+  function handleTablePointerMove(e: PointerEvent) {
     lastPointer = { x: e.clientX, y: e.clientY };
     if (gutterPan && graphViewport && (e.buttons & 1) !== 0) {
       if (
@@ -727,6 +964,7 @@
         tooltipRow = null;
         tooltipMergeTarget = null;
         hoveredCommitId = null;
+        hoveredShaCommitId = null;
       }
       if (gutterPan.moved) {
         const next = graphDragScrollLeft(
@@ -743,11 +981,37 @@
   }
 
   function processPointer(x: number, y: number) {
-    const hit = hitAt(x, y);
-    if (!hit || !root) {
-      if (canvas) canvas.style.cursor = "default";
-      // A keyboard-focus card outlives pointer misses: an idle mouse over
-      // empty gutter must not dismiss the UI a keyboard user is reading.
+    const rect = getContainerRect();
+    if (!rect || !root) return;
+    const localX = x - rect.left;
+
+    if (localX < graphViewportWidth) {
+      hoveredShaCommitId = null;
+      const hit = hitGraphAt(x, y);
+      if (!hit) {
+        if (container) container.style.cursor = "default";
+        if (tooltipSource === "focus") return;
+        hoveredCommitId = null;
+        tooltipRow = null;
+        tooltipMergeTarget = null;
+        tooltipPointer = null;
+        return;
+      }
+      if (container) container.style.cursor = "pointer";
+      tooltipSource = "pointer";
+      hoveredCommitId = hit.row.id;
+      tooltipPointer = { x, y };
+      tooltipRow = hit.row;
+      tooltipHitKind = hit.kind;
+      tooltipMergeTarget = hit.connectorTarget;
+      placeTooltip(x, y);
+      return;
+    }
+
+    const rowHit = hitRowAt(x, y);
+    if (!rowHit) {
+      if (container) container.style.cursor = "default";
+      hoveredShaCommitId = null;
       if (tooltipSource === "focus") return;
       hoveredCommitId = null;
       tooltipRow = null;
@@ -755,17 +1019,32 @@
       tooltipPointer = null;
       return;
     }
-    if (canvas) canvas.style.cursor = "pointer";
-    tooltipSource = "pointer";
-    hoveredCommitId = hit.row.id;
-    tooltipPointer = { x, y };
-    tooltipRow = hit.row;
-    tooltipHitKind = hit.kind;
-    tooltipMergeTarget = hit.connectorTarget;
-    placeTooltip(x, y);
+
+    if (container) container.style.cursor = "pointer";
+    hoveredCommitId = rowHit.row.id;
+    hoveredShaCommitId = rowHit.kind === "sha" ? rowHit.row.id : null;
+
+    // Show the rich commit tooltip when hovering interactive badges, avatars, or refs.
+    if (
+      rowHit.kind === "ref" ||
+      rowHit.kind === "hidden-refs" ||
+      rowHit.kind === "suspect" ||
+      rowHit.kind === "avatar" ||
+      rowHit.kind === "supernode"
+    ) {
+      tooltipSource = "pointer";
+      tooltipPointer = { x, y };
+      tooltipRow = rowHit.row;
+      tooltipHitKind = rowHit.kind === "avatar" ? "avatar" : "node";
+      tooltipMergeTarget = closeTargetById.get(rowHit.row.id) ?? null;
+      placeTooltip(x, y);
+    } else if (tooltipSource !== "focus") {
+      tooltipRow = null;
+      tooltipMergeTarget = null;
+      tooltipPointer = null;
+    }
   }
 
-  /** Positions the open tooltip from its MEASURED box, not assumed metrics. */
   function placeTooltip(pointerX: number, pointerY: number) {
     if (!root) return;
     if (!rootRect) rootRect = root.getBoundingClientRect();
@@ -783,9 +1062,6 @@
     tooltipPlacement = position.placement;
   }
 
-  // Late measurement re-placement: the box bindings land a frame after the
-  // tooltip mounts, so the first placement used fallback metrics. Re-run the
-  // placement with real ones (and on every resize of the box thereafter).
   $effect(() => {
     void tooltipBoxWidth;
     void tooltipBoxHeight;
@@ -793,13 +1069,12 @@
     if (tooltipRow && pointer) placeTooltip(pointer.x, pointer.y);
   });
 
-  function handleCanvasMouseLeave() {
+  function handleTablePointerLeave() {
     if (gutterPan?.moved) return;
-    if (canvas) canvas.style.cursor = "default";
+    if (container) container.style.cursor = "default";
     pendingPointer = null;
     lastPointer = null;
-    // Leaving the canvas ends pointer hovers only; a keyboard-focus card
-    // belongs to the focused row and dismisses on blur or Escape instead.
+    hoveredShaCommitId = null;
     if (tooltipSource === "focus") return;
     if (hoveredCommitId !== null) {
       hoveredCommitId = null;
@@ -809,14 +1084,115 @@
     tooltipMergeTarget = null;
   }
 
+  function handleListboxFocus(e: FocusEvent) {
+    const el = e.currentTarget;
+    if (!(el instanceof HTMLElement)) return;
+    const keyboardVisible = isKeyboardFocus(el);
+    listHasKeyboardFocus = keyboardVisible;
+    if (activeCursorIndex < 0 && totalCommits > 0) {
+      const curLocal = currentId ? filteredRows.findIndex((r) => r.id === currentId) : -1;
+      activeCursorIndex = curLocal >= 0 ? sliceStart + curLocal : startIndex;
+    }
+    const row = activeCursorIndex >= 0 ? rowAt(activeCursorIndex) : null;
+    if (row) handleRowFocus(row, activeCursorIndex, keyboardVisible);
+    schedulePaint();
+  }
+
+  function handleListboxBlur() {
+    handleRowBlur();
+    schedulePaint();
+  }
+
+  function moveActiveCursor(nextAbsIndex: number, keyboardVisible = true): boolean {
+    if (totalCommits === 0) return false;
+    const clamped = Math.max(0, Math.min(totalCommits - 1, nextAbsIndex));
+    activeCursorIndex = clamped;
+    if (container) {
+      const targetTop = clamped * rowHeight;
+      if (targetTop < container.scrollTop) {
+        container.scrollTop = targetTop;
+      } else if (targetTop + rowHeight > container.scrollTop + containerHeight) {
+        container.scrollTop = Math.max(0, targetTop + rowHeight - containerHeight);
+      }
+    }
+    const row = rowAt(clamped);
+    if (row) handleRowFocus(row, clamped, keyboardVisible);
+    schedulePaint();
+    return true;
+  }
+
+  function handleListboxKeydown(e: KeyboardEvent) {
+    if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+      const row = activeRow;
+      const rect = getContainerRect();
+      if (row && rect) {
+        e.preventDefault();
+        const rowY = activeRowAbsIndex * rowHeight - scrollTop + rowHeight;
+        contextMenuState = {
+          row,
+          anchor: { x: rect.left + rowContentX + 32, y: rect.top + rowY },
+        };
+      }
+      return;
+    }
+    if (e.key === "Escape") {
+      if (contextMenuState) {
+        contextMenuState = null;
+        e.preventDefault();
+        return;
+      }
+      if (selectedCommitIds.size > 1) {
+        clearMultiSelection();
+        e.preventDefault();
+        return;
+      }
+      handleRowBlur();
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      moveActiveCursor((activeRowAbsIndex < 0 ? 0 : activeRowAbsIndex) + 1, true);
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      moveActiveCursor((activeRowAbsIndex <= 0 ? 0 : activeRowAbsIndex - 1), true);
+      return;
+    }
+    if (e.key === "Home") {
+      e.preventDefault();
+      moveActiveCursor(0, true);
+      return;
+    }
+    if (e.key === "End") {
+      e.preventDefault();
+      moveActiveCursor(totalCommits - 1, true);
+      return;
+    }
+    if (e.key === "PageDown" || e.key === "PageUp") {
+      e.preventDefault();
+      const page = Math.max(1, Math.floor(containerHeight / Math.max(1, rowHeight)) - 1);
+      const base = activeRowAbsIndex < 0 ? 0 : activeRowAbsIndex;
+      moveActiveCursor(e.key === "PageDown" ? base + page : base - page, true);
+      return;
+    }
+    if (e.key === "Enter" || e.key === " ") {
+      const row = activeRow;
+      if (!row) return;
+      e.preventDefault();
+      activateRow(row, {
+        shiftKey: e.shiftKey,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+      });
+    }
+  }
+
   $effect(() => {
     graphViewportWidth;
     graphContentWidth;
     const viewport = graphViewport;
     if (!viewport) return;
-    // `graphViewport` is $state holding a DOM node. Svelte 5 proxies that
-    // object, so reading and writing `scrollLeft` here is the same loop as
-    // `scanned.path = path` — and subpixel rounding can keep the write live.
     untrack(() => {
       const next = clampGraphScrollLeft(
         viewport.scrollLeft,
@@ -832,72 +1208,62 @@
   $effect(() => {
     const handle = graphHandle;
     const path = $currentRepoPath;
-    // A reload that lands with the same handle still resets the loaded
-    // window to the first slice; the rows' identity is what says so. The
-    // store keeps that identity across selection and detail publishes, and a
-    // slice already present costs no IPC (requestViewportRange skips it).
     void filteredRows;
-    // A load aborts the slice in flight at its start, and a reload that finds
-    // nothing changed keeps every row identity: only its settling says the
-    // aborted range still needs asking for. Re-asking for a present range is
-    // free (see above).
     void graphLoading;
     if (!handle || !path) return;
     const count = Math.max(1, endIndex - startIndex);
     void graphStore.requestViewportRange(startIndex, count, path);
   });
 
+  // Split effects: none of these track `scrollTop`, `startIndex`, or `endIndex`,
+  // so scroll frames only run `handleScroll -> schedulePaint()`.
+
+  // 1. Density & geometry changes.
   $effect(() => {
-    filteredRows;
-    sliceStart;
-    graphCrossingEdges;
-    startIndex;
-    endIndex;
-    containerHeight;
-    graphContentWidth;
-    graphViewportWidth;
-    selectedCommitId;
-    currentId;
-    // The canvas ring must not wait on the async diff round-trip: selecting
-    // updates graphStore synchronously, repoStore's selectedCommitId only after
-    // the diff resolves (or never, when it fails). Both are dependencies.
-    // Every store field below is a strictly-equal derived, never a bare
-    // store-field read: that tracks the whole store and repainted the canvas
-    // on every keystroke-driven repoStore publish.
-    graphSelectedId;
-    graphHeadId;
     $densityStore;
     uiDensity;
     showAvatars;
     graphWidthMode;
+    graphContentWidth;
+    graphViewportWidth;
+    containerHeight;
+    containerWidth;
     renderer.setGlobalDensity(uiDensity);
-    // Density flips change the gutter width and can shift layout around it;
-    // the cached pointer rects must not survive the shift or hit-testing
-    // lands offset by exactly whatever moved. Same contract as the theme
-    // effect below. The avatar toggle rides along: it resizes the gutter too.
-    gutterRect = null;
+    containerRect = null;
     rootRect = null;
-    // A filter edit or payload refresh can swap `filteredRows` while the
-    // pointer rests over the gutter: mouseleave will never fire, so a tooltip
-    // rendered from the PREVIOUS array would keep floating (possibly showing
-    // a commit the new filter excludes). Re-validate instead of blindly
-    // clearing, so a genuine re-hit under a stationary cursor stays put.
-    //
-    // Validity is judged BY COMMIT ID, never by object identity: `tooltipRow`
-    // is $state, and Svelte 5 deep-proxies assigned objects, so the value
-    // read back is never `===` the raw row inside `filteredRows`. The old
-    // identity check silently destroyed every tooltip one frame after it
-    // mounted — caught only by driving the real UI, because jsdom component
-    // tests never run this effect loop.
-    const tooltipStale = (row: VisualCommitRow | null) =>
-      row !== null && !filteredRows.some((r) => r.id === row.id);
-    if (tooltipStale(tooltipRow) || tooltipStale(tooltipMergeTarget)) {
+    schedulePaint();
+  });
+
+  // 2. Data / slice / rowWindow updates & tooltip staleness check.
+  $effect(() => {
+    filteredRows;
+    sliceStart;
+    graphRowWindow;
+    graphCrossingEdges;
+    const rowExists = (row: VisualCommitRow | null) =>
+      row === null ||
+      filteredRows.some((r) => r.id === row.id) ||
+      Array.from(graphRowWindow.values()).some((r) => r.id === row.id);
+    if (!rowExists(tooltipRow) || !rowExists(tooltipMergeTarget)) {
       untrack(() => {
         tooltipRow = null;
         tooltipMergeTarget = null;
         hoveredCommitId = null;
       });
     }
+    schedulePaint();
+  });
+
+  // 3. Selection, HEAD, timestamp style, and chip decorations.
+  $effect(() => {
+    selectedCommitId;
+    currentId;
+    graphSelectedId;
+    graphHeadId;
+    selectedCommitIds;
+    timestampStyle;
+    refsByCommit;
+    suspectByCommit;
     schedulePaint();
   });
 
@@ -914,6 +1280,7 @@
     const nextRow = filteredRows[nextIndex];
     if (!nextRow) return false;
     clearMultiSelection();
+    activeCursorIndex = sliceStart + nextIndex;
     repoStore.selectHistoryCommit(nextRow.id);
     if (container) {
       const nextScrollTop = scrollTopForSteppedCommit({
@@ -970,18 +1337,6 @@
     };
   });
 
-  // The reconciler that keeps this list's selection and the diff's in
-  // agreement lives in CommitReconciler.svelte, which History › Graph mounts
-  // under both of its lists: this table is not on screen when Graph shows
-  // HEAD's moves, and the diff must still follow the selection then.
-
-  // A new query or branch lands a different, usually shorter, row set. The
-  // scroll anchor of the old one would leave the user mid-list (or pinned to
-  // the bottom) of it, reading as "the filter found almost nothing", so the
-  // list returns to the top — or to the current commit, if it survived. Only a
-  // landing under a CHANGED filter signature does this: watcher reloads and
-  // load-more keep the signature and so keep the position, and a repository
-  // switch only records the new baseline (the list is a different one).
   const listFilterSignature = $derived(
     `${normalizeGraphQuery($filterStore.searchQuery)}\u0000${$filterStore.selectedBranch ?? ""}`,
   );
@@ -1004,8 +1359,6 @@
         return;
       }
       if (loading) return;
-      // A landing is new rows, or a load that finished with identical rows
-      // (the signature check keeps the array when nothing changed).
       const landed = rows !== landedRows || fellIdle;
       landedRows = rows;
       if (!landed || signature === landedSignature) return;
@@ -1021,20 +1374,7 @@
     });
   });
 
-  // Theme changes are rare; drop everything keyed to the old palette and let
-  // paintNow re-resolve the stylesheet at frame time. The store may flip the
-  // html class inside a view-transition callback — i.e. after this effect
-  // runs — so reading getComputedStyle here could cache the previous theme.
-  //
-  // The accent is the second input to that palette: the graph reads
-  // `--accent-color` for its selection ring, and an accent change writes
-  // `--c-accent` without touching the theme class. Listed here so picking a
-  // new accent repaints the graph instead of leaving one blue ring behind. A
-  // custom accent or theme rewrites the same tokens, also without a flip.
-  //
-  // Read through a strictly-equal derived: interfaceStore publishes a fresh
-  // object for every preference write, and `$interfaceStore.accent` here would
-  // throw away every cached graph tile on a dock resize or a surface switch.
+  // Theme changes are rare; drop everything keyed to the old palette.
   const graphAccent = $derived($interfaceStore.accent);
   const graphCustomAccent = $derived($interfaceStore.customAccent);
   const graphCustomTheme = $derived($interfaceStore.customTheme);
@@ -1046,17 +1386,13 @@
     graphCustomTheme;
     graphCustomThemeByAppearance;
     cachedTheme = null;
-    gutterRect = null;
+    containerRect = null;
     rootRect = null;
+    textMeasureCache.clear();
     graphCache.invalidate();
     schedulePaint();
   });
 
-  // Avatars are baked into the cached strips, so a new URL, the setting
-  // flipping, or an image finishing its load must drop them. Read the setting
-  // through a strictly-equal derived (see graphAccent above): a bare
-  // `$interfaceStore.showGithubAvatars` here would re-run on every unrelated
-  // preference write and throw away every cached graph tile.
   const showGithubAvatars = $derived($interfaceStore.showGithubAvatars);
   $effect(() => {
     $githubAvatarsVersion;
@@ -1065,8 +1401,6 @@
     schedulePaint();
   });
 
-  // Clear stale multi-selection when the repository or filter changes, and
-  // prune IDs that disappear after a graph reload (e.g. post-replay refresh).
   let selectionRepoPath: string | null | undefined;
   let selectionFilterSignature = "";
   $effect(() => {
@@ -1098,8 +1432,6 @@
     });
   });
 
-  // Ask GitHub who the loaded authors are: debounced, and only when the rows,
-  // the repository or the setting change, never per paint.
   $effect(() => {
     const rows = filteredRows;
     const path = $currentRepoPath;
@@ -1117,34 +1449,33 @@
       [container, root].filter((el): el is HTMLDivElement => el != null),
       (entries) => {
         for (const entry of entries) {
-          // Distinguish "no measurement" from a real 0px measurement: a
-          // collapsed pane must not become a phantom viewport.
-          if (entry.target === container) containerHeight = entry.contentRect.height || 0;
+          if (entry.target === container) {
+            containerHeight = entry.contentRect.height || 0;
+            containerWidth = entry.contentRect.width || 0;
+          }
           if (entry.target === root) rootWidth = entry.contentRect.width || 0;
         }
-        gutterRect = null;
+        containerRect = null;
         rootRect = null;
       },
     );
     if (root) rootWidth = root.clientWidth || 0;
+    if (container) {
+      containerWidth = container.clientWidth || rootWidth;
+      containerHeight = container.clientHeight || 600;
+    }
 
-    // Display moves change devicePixelRatio without any resize event; watch the
-    // current resolution and re-arm on each transition.
     const detachDpr = watchDevicePixelRatio(() => {
+      textMeasureCache.clear();
       graphCache.invalidate();
       schedulePaint();
     });
 
-    // GPU pressure can revoke the 2D context mid-session; without handling,
-    // every subsequent paint silently no-ops into the dead context and the
-    // graph freezes. Dropping the cached context + geometry forces
-    // ensureContext() to re-acquire (the browser fires contextrestored once
-    // the context is usable again; until then paints stay cheap no-ops).
     const onContextLost = (event: Event) => {
       event.preventDefault();
       gpuCtx = null;
       attachedCanvas = null;
-      gutterRect = null;
+      containerRect = null;
       rootRect = null;
       graphCache.invalidate();
       schedulePaint();
@@ -1158,7 +1489,10 @@
     canvas?.addEventListener("contextlost", onContextLost);
     canvas?.addEventListener("contextrestored", onContextRestored);
 
+    schedulePaint();
+
     return () => {
+      if (copiedShaTimer) clearTimeout(copiedShaTimer);
       detachDpr();
       canvas?.removeEventListener("contextlost", onContextLost);
       canvas?.removeEventListener("contextrestored", onContextRestored);
@@ -1166,14 +1500,17 @@
       stopAvatarImages();
       scheduler.cancel();
       graphCache.dispose();
+      textMeasureCache.clear();
     };
   });
 </script>
 
-<div bind:this={root} class="flex-1 flex overflow-hidden relative bg-background">
-  <!-- Loading and error states live above the panes: a graph load on a huge
-       repository is seconds of work, and "nothing happened" is not an
-       acceptable answer for it. -->
+<div
+  bind:this={root}
+  class="flex-1 flex overflow-hidden relative bg-background"
+  data-canvas-commit-table="true"
+  data-commit-row-dom-count="0"
+>
   {#if $graphStore.isLoading}
     <div
       class="absolute top-0 inset-x-0 h-0.5 overflow-hidden"
@@ -1199,8 +1536,6 @@
           onclick={() => {
             const path = $repoStore.currentPath;
             if (!path) return;
-            // Repeat the request that failed, page size included: a bare
-            // reload would ask for the old, smaller page.
             const limit = $graphStore.errorRequest?.limit;
             void graphStore.loadGraph(
               path,
@@ -1221,74 +1556,70 @@
     </div>
   {/if}
 
-  <div
-    class="relative isolate flex min-w-0 shrink-0 flex-col self-stretch bg-background"
-    style={graphViewportBoxStyle(graphViewportWidth)}
-  >
-    <div
-      bind:this={graphViewport}
-      class="min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden gp-graph-hscroll cursor-pointer {graphPanning ? 'cursor-grabbing' : ''}"
-      onclick={handleCanvasClick}
-      onpointerdown={handleGraphPointerDown}
-      onpointermove={handleCanvasMouseMove}
-      onpointerup={handleGraphPointerUp}
-      onpointercancel={handleGraphPointerUp}
-      onpointerleave={handleCanvasMouseLeave}
-      onwheel={handleGraphWheel}
-      onscroll={handleGraphScroll}
-      role="presentation"
-    >
-      <div style={graphContentBoxStyle(graphContentWidth)}>
-        <canvas bind:this={canvas} class="gp-gpu w-full h-full block"></canvas>
-      </div>
-    </div>
-    <ScrollCue target={graphViewport} axis="x" hint={graphOverflow} />
-    <GraphClipNotice
-      clippedWidth={graphLayout.clippedWidth}
-      laneWidth={renderer.getConfig().laneWidth}
-    />
-  </div>
+  <!-- Unified full-width 2D canvas: paints graph lanes, gutter avatars, badges,
+       ref chips, summaries, authors, timestamps, and skeleton placeholders in
+       lockstep with scrollTop. -->
+  <canvas
+    bind:this={canvas}
+    class="gp-gpu pointer-events-none absolute left-0 top-0 block {previousFilterShown ? 'opacity-60' : ''}"
+    style="width: {canvasWidth}px; height: {containerHeight}px;"
+    aria-hidden="true"
+  ></canvas>
 
+  <!-- Vertical scroll container + minimal ARIA listbox overlay. Zero CommitRow
+       DOM nodes are mounted during scroll. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- Justified: ARIA listbox pattern with aria-activedescendant; keyboard
+       navigation is handled directly on the listbox container. -->
   <div
     bind:this={container}
     onscroll={handleScroll}
+    onwheel={handleTableWheel}
+    onclick={handleTableClick}
+    oncontextmenu={handleTableContextMenu}
+    onpointerdown={handleTablePointerDown}
+    onpointermove={handleTablePointerMove}
+    onpointerup={handleTablePointerUp}
+    onpointercancel={handleTablePointerUp}
+    onpointerleave={handleTablePointerLeave}
+    onkeydown={handleListboxKeydown}
+    onfocus={handleListboxFocus}
+    onblur={handleListboxBlur}
+    role="listbox"
+    tabindex="0"
+    aria-label="Commit history"
+    aria-multiselectable="true"
+    aria-activedescendant={activeRow ? `commit-row-${activeRow.id}` : undefined}
     aria-busy={$graphStore.isLoading}
-    class="flex-1 overflow-y-auto overflow-x-hidden relative gp-scroll pl-2"
+    class="flex-1 overflow-y-auto overflow-x-hidden relative gp-scroll outline-hidden focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent/60 {graphPanning ? 'cursor-grabbing' : ''}"
   >
     <div style="height: {totalCommits * rowHeight}px; width: 100%; position: relative;">
-      <div
-        class="gp-gpu {previousFilterShown ? 'opacity-60' : ''}"
-        style="transform: translate3d(0, {visibleStartIndex * rowHeight}px, 0); width: 100%;"
-      >
-        {#each visibleRows as row (row.id)}
-          <CommitRow
-            {row}
-            density={$densityStore}
-            {timestampStyle}
-            refs={refsByCommit.get(row.id) ?? []}
-            isSelected={currentId === row.id}
-            isMultiSelected={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id)}
-            batchReplayCommitIds={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id) ? orderedSelectedCommitIds : []}
-            mergeTarget={closeTargetById.get(row.id) ?? null}
-            onFocusRow={(element, keyboardVisible) =>
-              handleRowFocus(row, element, keyboardVisible)}
-            onBlurRow={handleRowBlur}
-            onSelect={(modifiers) => activateRow(row, modifiers)}
-            suspect={suspectByCommit.get(row.id) ?? null}
-            onExpandRun={(runId) => {
-              const path = $repoStore.currentPath;
-              if (path) void graphStore.expandLinearRun(path, runId);
-            }}
-          />
-        {/each}
-      </div>
+      {#if activeRow}
+        <div
+          id="commit-row-{activeRow.id}"
+          role="option"
+          tabindex="-1"
+          aria-selected={currentId === activeRow.id || selectedCommitIds.has(activeRow.id)}
+          aria-label={composeAccessibleRowLabel(activeRow)}
+          data-active-commit-row
+          data-commit-id={activeRow.id}
+          data-multi-selected={selectedCommitIds.size > 1 && selectedCommitIds.has(activeRow.id) ? "true" : undefined}
+          class="sr-only"
+          style="position: absolute; top: {activeRowAbsIndex * rowHeight}px; left: 0; height: {rowHeight}px; width: 1px;"
+        >
+          {activeRow.id.slice(0, 7)} {activeRow.summary || "No commit message"}
+          {#if activeMergeTarget}
+            Merges into {activeMergeTarget.id.slice(0, 7)} — {activeMergeTarget.summary || "no commit message"}
+          {/if}
+        </div>
+      {/if}
     </div>
     {#if totalCommits === 0 && !$graphStore.isLoading && !$graphStore.error}
       <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
         {#if $filterStore.searchQuery.trim() === "" && !$filterStore.selectedBranch}
           <EmptyState icon={GitCommit} title="No commits yet" hint="This repository has no commits. Make one and it shows up here." compact />
         {:else}
-          <!-- The overlay lets the pointer through; the card has a button to press. -->
           <div class="pointer-events-auto">
             <EmptyState
               icon={GitCommit}
@@ -1319,16 +1650,38 @@
     {/if}
   </div>
 
+  <!-- Horizontal overflow scrollbar & cues for wide branch topologies. -->
+  <div
+    class="pointer-events-none absolute left-0 bottom-0 flex min-w-0 shrink-0 flex-col"
+    style={graphViewportBoxStyle(graphViewportWidth)}
+  >
+    <div
+      bind:this={graphViewport}
+      class="pointer-events-auto overflow-x-auto overflow-y-hidden gp-graph-hscroll"
+      style="height: {graphLayout.isHorizontallyScrollable ? 12 : 0}px;"
+      onscroll={handleGraphScroll}
+      role="presentation"
+    >
+      <div style={graphContentBoxStyle(graphContentWidth)}></div>
+    </div>
+    <ScrollCue target={graphViewport} axis="x" hint={graphOverflow} />
+    <GraphClipNotice
+      clippedWidth={graphLayout.clippedWidth}
+      laneWidth={renderer.getConfig().laneWidth}
+    />
+  </div>
+
+  {#if contextMenuState}
+    <CommitContextMenu
+      row={contextMenuState.row}
+      anchor={contextMenuState.anchor}
+      batchReplayCommitIds={selectedCommitIds.size > 1 && selectedCommitIds.has(contextMenuState.row.id) ? orderedSelectedCommitIds : []}
+      onClose={() => (contextMenuState = null)}
+      onCopySha={copyRowSha}
+    />
+  {/if}
+
   {#if tooltipRow}
-    <!-- Portaled to body: main.gp-pane uses contain:paint, which clips
-         position:absolute descendants and traps them under the composited
-         graph scroller. Fixed + body matches BranchList / ViewTabBar menus.
-         Translate3d avoids layout invalidation at pointer frequency. -->
-    <!-- Pointer cards are aria-hidden: the canvas is role=presentation and
-         a mouse hover duplicates content sighted users see; announcing it
-         would reference a node AT cannot reach. A KEYBOARD-focus card is
-         different — it is that user's UI, so it stays exposed and its
-         content is additionally spoken through the live region below. -->
     <div
       use:portal={"body"}
       bind:clientWidth={tooltipBoxWidth}
@@ -1352,8 +1705,5 @@
     </div>
   {/if}
 
-  <!-- Spoken mirror of the focus card: focusing a commit row announces the
-       same graph context the pointer tooltip shows, merge destination and
-       author stats included, so none of it is pointer-only. -->
   <div class="sr-only" role="status" aria-live="polite">{focusAnnouncement}</div>
 </div>

@@ -69,9 +69,16 @@
   import MarkdownBody from "./MarkdownBody.svelte";
   import { commitPullRequest } from "../github/commitPullRequest";
   import { currentPullRequests } from "../github/currentPullRequests";
+  import type { CrossingEdge } from "../stores/graphStore";
+  import { resolveGraphRowAt } from "../graph/rowLookup";
 
   let {
     rows,
+    totalRows,
+    sliceStart = 0,
+    rowWindow,
+    crossingEdges = [],
+    maxLane = 0,
     refsByCommit,
     closeTargets,
     authorCounts,
@@ -92,6 +99,7 @@
     freshness,
     onHover,
     onVisible,
+    onViewportRange,
     onLoadMore,
     onRetry,
     onClearFilters,
@@ -102,6 +110,16 @@
   }: {
     /** Solved graph rows, newest first, exactly as the Graph view drew them. */
     rows: VisualCommitRow[];
+    /** Total solved rows in the backend window (defaults to `rows.length`). */
+    totalRows?: number;
+    /** Absolute index corresponding to `rows[0]` (defaults to 0). */
+    sliceStart?: number;
+    /** Sparse client-side cache indexed by absolute row index. */
+    rowWindow?: ReadonlyMap<number, VisualCommitRow>;
+    /** Crossing edges entering the active slice from rows above `sliceStart`. */
+    crossingEdges?: readonly CrossingEdge[];
+    /** Highest occupied lane across the full solved graph. */
+    maxLane?: number;
     refsByCommit: ReadonlyMap<string, RefItem[]>;
     closeTargets: ReadonlyMap<string, VisualCommitRow>;
     authorCounts: ReadonlyMap<string, number>;
@@ -136,6 +154,8 @@
     onHover: (commitId: string | null) => void;
     /** The commits now in view, so their provenance can be read in one batch. */
     onVisible: (commitIds: string[]) => void;
+    /** Called when the visible row window moves so windowed stores can fetch slices. */
+    onViewportRange?: (start: number, count: number) => void;
     onLoadMore: () => void;
     /** Repeats the graph load that failed. */
     onRetry: () => void;
@@ -164,41 +184,70 @@
   let cardWidth = $state(320);
   let cardHeight = $state(240);
 
+  const effectiveTotal = $derived(Math.max(rows.length, totalRows ?? rows.length));
   const ids = $derived(rows.map((row) => row.id));
+
+  function rowAt(absIndex: number): VisualCommitRow | null {
+    return resolveGraphRowAt(absIndex, rows, sliceStart, rowWindow);
+  }
+
+  function absIndexOfCommit(id: string | null): number {
+    if (!id) return -1;
+    const local = indexOfCommit(ids, id);
+    if (local >= 0) return sliceStart + local;
+    if (rowWindow) {
+      for (const [idx, r] of rowWindow) {
+        if (sameCommit(r.id, id)) return idx;
+      }
+    }
+    return -1;
+  }
+
   /**
    * The armed pick, while its commit is still in the graph. A reload or a
    * filter that drops it leaves nothing to compare against, so it stops
    * counting (derived, never cleared from an effect that reads it back).
    */
   const armedBase = $derived(
-    armedPick !== null && indexOfCommit(ids, armedPick) >= 0 ? armedPick : null,
+    armedPick !== null && absIndexOfCommit(armedPick) >= 0 ? armedPick : null,
   );
-  const selectedIndex = $derived(indexOfCommit(ids, selectedCommitId));
+  const selectedIndex = $derived(absIndexOfCommit(selectedCommitId));
   const onWorkingTree = $derived(selectedCommitId === null);
   const comparing = $derived(compareBase !== null && selectedCommitId !== null);
 
-  const gutter = $derived(gutterLayout(renderer.measureWidth(rows), width));
+  const gutter = $derived(gutterLayout(renderer.measureWidth(rows, maxLane), width));
 
   const win = $derived.by(() => {
-    const clamped = clampScrollTop(scrollTop, rows.length, ROW, viewportHeight);
+    const clamped = clampScrollTop(scrollTop, effectiveTotal, ROW, viewportHeight);
     return ensureNonEmptyWindow(
-      computeWindow(clamped, viewportHeight, rows.length, ROW, OVERSCAN),
-      rows.length,
+      computeWindow(clamped, viewportHeight, effectiveTotal, ROW, OVERSCAN),
+      effectiveTotal,
       ROW,
       viewportHeight,
     );
   });
-  const visibleRows = $derived(rows.slice(win.start, win.end));
+  const visibleSlots = $derived.by(() => {
+    const slots: Array<{ index: number; row: VisualCommitRow | null }> = [];
+    for (let index = win.start; index < win.end; index++) {
+      slots.push({ index, row: rowAt(index) });
+    }
+    return slots;
+  });
+
+  $effect(() => {
+    if (!onViewportRange || effectiveTotal === 0) return;
+    onViewportRange(win.start, Math.max(1, win.end - win.start));
+  });
 
   /** The row the card describes: the pointer's, else the keyboard cursor's. */
   const cardIndex = $derived(pointerRow ?? (cursor >= 0 ? cursor : null));
-  const cardRow = $derived(cardIndex !== null ? (rows[cardIndex] ?? null) : null);
+  const cardRow = $derived(cardIndex !== null ? rowAt(cardIndex) : null);
   const cardInfo = $derived(cardRow && hover && hover.commitId === cardRow.id ? hover : null);
   const cardFreshness = $derived(cardRow ? (freshness[cardRow.id] ?? null) : null);
   /** The comparison a click on the card's row would make, in the order it would use. */
   const cardCompare = $derived.by(() => {
     if (!cardRow || armedBase === null) return null;
-    const action = resolveRowAction(cardRow.id, armedBase, false, (id) => indexOfCommit(ids, id));
+    const action = resolveRowAction(cardRow.id, armedBase, false, (id) => absIndexOfCommit(id));
     return action.kind === "compare" ? action : null;
   });
   const cardPosition = $derived(
@@ -222,7 +271,9 @@
   // rows, and provenance is one batched read for what the reader stopped on.
   let visibleTimer: ReturnType<typeof setTimeout> | null = null;
   $effect(() => {
-    const inView = visibleRows.map((row) => row.id);
+    const inView = visibleSlots
+      .map((slot) => slot.row?.id)
+      .filter((id): id is string => typeof id === "string");
     if (visibleTimer) clearTimeout(visibleTimer);
     visibleTimer = setTimeout(() => {
       visibleTimer = null;
@@ -240,7 +291,7 @@
       shouldLoadMore({
         scrollTop,
         viewportHeight,
-        total: rows.length,
+        total: effectiveTotal,
         rowHeight: ROW,
         hasMore,
         loading: loadingMore || loadError !== null,
@@ -271,10 +322,10 @@
   }
 
   function activate(index: number, compareGesture: boolean): void {
-    const row = rows[index];
+    const row = rowAt(index);
     if (!row) return;
     cursor = index;
-    const action = resolveRowAction(row.id, armedBase, compareGesture, (id) => indexOfCommit(ids, id));
+    const action = resolveRowAction(row.id, armedBase, compareGesture, (id) => absIndexOfCommit(id));
     switch (action.kind) {
       case "arm":
         armedPick = action.commitId;
@@ -331,7 +382,7 @@
       return;
     }
     const pageRows = Math.max(1, Math.floor((scroller?.clientHeight ?? ROW) / ROW) - 1);
-    const next = stepRow(cursor, event.key, rows.length, pageRows);
+    const next = stepRow(cursor, event.key, effectiveTotal, pageRows);
     if (next === null) return;
     event.preventDefault();
     cursor = next;
@@ -374,11 +425,14 @@
   // connectors crossing a strip seam stay whole; long ones are drawn by the
   // compositor's overlay instead.
   const graphCache = createGraphStaticCache((req) => {
-    const range = primedRowRange(req.firstRow, req.rowCount, rows.length);
+    const range = primedRowRange(req.firstRow, req.rowCount, effectiveTotal);
     renderer.render(req.ctx, rows, range.from, range.to, req.stripTopCss, undefined, {
       theme: currentTheme(),
       viewportHeight: req.viewportCssHeight,
       skipLongConnectors: true,
+      crossingEdges,
+      rowOffset: sliceStart,
+      totalRows: effectiveTotal,
     });
   }, createOffscreenSurface);
 
@@ -416,7 +470,7 @@
       dpr: window.devicePixelRatio || 1,
       densitySignature: "rail",
       theme: currentTheme(),
-      scrollTop: clampScrollTop(scrollTop, rows.length, ROW, viewportHeight),
+      scrollTop: clampScrollTop(scrollTop, effectiveTotal, ROW, viewportHeight),
       startIndex: win.start,
       endIndex: win.end,
       selectedCommitId: selectedCommitId,
@@ -424,6 +478,9 @@
       hoveredCommitId: cardRow?.id ?? null,
       hoverStrength: 1,
       selectionStrength: 1,
+      crossingEdges,
+      rowOffset: sliceStart,
+      totalRows: effectiveTotal,
     });
   }
 
@@ -434,6 +491,9 @@
   // Anything the frame reads repaints it.
   $effect(() => {
     rows;
+    sliceStart;
+    effectiveTotal;
+    crossingEdges;
     gutter.width;
     viewportHeight;
     selectedCommitId;
@@ -583,7 +643,7 @@
     <p class="px-2.5 py-3 text-meta text-textMuted">No commits loaded yet.</p>
   {/if}
 
-  <div class="relative min-h-0 flex-1" class:hidden={rows.length === 0}>
+  <div class="relative min-h-0 flex-1" class:hidden={effectiveTotal === 0}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <!-- Justified: this is the ARIA listbox pattern with
          aria-activedescendant — the list itself takes focus and moves a
@@ -596,17 +656,19 @@
       role="listbox"
       tabindex="0"
       aria-label="Commit history — Enter opens a commit, Shift+Enter starts a comparison"
-      aria-activedescendant={cursor >= 0 && rows[cursor] ? `${idPrefix}-${rows[cursor].id}` : undefined}
+      aria-activedescendant={cursor >= 0 && rowAt(cursor) ? `${idPrefix}-${rowAt(cursor)!.id}` : undefined}
       onscroll={onScroll}
       onkeydown={onKeydown}
       onfocus={onFocus}
       onblur={onBlur}
       onpointerleave={onRowsLeave}
     >
-      <div style="height: {rows.length * ROW}px; position: relative;">
+      <div style="height: {effectiveTotal * ROW}px; position: relative;">
         <div class="absolute inset-x-0 top-0" style="transform: translate3d(0, {win.start * ROW}px, 0);">
-          {#each visibleRows as row, i (row.id)}
-            {@const index = win.start + i}
+          {#each visibleSlots as slot (slot.row ? slot.row.id : `loading-${slot.index}`)}
+            {@const index = slot.index}
+            {@const row = slot.row}
+            {#if row}
             {@const active = index === selectedIndex}
             {@const isBase = compareBase !== null && sameCommit(row.id, compareBase)}
             {@const armed = armedBase === row.id}
@@ -672,6 +734,19 @@
                 <GitCompareArrows size={11} />
               </button>
             </div>
+            {:else}
+            <div
+              role="option"
+              aria-selected="false"
+              aria-busy="true"
+              data-loading-row={index}
+              class="flex items-center gap-2 pr-2 text-meta text-textMuted"
+              style="height: {ROW}px; padding-left: {gutter.width}px"
+            >
+              <span class="h-2.5 flex-1 max-w-[65%] rounded bg-textMuted/15"></span>
+              <span class="h-2.5 w-8 shrink-0 rounded bg-textMuted/10"></span>
+            </div>
+            {/if}
           {/each}
         </div>
       </div>
