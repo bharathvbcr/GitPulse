@@ -122,7 +122,10 @@ const app = stage1Bench
       void import("./lib/components/Stage1BenchPane.svelte").then(({ default: Stage1BenchPane }) => {
         mount(Stage1BenchPane, {
           target: document.getElementById("app")!,
-          props: { sessionId: stage1Bench.sessionId },
+          props: {
+            sessionId: stage1Bench.sessionId,
+            engine: stage1Bench.engine,
+          },
         });
       });
       return null;

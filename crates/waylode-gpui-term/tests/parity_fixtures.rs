@@ -15,6 +15,7 @@ use waylode_gpui_term::terminal::{
 struct FixtureCorpus {
     scrollback_policy: Vec<ScrollbackPolicyCase>,
     scrollback_bottom_pin: BottomPinCase,
+    scrollback_bottom_pin_saturated: BottomPinCase,
     selection_normalization: Vec<SelectionNormCase>,
     drag_coalesced_copy: DragCoalescedCase,
     search: Vec<SearchCase>,
@@ -126,6 +127,48 @@ fn parity_scrollback_policy_and_bottom_pin() {
 
     pane.scroll_to_bottom();
     assert!(!pane.is_scrolled_back());
+}
+
+#[test]
+fn parity_scrollback_bottom_pin_saturated() {
+    let corpus = load_corpus();
+    let bp = &corpus.scrollback_bottom_pin_saturated;
+
+    for use_replay in [false, true] {
+        let mut pane = TerminalPaneState::new(bp.rows, bp.cols, false, Some(bp.scrollback));
+        for i in 0..bp.initial_lines {
+            let line = format!("row-{i:03}\r\n");
+            if use_replay {
+                pane.feed_replay(line.as_bytes());
+            } else {
+                pane.feed(line.as_bytes());
+            }
+        }
+        assert_eq!(pane.history_size(), bp.scrollback);
+        assert!(!pane.is_scrolled_back());
+
+        pane.scroll_lines(bp.scroll_up_rows);
+        assert!(pane.is_scrolled_back());
+        let anchored_top = pane.visible_lines()[0].clone();
+
+        for i in bp.initial_lines..(bp.initial_lines + bp.streaming_lines) {
+            let line = format!("row-{i:03}\r\n");
+            if use_replay {
+                pane.feed_replay(line.as_bytes());
+            } else {
+                pane.feed(line.as_bytes());
+            }
+        }
+        assert!(pane.is_scrolled_back());
+        assert_eq!(
+            pane.visible_lines()[0],
+            anchored_top,
+            "saturated bottom-pin drifted (use_replay={use_replay})"
+        );
+
+        pane.scroll_to_bottom();
+        assert!(!pane.is_scrolled_back());
+    }
 }
 
 #[test]

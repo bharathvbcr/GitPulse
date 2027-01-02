@@ -34,7 +34,10 @@ mod extract;
 pub mod grapheme;
 mod wrapper;
 
-pub use crate::core::{Listener, Switches, VtCore, MIN_COLUMNS, MIN_ROWS};
+pub use crate::core::{
+    Listener, Switches, VtCore, MAX_CLIPBOARD_PAYLOAD_BYTES, MAX_CLIPBOARD_QUEUE_LEN, MIN_COLUMNS,
+    MIN_ROWS,
+};
 pub use crate::extract::logical_lines;
 pub use crate::grapheme::{grapheme_width, MODE_GRAPHEME_CLUSTERING};
 pub use alacritty_terminal;

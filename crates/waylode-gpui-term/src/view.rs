@@ -12,6 +12,7 @@
 //! - Wheel/trackpad scrollback navigation with bottom-pin guard and in-pane Find Bar.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
@@ -30,13 +31,15 @@ use gpui::{
     FontFeatures, FontId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Styled, Task, TextAlign,
-    TextRun, TextSystem, UTF16Selection, UnderlineStyle, Window, WindowTextSystem,
+    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Styled, Subscription, Task,
+    TextAlign, TextRun, TextSystem, UTF16Selection, UnderlineStyle, Window, WindowTextSystem,
 };
 
+use crate::osc52::Osc52Answer;
 use crate::terminal::{
-    CellStyle, GridPoint, HighlightKind, RgbColor, SelectionRange, StyledCell,
-    StyledViewportSnapshot, TerminalPaneState, DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
+    AbsoluteGridPoint, AbsoluteSelectionRange, CachedViewportSnapshot, CellStyle, GridPoint,
+    HighlightKind, RgbColor, StyledCell, TerminalPaneState, DEFAULT_BG, DEFAULT_FG,
+    SEARCH_HIGHLIGHT_LIMIT,
 };
 
 /// Callback invoked whenever the GPUI view emits bytes to write to the PTY
@@ -70,6 +73,9 @@ pub const MAX_TERMINAL_FONT_SIZE_PX: f32 = 72.0;
 
 /// Default maximum number of cached `(grapheme, style, metrics)` shaped cells.
 pub const DEFAULT_SHAPED_CELL_CACHE_CAPACITY: usize = 4_096;
+
+/// Default maximum number of cached full-row [`ShapedRow`] buffers.
+pub const DEFAULT_SHAPED_ROW_CACHE_CAPACITY: usize = 512;
 
 /// Explicit monospace typography configuration for [`TerminalPaneView`].
 #[derive(Debug, Clone, PartialEq)]
@@ -608,6 +614,435 @@ impl<V> BoundedCellCache<V> {
 /// Bounded cache of GPUI [`ShapedLine`] instances keyed by `(grapheme_text, CellStyle, font_id, font_size, scale_factor)`.
 pub type ShapedCellCache = BoundedCellCache<ShapedLine>;
 
+/// Cache key for a full-row shaped buffer:
+/// `(row_content_and_style_hash, font_id, font_size, scale_factor, ligatures)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShapedRowKey {
+    pub content_hash: u64,
+    pub font_id: FontId,
+    pub font_size_bits: u32,
+    pub scale_factor_bits: u32,
+    pub ligatures: bool,
+}
+
+impl ShapedRowKey {
+    #[inline]
+    pub fn new(
+        content_hash: u64,
+        font_id: FontId,
+        font_size_px: f32,
+        scale_factor: f32,
+        ligatures: bool,
+    ) -> Self {
+        Self {
+            content_hash,
+            font_id,
+            font_size_bits: font_size_px.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+            ligatures,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShapedRowMetricsKey {
+    font_id: FontId,
+    font_size_bits: u32,
+    scale_factor_bits: u32,
+    ligatures: bool,
+}
+
+/// Bounded row-level cache with O(1) amortized second-chance clock eviction,
+/// single-lookup hits, and automatic invalidation on font, size, DPI, or ligature changes.
+pub struct BoundedRowCache<V> {
+    capacity: usize,
+    active_metrics: Option<ShapedRowMetricsKey>,
+    entries: HashMap<ShapedRowKey, (V, bool)>,
+    order: VecDeque<ShapedRowKey>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    invalidations: u64,
+}
+
+impl<V> BoundedRowCache<V> {
+    /// Creates a bounded row cache with `capacity.max(1)` maximum entries.
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            active_metrics: None,
+            entries: HashMap::with_capacity(capacity.min(512)),
+            order: VecDeque::with_capacity(capacity.min(512)),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            invalidations: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn stats(&self) -> ShapedCellCacheStats {
+        ShapedCellCacheStats {
+            entries: self.entries.len(),
+            capacity: self.capacity,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            invalidations: self.invalidations,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    /// Synchronizes the cache with the active `(font_id, font_size_px, scale_factor, ligatures)`.
+    ///
+    /// Clears all cached entries and increments `invalidations` whenever any of those
+    /// parameters change from a previously recorded value.
+    pub fn sync_metrics(
+        &mut self,
+        font_id: FontId,
+        font_size_px: f32,
+        scale_factor: f32,
+        ligatures: bool,
+    ) -> bool {
+        let next = ShapedRowMetricsKey {
+            font_id,
+            font_size_bits: font_size_px.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+            ligatures,
+        };
+        match self.active_metrics {
+            Some(prev) if prev == next => false,
+            Some(_) => {
+                self.clear();
+                self.active_metrics = Some(next);
+                self.invalidations += 1;
+                true
+            }
+            None => {
+                self.active_metrics = Some(next);
+                false
+            }
+        }
+    }
+
+    /// Returns a cached value for `key` with a single hash lookup on hits when below capacity,
+    /// or computes and inserts it via `build`, evicting one cold entry if at capacity.
+    pub fn get_or_insert_with<F>(&mut self, key: ShapedRowKey, build: F) -> &V
+    where
+        F: FnOnce() -> V,
+    {
+        if self.entries.len() < self.capacity {
+            return match self.entries.entry(key) {
+                Entry::Occupied(occ) => {
+                    self.hits += 1;
+                    let entry = occ.into_mut();
+                    entry.1 = true;
+                    &entry.0
+                }
+                Entry::Vacant(vac) => {
+                    self.misses += 1;
+                    let val = build();
+                    self.order.push_back(key);
+                    &vac.insert((val, true)).0
+                }
+            };
+        }
+
+        if self.entries.contains_key(&key) {
+            self.hits += 1;
+            let entry = self
+                .entries
+                .get_mut(&key)
+                .expect("verified row key exists in cache");
+            entry.1 = true;
+            return &entry.0;
+        }
+
+        self.misses += 1;
+        self.evict_one();
+        let val = build();
+        self.order.push_back(key);
+        match self.entries.entry(key) {
+            Entry::Occupied(occ) => {
+                let entry = occ.into_mut();
+                *entry = (val, true);
+                &entry.0
+            }
+            Entry::Vacant(vac) => &vac.insert((val, true)).0,
+        }
+    }
+
+    fn evict_one(&mut self) {
+        while let Some(candidate) = self.order.pop_front() {
+            let should_evict = match self.entries.get_mut(&candidate) {
+                Some((_, used)) if *used => {
+                    *used = false;
+                    false
+                }
+                Some(_) => true,
+                None => continue,
+            };
+            if should_evict {
+                self.entries.remove(&candidate);
+                self.evictions += 1;
+                return;
+            } else {
+                self.order.push_back(candidate);
+            }
+        }
+    }
+}
+
+/// Column-anchored [`ShapedLine`] segment belonging to a [`ShapedRow`].
+///
+/// Pure-ASCII rows contain exactly one segment covering the entire row (1 `ShapedLine::paint()`
+/// call). Rows containing wide CJK, ZWJ emoji, combining marks, or non-ASCII fallback glyphs
+/// split at non-ASCII column anchors so subsequent ASCII columns remain locked to exact
+/// `cell_origin()` coordinates.
+#[derive(Clone, Debug)]
+pub struct AnchoredShapedSegment {
+    pub start_col: usize,
+    pub col_len: usize,
+    pub shaped: ShapedLine,
+}
+
+/// Cached shaped representation of a single visible terminal row.
+#[derive(Clone, Debug, Default)]
+pub struct ShapedRow {
+    pub segments: Vec<AnchoredShapedSegment>,
+}
+
+impl ShapedRow {
+    /// Number of `ShapedLine::paint()` calls required to render this row.
+    #[inline]
+    pub fn paint_call_count(&self) -> usize {
+        self.segments.len()
+    }
+}
+
+/// Bounded cache of full-row [`ShapedRow`] buffers keyed by [`ShapedRowKey`].
+pub type ShapedRowCache = BoundedRowCache<ShapedRow>;
+
+/// Pre-shaping plan for one column-anchored segment of a terminal row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapedRowSegmentSpec {
+    pub start_col: usize,
+    pub col_len: usize,
+    pub text: String,
+    /// Contiguous `(byte_len, CellStyle)` spans summing to `text.len()`.
+    pub runs: Vec<(usize, CellStyle)>,
+    pub is_ascii_only: bool,
+}
+
+const PLAIN_SPACE_STYLE: CellStyle = CellStyle {
+    fg: DEFAULT_FG,
+    bold: false,
+    italic: false,
+    dim: false,
+    underline: false,
+    undercurl: false,
+    strikeout: false,
+};
+
+#[inline]
+fn is_plain_ascii_cell(cell: &StyledCell) -> bool {
+    !cell.is_wide && cell.text.len() == 1 && cell.text.is_ascii()
+}
+
+#[inline]
+fn style_can_absorb_blank_spaces(style: CellStyle) -> bool {
+    !style.underline && !style.undercurl && !style.strikeout && !style.bold && !style.italic
+}
+
+/// Plans how a terminal row's occupied [`StyledCell`]s are packed into multi-run
+/// [`ShapedRowSegmentSpec`] segments.
+///
+/// - A pure-ASCII row (even with many ANSI color/style transitions and interior spaces)
+///   produces **1 segment** covering the entire row.
+/// - Any wide CJK, ZWJ emoji, combining-mark, or non-ASCII fallback cell is isolated at its
+///   exact `cell.col` anchor so proportional fallback advances cannot drift subsequent ASCII
+///   columns out of alignment with selection, search, or cursor quads.
+pub fn build_row_shaping_plan(cells: &[StyledCell]) -> Vec<ShapedRowSegmentSpec> {
+    if cells.is_empty() {
+        return Vec::new();
+    }
+
+    let mut segments: Vec<ShapedRowSegmentSpec> = Vec::with_capacity(1);
+    let mut cur_ascii: Option<ShapedRowSegmentSpec> = None;
+
+    for cell in cells {
+        if is_plain_ascii_cell(cell) {
+            match cur_ascii.as_mut() {
+                Some(seg) => {
+                    let expected_col = seg.start_col + seg.col_len;
+                    if cell.col > expected_col {
+                        let gap = cell.col - expected_col;
+                        for _ in 0..gap {
+                            seg.text.push(' ');
+                        }
+                        if let Some(last_run) = seg.runs.last_mut() {
+                            if style_can_absorb_blank_spaces(last_run.1) {
+                                last_run.0 += gap;
+                            } else {
+                                seg.runs.push((gap, PLAIN_SPACE_STYLE));
+                            }
+                        } else {
+                            seg.runs.push((gap, PLAIN_SPACE_STYLE));
+                        }
+                        seg.col_len += gap;
+                    }
+                    seg.text.push_str(&cell.text);
+                    seg.col_len += 1;
+                    if let Some(last_run) = seg.runs.last_mut() {
+                        if last_run.1 == cell.style {
+                            last_run.0 += cell.text.len();
+                        } else {
+                            seg.runs.push((cell.text.len(), cell.style));
+                        }
+                    } else {
+                        seg.runs.push((cell.text.len(), cell.style));
+                    }
+                }
+                None => {
+                    let mut text = String::with_capacity(32);
+                    text.push_str(&cell.text);
+                    cur_ascii = Some(ShapedRowSegmentSpec {
+                        start_col: cell.col,
+                        col_len: 1,
+                        text,
+                        runs: vec![(cell.text.len(), cell.style)],
+                        is_ascii_only: true,
+                    });
+                }
+            }
+        } else {
+            if let Some(seg) = cur_ascii.take() {
+                segments.push(seg);
+            }
+            segments.push(ShapedRowSegmentSpec {
+                start_col: cell.col,
+                col_len: if cell.is_wide { 2 } else { 1 },
+                text: cell.text.clone(),
+                runs: vec![(cell.text.len(), cell.style)],
+                is_ascii_only: false,
+            });
+        }
+    }
+
+    if let Some(seg) = cur_ascii.take() {
+        segments.push(seg);
+    }
+
+    segments
+}
+
+/// Shapes a visible terminal row into a cached [`ShapedRow`] using GPUI's [`WindowTextSystem`].
+///
+/// - Pure-ASCII rows invoke `WindowTextSystem::shape_line()` **once** with contiguous
+///   `Vec<TextRun>` spans and `FontFeatures::disable_ligatures()` when `ligatures` is `false`.
+/// - Rows with wide CJK, ZWJ emoji, combining marks, or non-ASCII fallback glyphs split at
+///   non-ASCII column anchors.
+/// - As an additional column-alignment safeguard, if a multi-column ASCII segment's shaped
+///   advance drifts from `col_len * cell_w` beyond tolerance, it falls back to column-anchored
+///   per-cell shaping so selection and cursor quads never misalign.
+pub fn shape_terminal_row(
+    text_system: &WindowTextSystem,
+    base_font: &Font,
+    font_size: Pixels,
+    cell_w: f32,
+    cells: &[StyledCell],
+    ligatures: bool,
+) -> ShapedRow {
+    let plan = build_row_shaping_plan(cells);
+    if plan.is_empty() {
+        return ShapedRow::default();
+    }
+
+    let mut segments = Vec::with_capacity(plan.len());
+    let drift_tolerance = (cell_w * 0.45).max(1.0);
+
+    for spec in plan {
+        let seg_ligatures = ligatures && spec.is_ascii_only && spec.col_len > 1;
+        let text_runs: Vec<TextRun> = spec
+            .runs
+            .iter()
+            .map(|&(byte_len, style)| {
+                build_cell_text_run_with_ligatures(base_font, style, byte_len, seg_ligatures)
+            })
+            .collect();
+        let shaped = text_system.shape_line(
+            SharedString::from(spec.text.clone()),
+            font_size,
+            &text_runs,
+            None,
+        );
+
+        // Column-alignment safeguard: verify multi-column ASCII advance stays locked to `cell_w`.
+        let expected_w = spec.col_len as f32 * cell_w;
+        let drifted = spec.is_ascii_only
+            && spec.col_len > 1
+            && cell_w.is_finite()
+            && cell_w > 0.0
+            && (f32::from(shaped.width()) - expected_w).abs() > drift_tolerance;
+
+        if drifted {
+            let mut byte_offset = 0usize;
+            for (run_len, style) in &spec.runs {
+                let slice = &spec.text[byte_offset..byte_offset + *run_len];
+                for (i, ch) in slice.char_indices() {
+                    if ch != ' ' || style.underline || style.strikeout {
+                        let col = spec.start_col + byte_offset + i;
+                        let mut ch_buf = [0u8; 4];
+                        let ch_str = ch.encode_utf8(&mut ch_buf);
+                        let run = build_cell_text_run_with_ligatures(
+                            base_font,
+                            *style,
+                            ch_str.len(),
+                            false,
+                        );
+                        let cell_shaped = text_system.shape_line(
+                            SharedString::from(ch_str.to_owned()),
+                            font_size,
+                            &[run],
+                            None,
+                        );
+                        segments.push(AnchoredShapedSegment {
+                            start_col: col,
+                            col_len: 1,
+                            shaped: cell_shaped,
+                        });
+                    }
+                }
+                byte_offset += *run_len;
+            }
+        } else {
+            segments.push(AnchoredShapedSegment {
+                start_col: spec.start_col,
+                col_len: spec.col_len,
+                shaped,
+            });
+        }
+    }
+
+    ShapedRow { segments }
+}
+
 /// Converts viewport pixel bounds and measured floating-point cell metrics into `(rows, cols)`.
 ///
 /// Returns `None` when bounds or cell metrics are non-positive, non-finite, or smaller than
@@ -835,31 +1270,102 @@ fn encode_ss3_fn_key(final_byte: u8, shift: bool, alt: bool, control: bool) -> V
     }
 }
 
-/// Encodes a GPUI keystroke into raw PTY input bytes.
+/// Context flags controlling context-sensitive key encodings such as `DECCKM`,
+/// `Shift+Enter` agent prompt newlines, and macOS normal-screen line editing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyEncodeOptions {
+    /// DEC private mode 1 (`DECCKM` / `APP_CURSOR`).
+    pub app_cursor: bool,
+    /// Whether this pane hosts a coding-agent CLI session.
+    pub is_agent: bool,
+    /// Whether the alternate screen buffer (`?1049h`) is currently active.
+    pub is_alt_screen: bool,
+    /// Whether macOS line-editing chords (`Cmd`/`Opt`) are enabled.
+    pub is_macos: bool,
+}
+
+/// Encodes macOS normal-screen shell line-editing chords matching `macLineEditing`
+/// in `src/lib/terminal/viewControls.ts`:
+/// - `Cmd+Left` -> `\x01` (`^A`)
+/// - `Cmd+Right` -> `\x05` (`^E`)
+/// - `Cmd+Backspace` -> `\x15` (`^U`)
+/// - `Opt+Left` -> `\x1bb` (`ESC b`)
+/// - `Opt+Right` -> `\x1bf` (`ESC f`)
+///
+/// Only active on macOS when on the normal screen with neither Ctrl nor Shift held.
+fn encode_mac_line_editing(
+    key: &str,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    is_macos: bool,
+    is_alt_screen: bool,
+) -> Option<Vec<u8>> {
+    if !is_macos || is_alt_screen || control || shift {
+        return None;
+    }
+    if platform && !alt {
+        return match key {
+            "left" => Some(b"\x01".to_vec()),
+            "right" => Some(b"\x05".to_vec()),
+            "backspace" => Some(b"\x15".to_vec()),
+            _ => None,
+        };
+    }
+    if alt && !platform {
+        return match key {
+            "left" => Some(b"\x1bb".to_vec()),
+            "right" => Some(b"\x1bf".to_vec()),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Encodes a GPUI keystroke into raw PTY input bytes using explicit [`KeyEncodeOptions`].
 ///
 /// Supports `DECCKM` application vs. normal cursor arrows, navigation keys
 /// (`Home`, `End`, `PageUp`, `PageDown`, `Delete`, `Insert`), function keys
-/// `F1..F12`, `Shift+Tab` (`\x1b[Z`), `Ctrl+a..=z` control bytes, and
-/// `Alt+<key>` ESC-prefixed Meta sequences.
-pub fn encode_key_to_pty(
+/// `F1..F12`, `Shift+Tab` (`\x1b[Z`), `Shift+Enter` (`\x1b\r`) for agent sessions
+/// and normal-screen shells, macOS normal-screen line-editing chords, `Ctrl+a..=z`
+/// control bytes, and `Alt+<key>` ESC-prefixed Meta sequences.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_key_to_pty_with_options(
     key: &str,
     key_char: Option<&str>,
     control: bool,
     alt: bool,
     shift: bool,
     platform: bool,
-    app_cursor: bool,
+    opts: KeyEncodeOptions,
 ) -> Option<Vec<u8>> {
+    if let Some(bytes) = encode_mac_line_editing(
+        key,
+        control,
+        alt,
+        shift,
+        platform,
+        opts.is_macos,
+        opts.is_alt_screen,
+    ) {
+        return Some(bytes);
+    }
+
     if platform {
         return None;
     }
 
+    let app_cursor = opts.app_cursor;
+
     match key {
-        "enter" => Some(if alt {
-            b"\x1b\r".to_vec()
-        } else {
-            b"\r".to_vec()
-        }),
+        "enter" => Some(
+            if alt || (shift && !control && (opts.is_agent || !opts.is_alt_screen)) {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            },
+        ),
         "backspace" => Some(if alt {
             b"\x1b\x7f".to_vec()
         } else {
@@ -961,6 +1467,35 @@ pub fn encode_key_to_pty(
     }
 }
 
+/// Encodes a GPUI keystroke into raw PTY input bytes using normal-screen shell defaults.
+///
+/// Prefer [`encode_key_to_pty_with_options`] when agent-session or alternate-screen
+/// state is known.
+pub fn encode_key_to_pty(
+    key: &str,
+    key_char: Option<&str>,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
+    encode_key_to_pty_with_options(
+        key,
+        key_char,
+        control,
+        alt,
+        shift,
+        platform,
+        KeyEncodeOptions {
+            app_cursor,
+            is_agent: false,
+            is_alt_screen: false,
+            is_macos: cfg!(target_os = "macos"),
+        },
+    )
+}
+
 fn sgr_mouse_button_code(button: MouseButton) -> Option<u8> {
     match button {
         MouseButton::Left => Some(0),
@@ -1019,6 +1554,120 @@ pub fn encode_sgr_mouse_wheel(
     let base = if scroll_up { 64u8 } else { 65u8 };
     let code = base | sgr_mouse_modifier_bits(alt, control);
     format!("\x1b[<{code};{col_1based};{row_1based}M").into_bytes()
+}
+
+/// Encodes an alternate-screen mouse wheel tick (DECSET 1007) as an Up or Down
+/// arrow key sequence so pagers like `less` or `man` scroll when mouse reporting
+/// is inactive.
+pub fn encode_alt_screen_scroll(scroll_up: bool, app_cursor: bool) -> &'static [u8] {
+    match (scroll_up, app_cursor) {
+        (true, true) => b"\x1bOA",
+        (false, true) => b"\x1bOB",
+        (true, false) => b"\x1b[A",
+        (false, false) => b"\x1b[B",
+    }
+}
+
+/// Accumulates sub-cell vertical pixel scroll deltas across frames, returning
+/// whole terminal lines to scroll while retaining the fractional pixel remainder.
+///
+/// Resets the remainder when scroll direction flips so trackpad reversals feel
+/// immediate, ignores zero or non-finite deltas, and clamps `cell_height_px` to
+/// at least `1.0` to prevent division errors or `NaN` propagation.
+pub fn accumulate_pixel_scroll(remainder: &mut f32, delta_y_px: f32, cell_height_px: f32) -> isize {
+    if !remainder.is_finite() {
+        *remainder = 0.0;
+    }
+    if !delta_y_px.is_finite() || delta_y_px == 0.0 {
+        return 0;
+    }
+    if (*remainder > 0.0 && delta_y_px < 0.0) || (*remainder < 0.0 && delta_y_px > 0.0) {
+        *remainder = 0.0;
+    }
+    let cell_h = if cell_height_px.is_finite() {
+        cell_height_px.max(1.0)
+    } else {
+        1.0
+    };
+    let total = *remainder + delta_y_px;
+    if !total.is_finite() {
+        *remainder = 0.0;
+        return 0;
+    }
+    let whole = (total / cell_h).trunc();
+    let lines = whole as isize;
+    let next_remainder = total - whole * cell_h;
+    *remainder = if next_remainder.is_finite() {
+        next_remainder
+    } else {
+        0.0
+    };
+    lines
+}
+
+/// Maximum 1-based column or row representable in X10/normal mouse encoding
+/// (`223 + 32 = 255 == u8::MAX`). Reports beyond this limit are skipped.
+pub const X10_MOUSE_MAX_COORD: usize = 223;
+
+fn encode_x10_coord(coord_1based: usize) -> Option<u8> {
+    if coord_1based == 0 || coord_1based > X10_MOUSE_MAX_COORD {
+        return None;
+    }
+    Some((coord_1based as u8) + 32)
+}
+
+/// Encodes a mouse button press or release in X10/normal format (`\x1b[M<cb><cx><cy>`).
+///
+/// Release events use button code `3` as required by the X10/normal protocol.
+/// Returns `None` for unsupported buttons or coordinates outside `1..=223`.
+pub fn encode_x10_mouse_button(
+    button: MouseButton,
+    pressed: bool,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Option<Vec<u8>> {
+    let btn_code = sgr_mouse_button_code(button)?;
+    let cx = encode_x10_coord(col_1based)?;
+    let cy = encode_x10_coord(row_1based)?;
+    let base = if pressed { btn_code } else { 3 };
+    let cb = 32u8 + (base | sgr_mouse_modifier_bits(alt, control));
+    Some(vec![0x1b, b'[', b'M', cb, cx, cy])
+}
+
+/// Encodes a mouse drag or any-event motion in X10/normal format (`\x1b[M<cb><cx><cy>`).
+///
+/// Returns `None` when coordinates are outside `1..=223`.
+pub fn encode_x10_mouse_motion(
+    pressed_button: Option<MouseButton>,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Option<Vec<u8>> {
+    let cx = encode_x10_coord(col_1based)?;
+    let cy = encode_x10_coord(row_1based)?;
+    let base = pressed_button.and_then(sgr_mouse_button_code).unwrap_or(3);
+    let cb = 32u8 + ((base + 32) | sgr_mouse_modifier_bits(alt, control));
+    Some(vec![0x1b, b'[', b'M', cb, cx, cy])
+}
+
+/// Encodes a mouse wheel tick in X10/normal format (`\x1b[M<cb><cx><cy>`).
+///
+/// Returns `None` when coordinates are outside `1..=223`.
+pub fn encode_x10_mouse_wheel(
+    scroll_up: bool,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Option<Vec<u8>> {
+    let cx = encode_x10_coord(col_1based)?;
+    let cy = encode_x10_coord(row_1based)?;
+    let base = if scroll_up { 64u8 } else { 65u8 };
+    let cb = 32u8 + (base | sgr_mouse_modifier_bits(alt, control));
+    Some(vec![0x1b, b'[', b'M', cb, cx, cy])
 }
 
 /// Coalesced cross-thread wake signal used by the `waylode-ptyd` reader thread
@@ -1129,7 +1778,54 @@ fn route_ime_commit(state: &mut TerminalPaneState, text: &str) -> ImeCommitActio
         state.run_search();
         ImeCommitAction::AppendedToFindBar
     } else {
+        state.scroll_to_bottom();
         ImeCommitAction::WriteToPty(committed.into_bytes())
+    }
+}
+
+/// Outcome of routing a clipboard paste through [`route_clipboard_paste`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PasteAction {
+    /// Pasted text was appended to the Find Bar query (do not forward to PTY).
+    AppendedToFindBar,
+    /// Encoded paste bytes should be forwarded to the PTY.
+    WriteToPty {
+        payload: Vec<u8>,
+        scrolled_to_bottom: bool,
+    },
+    /// Nothing to forward.
+    None,
+}
+
+/// Routes clipboard paste text either into the Find Bar query when open, or
+/// encoded to the PTY (snapping a scrolled-back viewport to the live bottom).
+fn route_clipboard_paste(state: &mut TerminalPaneState, text: &str) -> PasteAction {
+    if text.is_empty() {
+        return PasteAction::None;
+    }
+    if state.find_bar.open {
+        let mut q = state.find_bar.query.clone();
+        for ch in text.chars() {
+            if ch != '\r' && ch != '\n' {
+                q.push(ch);
+            }
+        }
+        state.find_bar.set_query(&q);
+        state.run_search();
+        PasteAction::AppendedToFindBar
+    } else {
+        let payload = encode_paste_to_pty(text, state.bracketed_paste_mode());
+        if payload.is_empty() {
+            return PasteAction::None;
+        }
+        let scrolled_to_bottom = state.is_scrolled_back();
+        if scrolled_to_bottom {
+            state.scroll_to_bottom();
+        }
+        PasteAction::WriteToPty {
+            payload,
+            scrolled_to_bottom,
+        }
     }
 }
 
@@ -1170,6 +1866,16 @@ fn dispatch_key_down(
     key_char: Option<&str>,
     mods: KeyModifiersSnapshot,
 ) -> KeyDispatchAction {
+    dispatch_key_down_for_os(state, key, key_char, mods, cfg!(target_os = "macos"))
+}
+
+fn dispatch_key_down_for_os(
+    state: &mut TerminalPaneState,
+    key: &str,
+    key_char: Option<&str>,
+    mods: KeyModifiersSnapshot,
+    is_macos: bool,
+) -> KeyDispatchAction {
     // Never dispatch keystrokes while an OS IME composition is active so
     // candidate-navigation and confirmation keys cannot leak to the PTY.
     if !state.ime.preedit.is_empty() {
@@ -1197,6 +1903,7 @@ fn dispatch_key_down(
             state.find_bar.close();
         } else {
             state.find_bar.open();
+            state.run_search();
         }
         return KeyDispatchAction::Consumed { notify: true };
     }
@@ -1267,17 +1974,25 @@ fn dispatch_key_down(
     }
 
     // Ordinary terminal keystrokes -> PTY.
-    let bytes = encode_key_to_pty(
+    let bytes = encode_key_to_pty_with_options(
         key,
         key_char,
         mods.control,
         mods.alt,
         mods.shift,
         mods.platform,
-        state.app_cursor_mode(),
+        KeyEncodeOptions {
+            app_cursor: state.app_cursor_mode(),
+            is_agent: state.is_agent(),
+            is_alt_screen: state.is_alt_screen(),
+            is_macos,
+        },
     );
     match bytes {
-        Some(payload) => KeyDispatchAction::WriteToPty(payload),
+        Some(payload) => {
+            state.scroll_to_bottom();
+            KeyDispatchAction::WriteToPty(payload)
+        }
         None => KeyDispatchAction::Consumed { notify: false },
     }
 }
@@ -1339,6 +2054,76 @@ fn edge_drag_scroll_delta(
     }
 }
 
+/// Returns `true` when `pos` falls within non-degenerate `bounds`
+/// (`origin.x <= pos.x < origin.x + size.width` and
+/// `origin.y <= pos.y < origin.y + size.height`).
+///
+/// Returns `false` for degenerate (zero/negative/non-finite) bounds or non-finite positions.
+fn point_in_bounds(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let px_x = f32::from(pos.x);
+    let px_y = f32::from(pos.y);
+    if !ox.is_finite()
+        || !oy.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || !px_x.is_finite()
+        || !px_y.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return false;
+    }
+    px_x >= ox && px_x < ox + w && px_y >= oy && px_y < oy + h
+}
+
+/// Returns `true` when a mouse-move event should be forwarded as SGR or X10 mouse motion.
+///
+/// Active reported button drags continue reporting outside `bounds` (clamped to the
+/// edge cell), while non-drag any-event motion (`report_motion`) is gated to
+/// positions inside `bounds`.
+fn should_forward_mouse_motion(
+    bounds: Bounds<Pixels>,
+    pos: Point<Pixels>,
+    report_motion: bool,
+    report_drag: bool,
+    pressed: Option<MouseButton>,
+    mouse_reported_down: Option<MouseButton>,
+) -> bool {
+    let drag_button_pressed = pressed.and_then(sgr_mouse_button_code).is_some();
+    let should_report = report_motion || (report_drag && drag_button_pressed);
+    if !should_report {
+        return false;
+    }
+    let active_reported_drag =
+        mouse_reported_down.is_some() || (report_drag && drag_button_pressed);
+    active_reported_drag || point_in_bounds(bounds, pos)
+}
+
+/// Returns `true` when a mouse-up event should be forwarded as an SGR or X10 release.
+///
+/// Releases matching a previously reported press (`was_reported`) always forward
+/// so the PTY never gets stuck with a pressed button; unpressed releases are
+/// ignored when `shift` is held or `pos` falls outside `bounds`.
+fn should_forward_mouse_up(
+    bounds: Bounds<Pixels>,
+    pos: Point<Pixels>,
+    was_reported: bool,
+    shift: bool,
+    mouse_reporting_active: bool,
+) -> bool {
+    if !mouse_reporting_active {
+        return false;
+    }
+    if was_reported {
+        return true;
+    }
+    !shift && point_in_bounds(bounds, pos)
+}
+
 fn pixel_to_grid_with_state(
     state: &TerminalPaneState,
     last_bounds: Bounds<Pixels>,
@@ -1364,30 +2149,173 @@ fn pixel_to_grid_with_state(
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SelectionDragMode {
     PendingCell {
-        anchor: GridPoint,
+        anchor: AbsoluteGridPoint,
+        epoch: u64,
         down_x: f32,
         down_y: f32,
     },
-    Cell(GridPoint),
-    Word(SelectionRange),
-    Line(SelectionRange),
+    Cell {
+        anchor: AbsoluteGridPoint,
+        epoch: u64,
+    },
+    Word(AbsoluteSelectionRange),
+    Line(AbsoluteSelectionRange),
+}
+
+/// Applies a mouse-move step for an active selection drag using monotonic absolute
+/// coordinates. Returns `true` if state changed and GPUI should repaint.
+fn advance_selection_drag(
+    selection_drag: &mut Option<SelectionDragMode>,
+    state: &mut TerminalPaneState,
+    last_bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+) -> bool {
+    let Some(drag_mode) = *selection_drag else {
+        return false;
+    };
+
+    let active_mode = match drag_mode {
+        SelectionDragMode::PendingCell {
+            anchor,
+            epoch,
+            down_x,
+            down_y,
+        } => {
+            let Some(anchor_rel) = state.resolve_absolute_point(anchor, epoch) else {
+                *selection_drag = None;
+                state.set_selection(None);
+                return true;
+            };
+            let cur_before_scroll = pixel_to_grid_with_state(state, last_bounds, position);
+            if !should_promote_pending_drag(
+                anchor_rel,
+                down_x,
+                down_y,
+                cur_before_scroll,
+                f32::from(position.x),
+                f32::from(position.y),
+            ) {
+                return false;
+            }
+            let promoted = SelectionDragMode::Cell { anchor, epoch };
+            *selection_drag = Some(promoted);
+            promoted
+        }
+        other => other,
+    };
+
+    let scroll_delta = edge_drag_scroll_delta(
+        f32::from(position.y),
+        f32::from(last_bounds.origin.y),
+        f32::from(last_bounds.size.height),
+        state.cell_height_px,
+        state.is_alt_screen(),
+    );
+    if scroll_delta != 0 {
+        state.scroll_lines(scroll_delta);
+    }
+
+    let cur = pixel_to_grid_with_state(state, last_bounds, position);
+    let cur_abs = state.to_absolute_point(cur);
+    let range = match active_mode {
+        SelectionDragMode::PendingCell { anchor, epoch, .. }
+        | SelectionDragMode::Cell { anchor, epoch } => {
+            if state.resolve_absolute_point(anchor, epoch).is_none() {
+                *selection_drag = None;
+                state.set_selection(None);
+                return true;
+            }
+            AbsoluteSelectionRange::ordered(anchor, cur_abs, epoch)
+        }
+        SelectionDragMode::Word(anchor_word) => {
+            if state.resolve_absolute_selection(anchor_word).is_none() {
+                *selection_drag = None;
+                state.set_selection(None);
+                return true;
+            }
+            let cur_word = state.to_absolute_range(state.word_selection_at(cur));
+            AbsoluteSelectionRange {
+                start: anchor_word.start.min(cur_word.start),
+                end: anchor_word.end.max(cur_word.end),
+                epoch: anchor_word.epoch,
+            }
+        }
+        SelectionDragMode::Line(anchor_line) => {
+            if state.resolve_absolute_selection(anchor_line).is_none() {
+                *selection_drag = None;
+                state.set_selection(None);
+                return true;
+            }
+            let cur_line = state.to_absolute_range(state.logical_line_selection_at(cur));
+            AbsoluteSelectionRange {
+                start: anchor_line.start.min(cur_line.start),
+                end: anchor_line.end.max(cur_line.end),
+                epoch: anchor_line.epoch,
+            }
+        }
+    };
+    state.set_absolute_selection(Some(range));
+    let sel_text = state.selected_text();
+    let _ = state
+        .select_to_copy
+        .on_selection_change(sel_text.as_deref());
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncExpiryAction {
+    /// No synchronized update is open; cancel any armed timer.
+    Clear,
+    /// The open synchronized update has already reached its deadline; expire now.
+    ExpireNow,
+    /// A timer is already armed for the active deadline; keep it running.
+    KeepArmed,
+    /// Arm (or replace) a timer for the active deadline after `delay`.
+    Arm { deadline: Instant, delay: Duration },
+}
+
+fn plan_sync_expiry(
+    deadline: Option<Instant>,
+    armed_deadline: Option<Instant>,
+    now: Instant,
+) -> SyncExpiryAction {
+    let Some(deadline) = deadline else {
+        return SyncExpiryAction::Clear;
+    };
+    if deadline <= now {
+        return SyncExpiryAction::ExpireNow;
+    }
+    if armed_deadline == Some(deadline) {
+        return SyncExpiryAction::KeepArmed;
+    }
+    SyncExpiryAction::Arm {
+        deadline,
+        delay: deadline.saturating_duration_since(now),
+    }
 }
 
 /// GPUI view owning a `TerminalPaneState`, explicit monospace font configuration,
-/// bounded shaped-cell cache, focus handle, and PTY write/resize callbacks.
+/// cached resolved [`Font`] and [`MeasuredCellMetrics`], bounded row-level [`ShapedRowCache`],
+/// focus handle, and PTY write/resize callbacks.
 pub struct TerminalPaneView {
     state: Arc<Mutex<TerminalPaneState>>,
     font_config: TerminalFontConfig,
-    shaped_cell_cache: Rc<RefCell<ShapedCellCache>>,
+    cached_base_font: Font,
+    cached_metrics: Option<MeasuredCellMetrics>,
+    shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     focus_handle: FocusHandle,
+    focus_subscriptions: Vec<Subscription>,
     pty_write: PtyWriteCallback,
     pty_resize: PtyResizeCallback,
     resize_controller: ResizeController,
     pending_resize_flush: Option<Task<()>>,
+    pending_sync_expiry: Option<(Instant, Task<()>)>,
     selection_drag: Option<SelectionDragMode>,
     mouse_reported_down: Option<MouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
     last_bounds: Bounds<Pixels>,
+    scroll_pixel_remainder: f32,
+    last_scroll_alt_screen: bool,
 }
 
 impl TerminalPaneView {
@@ -1467,9 +2395,9 @@ impl TerminalPaneView {
         exit_on_session_end: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (initial_rows, initial_cols) = {
+        let (initial_rows, initial_cols, initial_alt_screen) = {
             let st = state.lock().unwrap_or_else(|p| p.into_inner());
-            (st.rows(), st.cols())
+            (st.rows(), st.cols(), st.is_alt_screen())
         };
         if let Some(signal) = repaint_signal {
             let state_for_task = Arc::clone(&state);
@@ -1479,7 +2407,14 @@ impl TerminalPaneView {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .session_ended;
-                    if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                    if this
+                        .update(cx, |view, cx| {
+                            view.schedule_sync_expiry(cx);
+                            view.flush_pending_osc52_copy(cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     if exit_on_session_end && ended {
@@ -1493,13 +2428,17 @@ impl TerminalPaneView {
             })
             .detach();
         }
-        Self {
+        let cached_base_font = font_config.to_gpui_font();
+        let mut view = Self {
             state,
             font_config,
-            shaped_cell_cache: Rc::new(RefCell::new(ShapedCellCache::new(
-                DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
+            cached_base_font,
+            cached_metrics: None,
+            shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new(
+                DEFAULT_SHAPED_ROW_CACHE_CAPACITY,
             ))),
             focus_handle: cx.focus_handle(),
+            focus_subscriptions: Vec::new(),
             pty_write,
             pty_resize,
             resize_controller: ResizeController::new(
@@ -1508,10 +2447,59 @@ impl TerminalPaneView {
                 Duration::from_millis(PTY_RESIZE_DEBOUNCE_MS),
             ),
             pending_resize_flush: None,
+            pending_sync_expiry: None,
             selection_drag: None,
             mouse_reported_down: None,
             last_mouse_cell: None,
             last_bounds: Bounds::default(),
+            scroll_pixel_remainder: 0.0,
+            last_scroll_alt_screen: initial_alt_screen,
+        };
+        view.schedule_sync_expiry(cx);
+        view
+    }
+
+    fn schedule_sync_expiry(&mut self, cx: &mut Context<Self>) {
+        let deadline = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.sync_deadline()
+        };
+        let armed_deadline = self.pending_sync_expiry.as_ref().map(|(d, _)| *d);
+        let now = Instant::now();
+        match plan_sync_expiry(deadline, armed_deadline, now) {
+            SyncExpiryAction::Clear => {
+                self.pending_sync_expiry = None;
+            }
+            SyncExpiryAction::KeepArmed => {}
+            SyncExpiryAction::ExpireNow => {
+                self.pending_sync_expiry = None;
+                let flushed = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.expire_sync(now)
+                };
+                if flushed {
+                    cx.notify();
+                }
+            }
+            SyncExpiryAction::Arm { deadline, delay } => {
+                self.pending_sync_expiry = Some((
+                    deadline,
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.pending_sync_expiry = None;
+                            let flushed = {
+                                let mut st = view.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.expire_sync(Instant::now())
+                            };
+                            if flushed {
+                                cx.notify();
+                            }
+                            view.schedule_sync_expiry(cx);
+                        });
+                    }),
+                ));
+            }
         }
     }
 
@@ -1520,25 +2508,33 @@ impl TerminalPaneView {
         &self.font_config
     }
 
-    /// Updates the active monospace font configuration, clears cached shaped cells,
-    /// and schedules a repaint so metrics and grid dimensions re-measure immediately.
+    /// Updates the active monospace font configuration, rebuilds the cached [`Font`],
+    /// invalidates cached metrics and shaped rows, and schedules a repaint.
     pub fn set_font_config(&mut self, font_config: TerminalFontConfig, cx: &mut Context<Self>) {
         if self.font_config != font_config {
             self.font_config = font_config;
-            self.shaped_cell_cache.borrow_mut().clear();
+            self.cached_base_font = self.font_config.to_gpui_font();
+            self.cached_metrics = None;
+            self.shaped_row_cache.borrow_mut().clear();
             cx.notify();
         }
     }
 
     /// Updates the terminal font size in logical pixels, invalidating cached glyphs.
     pub fn set_font_size_px(&mut self, font_size_px: f32, cx: &mut Context<Self>) {
-        let next = TerminalFontConfig::new(self.font_config.family.clone(), font_size_px);
+        let next = TerminalFontConfig::new(self.font_config.family.clone(), font_size_px)
+            .with_ligatures(self.font_config.ligatures);
         self.set_font_config(next, cx);
     }
 
-    /// Returns current shaped-cell cache diagnostics.
+    /// Returns current row-level shaped-line cache diagnostics.
+    pub fn shaped_row_cache_stats(&self) -> ShapedCellCacheStats {
+        self.shaped_row_cache.borrow().stats()
+    }
+
+    /// Returns current shaped cache diagnostics (delegates to the row-level cache).
     pub fn shaped_cell_cache_stats(&self) -> ShapedCellCacheStats {
-        self.shaped_cell_cache.borrow().stats()
+        self.shaped_row_cache.borrow().stats()
     }
 
     fn apply_measured_metrics_and_resize(
@@ -1547,10 +2543,12 @@ impl TerminalPaneView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.shaped_cell_cache.borrow_mut().sync_metrics(
+        self.cached_metrics = Some(metrics);
+        self.shaped_row_cache.borrow_mut().sync_metrics(
             metrics.font_id,
             metrics.font_size_px,
             metrics.scale_factor,
+            self.font_config.ligatures,
         );
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1602,6 +2600,26 @@ impl TerminalPaneView {
         Arc::clone(&self.state)
     }
 
+    fn flush_pending_osc52_copy(&mut self, cx: &mut Context<Self>) {
+        let to_copy = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.osc52.take_ready_to_copy()
+        };
+        if let Some(text) = to_copy {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+
+    fn handle_focus_change(&mut self, focused: bool) {
+        let payload = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.encode_focus_event(focused)
+        };
+        if let Some(bytes) = payload {
+            (self.pty_write)(bytes);
+        }
+    }
+
     fn pixel_to_grid(&self, pos: Point<Pixels>) -> GridPoint {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         pixel_to_grid_with_state(&state, self.last_bounds, pos)
@@ -1636,9 +2654,12 @@ impl TerminalPaneView {
             platform: event.keystroke.modifiers.platform,
         };
 
-        let action = {
+        let (action, was_scrolled_back) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            dispatch_key_down(&mut state, key, event.keystroke.key_char.as_deref(), mods)
+            let was_scrolled_back = state.is_scrolled_back();
+            let action =
+                dispatch_key_down(&mut state, key, event.keystroke.key_char.as_deref(), mods);
+            (action, was_scrolled_back)
         };
 
         match action {
@@ -1665,34 +2686,32 @@ impl TerminalPaneView {
                     return;
                 };
 
-                let (find_open, bracketed_paste) = {
+                let paste_action = {
                     let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if state.find_bar.open {
-                        let mut q = state.find_bar.query.clone();
-                        for ch in text.chars() {
-                            if ch != '\r' && ch != '\n' {
-                                q.push(ch);
-                            }
-                        }
-                        state.find_bar.set_query(&q);
-                        state.run_search();
-                        (true, false)
-                    } else {
-                        (false, state.bracketed_paste_mode())
-                    }
+                    route_clipboard_paste(&mut state, &text)
                 };
 
-                if find_open {
-                    cx.notify();
-                } else {
-                    let payload = encode_paste_to_pty(&text, bracketed_paste);
-                    if !payload.is_empty() {
-                        (self.pty_write)(&payload);
+                match paste_action {
+                    PasteAction::AppendedToFindBar => {
+                        cx.notify();
                     }
+                    PasteAction::WriteToPty {
+                        payload,
+                        scrolled_to_bottom,
+                    } => {
+                        (self.pty_write)(&payload);
+                        if scrolled_to_bottom {
+                            cx.notify();
+                        }
+                    }
+                    PasteAction::None => {}
                 }
             }
             KeyDispatchAction::WriteToPty(payload) => {
                 (self.pty_write)(&payload);
+                if was_scrolled_back {
+                    cx.notify();
+                }
             }
         }
     }
@@ -1703,37 +2722,76 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (lines, forward_sgr) = {
+        let (lines, forward_mouse, use_sgr, forward_alt_scroll, app_cursor) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let is_alt_screen = state.is_alt_screen();
+            if is_alt_screen != self.last_scroll_alt_screen {
+                self.scroll_pixel_remainder = 0.0;
+                self.last_scroll_alt_screen = is_alt_screen;
+            }
             let lines = match event.delta {
-                ScrollDelta::Lines(delta) => delta.y.round() as isize,
-                ScrollDelta::Pixels(delta) => {
-                    let cell_h = state.cell_height_px.max(1.0);
-                    (f32::from(delta.y) / cell_h).round() as isize
+                ScrollDelta::Lines(delta) => {
+                    self.scroll_pixel_remainder = 0.0;
+                    delta.y.round() as isize
                 }
+                ScrollDelta::Pixels(delta) => accumulate_pixel_scroll(
+                    &mut self.scroll_pixel_remainder,
+                    f32::from(delta.y),
+                    state.cell_height_px,
+                ),
             };
-            let forward_sgr =
-                !event.modifiers.shift && state.mouse_reporting_active() && state.sgr_mouse();
-            (lines, forward_sgr)
+            let mouse_reporting = state.mouse_reporting_active();
+            let forward_mouse = !event.modifiers.shift && mouse_reporting;
+            let forward_alt_scroll =
+                is_alt_screen && !mouse_reporting && state.alternate_scroll_mode();
+            (
+                lines,
+                forward_mouse,
+                state.sgr_mouse(),
+                forward_alt_scroll,
+                state.app_cursor_mode(),
+            )
         };
 
         if lines == 0 {
             return;
         }
 
-        if forward_sgr {
+        if forward_mouse {
             let (col, row) = self.pixel_to_screen_cell_1based(event.position);
             let scroll_up = lines > 0;
             let ticks = lines.unsigned_abs().min(10);
-            let seq = encode_sgr_mouse_wheel(
-                scroll_up,
-                col,
-                row,
-                event.modifiers.alt,
-                event.modifiers.control,
-            );
+            let seq = if use_sgr {
+                Some(encode_sgr_mouse_wheel(
+                    scroll_up,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                ))
+            } else {
+                encode_x10_mouse_wheel(
+                    scroll_up,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            };
+            if let Some(seq) = seq {
+                for _ in 0..ticks {
+                    (self.pty_write)(&seq);
+                }
+            }
+            return;
+        }
+
+        if forward_alt_scroll {
+            let scroll_up = lines > 0;
+            let ticks = lines.unsigned_abs().min(10);
+            let seq = encode_alt_screen_scroll(scroll_up, app_cursor);
             for _ in 0..ticks {
-                (self.pty_write)(&seq);
+                (self.pty_write)(seq);
             }
             return;
         }
@@ -1750,22 +2808,40 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        if !point_in_bounds(self.last_bounds, event.position) {
+            return;
+        }
 
-        let forward_sgr = {
+        let (forward_mouse, use_sgr) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            !event.modifiers.shift && state.mouse_reporting_active() && state.sgr_mouse()
+            (
+                !event.modifiers.shift && state.mouse_reporting_active(),
+                state.sgr_mouse(),
+            )
         };
 
-        if forward_sgr {
+        if forward_mouse {
             let (col, row) = self.pixel_to_screen_cell_1based(event.position);
-            if let Some(seq) = encode_sgr_mouse_button(
-                event.button,
-                true,
-                col,
-                row,
-                event.modifiers.alt,
-                event.modifiers.control,
-            ) {
+            let seq = if use_sgr {
+                encode_sgr_mouse_button(
+                    event.button,
+                    true,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            } else {
+                encode_x10_mouse_button(
+                    event.button,
+                    true,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            };
+            if let Some(seq) = seq {
                 self.mouse_reported_down = Some(event.button);
                 self.last_mouse_cell = Some((col, row));
                 (self.pty_write)(&seq);
@@ -1774,31 +2850,34 @@ impl TerminalPaneView {
         }
 
         if event.button == MouseButton::Left {
-            let pt = self.pixel_to_grid(event.position);
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let pt = pixel_to_grid_with_state(&state, self.last_bounds, event.position);
+            let epoch = state.history_reset_epoch();
             state.select_to_copy.on_pointer_down(0);
             match event.click_count {
                 2 => {
-                    let word = state.word_selection_at(pt);
+                    let word = state.to_absolute_range(state.word_selection_at(pt));
                     self.selection_drag = Some(SelectionDragMode::Word(word));
-                    state.set_selection(Some(word));
+                    state.set_absolute_selection(Some(word));
                     let sel_text = state.selected_text();
                     let _ = state
                         .select_to_copy
                         .on_selection_change(sel_text.as_deref());
                 }
                 3 => {
-                    let line = state.logical_line_selection_at(pt);
+                    let line = state.to_absolute_range(state.logical_line_selection_at(pt));
                     self.selection_drag = Some(SelectionDragMode::Line(line));
-                    state.set_selection(Some(line));
+                    state.set_absolute_selection(Some(line));
                     let sel_text = state.selected_text();
                     let _ = state
                         .select_to_copy
                         .on_selection_change(sel_text.as_deref());
                 }
                 _ => {
+                    let anchor = state.to_absolute_point(pt);
                     self.selection_drag = Some(SelectionDragMode::PendingCell {
-                        anchor: pt,
+                        anchor,
+                        epoch,
                         down_x: f32::from(event.position.x),
                         down_y: f32::from(event.position.y),
                     });
@@ -1815,71 +2894,19 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(drag_mode) = self.selection_drag {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let active_mode = match drag_mode {
-                SelectionDragMode::PendingCell {
-                    anchor,
-                    down_x,
-                    down_y,
-                } => {
-                    let cur_before_scroll =
-                        pixel_to_grid_with_state(&state, self.last_bounds, event.position);
-                    if !should_promote_pending_drag(
-                        anchor,
-                        down_x,
-                        down_y,
-                        cur_before_scroll,
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                    ) {
-                        return;
-                    }
-                    let promoted = SelectionDragMode::Cell(anchor);
-                    self.selection_drag = Some(promoted);
-                    promoted
-                }
-                other => other,
+        if self.selection_drag.is_some() {
+            let notify = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                advance_selection_drag(
+                    &mut self.selection_drag,
+                    &mut state,
+                    self.last_bounds,
+                    event.position,
+                )
             };
-
-            let scroll_delta = edge_drag_scroll_delta(
-                f32::from(event.position.y),
-                f32::from(self.last_bounds.origin.y),
-                f32::from(self.last_bounds.size.height),
-                state.cell_height_px,
-                state.is_alt_screen(),
-            );
-            if scroll_delta != 0 {
-                state.scroll_lines(scroll_delta);
+            if notify {
+                cx.notify();
             }
-
-            let cur = pixel_to_grid_with_state(&state, self.last_bounds, event.position);
-            let range = match active_mode {
-                SelectionDragMode::PendingCell { anchor, .. } | SelectionDragMode::Cell(anchor) => {
-                    SelectionRange::ordered(anchor, cur)
-                }
-                SelectionDragMode::Word(anchor_word) => {
-                    let cur_word = state.word_selection_at(cur);
-                    SelectionRange {
-                        start: anchor_word.start.min(cur_word.start),
-                        end: anchor_word.end.max(cur_word.end),
-                    }
-                }
-                SelectionDragMode::Line(anchor_line) => {
-                    let cur_line = state.logical_line_selection_at(cur);
-                    SelectionRange {
-                        start: anchor_line.start.min(cur_line.start),
-                        end: anchor_line.end.max(cur_line.end),
-                    }
-                }
-            };
-            state.set_selection(Some(range));
-            let sel_text = state.selected_text();
-            let _ = state
-                .select_to_copy
-                .on_selection_change(sel_text.as_deref());
-            drop(state);
-            cx.notify();
             return;
         }
 
@@ -1887,18 +2914,20 @@ impl TerminalPaneView {
             return;
         }
 
-        let (report_motion, report_drag, sgr) = {
+        let (report_motion, report_drag, use_sgr) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             (state.mouse_motion(), state.mouse_drag(), state.sgr_mouse())
         };
-        if !sgr {
-            return;
-        }
 
         let pressed = event.pressed_button.or(self.mouse_reported_down);
-        let should_report =
-            report_motion || (report_drag && pressed.and_then(sgr_mouse_button_code).is_some());
-        if !should_report {
+        if !should_forward_mouse_motion(
+            self.last_bounds,
+            event.position,
+            report_motion,
+            report_drag,
+            pressed,
+            self.mouse_reported_down,
+        ) {
             return;
         }
 
@@ -1907,14 +2936,26 @@ impl TerminalPaneView {
             return;
         }
         self.last_mouse_cell = Some(cell);
-        let seq = encode_sgr_mouse_motion(
-            pressed,
-            cell.0,
-            cell.1,
-            event.modifiers.alt,
-            event.modifiers.control,
-        );
-        (self.pty_write)(&seq);
+        let seq = if use_sgr {
+            Some(encode_sgr_mouse_motion(
+                pressed,
+                cell.0,
+                cell.1,
+                event.modifiers.alt,
+                event.modifiers.control,
+            ))
+        } else {
+            encode_x10_mouse_motion(
+                pressed,
+                cell.0,
+                cell.1,
+                event.modifiers.alt,
+                event.modifiers.control,
+            )
+        };
+        if let Some(seq) = seq {
+            (self.pty_write)(&seq);
+        }
     }
 
     fn handle_mouse_up(
@@ -1939,22 +2980,38 @@ impl TerminalPaneView {
             self.last_mouse_cell = None;
         }
 
-        let forward_sgr = {
+        let (mouse_reporting_active, use_sgr) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            (was_reported || !event.modifiers.shift)
-                && state.mouse_reporting_active()
-                && state.sgr_mouse()
+            (state.mouse_reporting_active(), state.sgr_mouse())
         };
-        if forward_sgr {
+        if should_forward_mouse_up(
+            self.last_bounds,
+            event.position,
+            was_reported,
+            event.modifiers.shift,
+            mouse_reporting_active,
+        ) {
             let (col, row) = self.pixel_to_screen_cell_1based(event.position);
-            if let Some(seq) = encode_sgr_mouse_button(
-                event.button,
-                false,
-                col,
-                row,
-                event.modifiers.alt,
-                event.modifiers.control,
-            ) {
+            let seq = if use_sgr {
+                encode_sgr_mouse_button(
+                    event.button,
+                    false,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            } else {
+                encode_x10_mouse_button(
+                    event.button,
+                    false,
+                    col,
+                    row,
+                    event.modifiers.alt,
+                    event.modifiers.control,
+                )
+            };
+            if let Some(seq) = seq {
                 (self.pty_write)(&seq);
             }
         }
@@ -2072,8 +3129,35 @@ impl EntityInputHandler for TerminalPaneView {
 }
 
 impl Render for TerminalPaneView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (find_open, find_case_sensitive, find_query_and_counts, scrolled_back, session_status) = {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_subscriptions.is_empty() {
+            let focus_handle = self.focus_handle.clone();
+            self.focus_subscriptions.push(cx.on_focus_in(
+                &focus_handle,
+                window,
+                |this, _window, _cx| {
+                    this.handle_focus_change(true);
+                },
+            ));
+            self.focus_subscriptions.push(cx.on_focus_out(
+                &focus_handle,
+                window,
+                |this, _event, _window, _cx| {
+                    this.handle_focus_change(false);
+                },
+            ));
+        }
+
+        self.flush_pending_osc52_copy(cx);
+
+        let (
+            find_open,
+            find_case_sensitive,
+            find_query_and_counts,
+            scrolled_back,
+            session_status,
+            osc52_asking,
+        ) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let count = state.find_bar.matches.len();
             let active = state.find_bar.active_index.map(|i| i + 1).unwrap_or(0);
@@ -2089,6 +3173,7 @@ impl Render for TerminalPaneView {
                 query_and_counts,
                 state.is_scrolled_back(),
                 state.session_status.clone(),
+                state.osc52.is_asking(),
             )
         };
 
@@ -2097,94 +3182,231 @@ impl Render for TerminalPaneView {
             view: view_entity,
             state: Arc::clone(&self.state),
             font_config: self.font_config.clone(),
-            shaped_cell_cache: Rc::clone(&self.shaped_cell_cache),
+            base_font: self.cached_base_font.clone(),
+            cached_metrics: self.cached_metrics,
+            last_bounds: self.last_bounds,
+            shaped_row_cache: Rc::clone(&self.shaped_row_cache),
             focus_handle: self.focus_handle.clone(),
+            pty_write: Arc::clone(&self.pty_write),
         };
+
+        let grid_wrapper = div()
+            .id("waylode-gpui-terminal-grid-wrapper")
+            .size_full()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .child(grid_element);
 
         let mut root = div()
             .id("waylode-gpui-terminal-pane")
             .track_focus(&self.focus_handle)
             .size_full()
-            .flex()
-            .flex_col()
+            .relative()
             .bg(rgb(0x0d1117))
             .text_color(rgb(0xe6edf3))
             .font_family(self.font_config.family.clone())
             .text_size(px(self.font_config.font_size_px))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up));
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .child(grid_wrapper);
 
-        if find_open {
-            let (badge_label, badge_bg, badge_fg) = if find_case_sensitive {
-                ("[Aa]", rgb(0x1f6feb), rgb(0xffffff))
-            } else {
-                ("[aa]", rgb(0x21262d), rgb(0x8b949e))
-            };
-            let case_badge = div()
-                .id("waylode-find-case-toggle")
-                .px_1()
-                .rounded_sm()
-                .bg(badge_bg)
-                .text_color(badge_fg)
-                .cursor_pointer()
+        if find_open || session_status.is_some() || osc52_asking || scrolled_back {
+            let mut overlay = div()
+                .id("waylode-gpui-terminal-banners")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| {
+                    cx.listener(|this, _event, window, cx| {
+                        window.focus(&this.focus_handle, cx);
                         cx.stop_propagation();
-                        {
-                            let mut state = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                            toggle_find_case_sensitive(&mut state);
-                        }
-                        cx.notify();
                     }),
                 )
-                .child(badge_label);
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, _event, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _event, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, _event, _window, cx| {
+                    if this.selection_drag.is_none() && this.mouse_reported_down.is_none() {
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.selection_drag.is_none() && this.mouse_reported_down.is_none() {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.selection_drag.is_none() && this.mouse_reported_down.is_none() {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.selection_drag.is_none() && this.mouse_reported_down.is_none() {
+                            cx.stop_propagation();
+                        }
+                    }),
+                );
 
-            root = root.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0x161b22))
+            if find_open {
+                let (badge_label, badge_bg, badge_fg) = if find_case_sensitive {
+                    ("[Aa]", rgb(0x1f6feb), rgb(0xffffff))
+                } else {
+                    ("[aa]", rgb(0x21262d), rgb(0x8b949e))
+                };
+                let case_badge = div()
+                    .id("waylode-find-case-toggle")
+                    .px_1()
+                    .rounded_sm()
+                    .bg(badge_bg)
+                    .text_color(badge_fg)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            cx.stop_propagation();
+                            {
+                                let mut state =
+                                    this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                toggle_find_case_sensitive(&mut state);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(badge_label);
+
+                overlay = overlay.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0x161b22))
+                        .text_color(rgb(0xe6edf3))
+                        .child("Find ")
+                        .child(case_badge)
+                        .child(SharedString::from(find_query_and_counts)),
+                );
+            }
+
+            if let Some(status) = session_status {
+                overlay = overlay.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0x3b1d1d))
+                        .text_color(rgb(0xfca5a5))
+                        .child(SharedString::from(status)),
+                );
+            }
+
+            if osc52_asking {
+                let allow_btn = div()
+                    .id("waylode-osc52-allow")
+                    .px_2()
+                    .rounded_sm()
+                    .bg(rgb(0x1f6feb))
+                    .text_color(rgb(0xffffff))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            cx.stop_propagation();
+                            let to_copy = {
+                                let mut state =
+                                    this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                state.osc52.answer(Osc52Answer::Allow)
+                            };
+                            if let Some(text) = to_copy {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child("Allow");
+
+                let deny_btn = div()
+                    .id("waylode-osc52-deny")
+                    .px_2()
+                    .rounded_sm()
+                    .bg(rgb(0x30363d))
                     .text_color(rgb(0xe6edf3))
-                    .child("Find ")
-                    .child(case_badge)
-                    .child(SharedString::from(find_query_and_counts)),
-            );
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            cx.stop_propagation();
+                            {
+                                let mut state =
+                                    this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = state.osc52.answer(Osc52Answer::Deny);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child("Deny");
+
+                overlay = overlay.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0x2d2006))
+                        .text_color(rgb(0xfde68a))
+                        .child("Terminal wants to copy to clipboard for this pane:")
+                        .child(allow_btn)
+                        .child(deny_btn),
+                );
+            }
+
+            if scrolled_back {
+                overlay = overlay.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0x1f2937))
+                        .text_color(rgb(0x93c5fd))
+                        .child("Scrolled back (bottom-pin guard active)"),
+                );
+            }
+
+            root = root.child(overlay);
         }
 
-        if let Some(status) = session_status {
-            root = root.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0x3b1d1d))
-                    .text_color(rgb(0xfca5a5))
-                    .child(SharedString::from(status)),
-            );
-        }
-
-        if scrolled_back {
-            root = root.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .bg(rgb(0x1f2937))
-                    .text_color(rgb(0x93c5fd))
-                    .child("Scrolled back (bottom-pin guard active)"),
-            );
-        }
-
-        root.child(grid_element)
+        root
     }
 }
 
@@ -2193,15 +3415,50 @@ pub struct TerminalGridElement {
     view: Entity<TerminalPaneView>,
     state: Arc<Mutex<TerminalPaneState>>,
     font_config: TerminalFontConfig,
-    shaped_cell_cache: Rc<RefCell<ShapedCellCache>>,
+    base_font: Font,
+    cached_metrics: Option<MeasuredCellMetrics>,
+    last_bounds: Bounds<Pixels>,
+    shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     focus_handle: FocusHandle,
+    pty_write: PtyWriteCallback,
 }
 
 pub struct TerminalGridPrepaint {
-    snapshot: StyledViewportSnapshot,
+    snapshot: CachedViewportSnapshot,
     base_font: Font,
     metrics: MeasuredCellMetrics,
     ime_preedit: String,
+    post_paint_replies: Vec<Vec<u8>>,
+}
+
+/// Captures any queued post-paint PTY replies alongside a viewport snapshot.
+///
+/// Draining replies during `prepaint` ensures `paint` only flushes replies for
+/// terminal output that was actually included in this frame's snapshot.
+fn take_prepaint_replies(state: &mut TerminalPaneState) -> Vec<Vec<u8>> {
+    if state.session_ended {
+        let _ = state.drain_post_paint_replies();
+        Vec::new()
+    } else {
+        state.drain_post_paint_replies()
+    }
+}
+
+/// Flushes replies captured in `prepaint` to the PTY writer after `paint` finishes.
+///
+/// Suppressed if the session ended between `prepaint` and `paint`.
+fn flush_post_paint_replies(
+    replies: &mut Vec<Vec<u8>>,
+    session_ended: bool,
+    pty_write: &PtyWriteCallback,
+) {
+    if session_ended {
+        replies.clear();
+        return;
+    }
+    for reply in replies.drain(..) {
+        (pty_write)(&reply);
+    }
 }
 
 impl Element for TerminalGridElement {
@@ -2238,25 +3495,44 @@ impl Element for TerminalGridElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let base_font = self.font_config.to_gpui_font();
-        let font_size = px(self.font_config.font_size_px);
+        let font_size_px = self.font_config.font_size_px;
         let scale_factor = window.scale_factor();
-        let metrics = measure_monospace_cell_metrics(
-            window.text_system(),
-            &base_font,
-            font_size,
-            scale_factor,
-        );
+        let (metrics, metrics_changed) = match self.cached_metrics {
+            Some(cached)
+                if cached.font_size_px.to_bits() == font_size_px.to_bits()
+                    && cached.scale_factor.to_bits() == scale_factor.to_bits() =>
+            {
+                (cached, false)
+            }
+            _ => (
+                measure_monospace_cell_metrics(
+                    window.text_system(),
+                    &self.base_font,
+                    px(font_size_px),
+                    scale_factor,
+                ),
+                true,
+            ),
+        };
 
-        self.view.update(cx, |view, cx| {
-            view.apply_measured_metrics_and_resize(metrics, bounds, cx);
-        });
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if metrics_changed || bounds != self.last_bounds {
+            self.view.update(cx, |view, cx| {
+                view.apply_measured_metrics_and_resize(metrics, bounds, cx);
+            });
+        }
+
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // Drained under the same lock as the snapshot so only replies whose output is in
+        // this frame are flushed after it paints.
+        let post_paint_replies = take_prepaint_replies(&mut state);
+        let snapshot = state.cached_viewport_snapshot();
+        let ime_preedit = state.ime.preedit.clone();
         TerminalGridPrepaint {
-            snapshot: state.styled_viewport_snapshot(),
-            base_font,
+            snapshot,
+            base_font: self.base_font.clone(),
             metrics,
-            ime_preedit: state.ime.preedit.clone(),
+            ime_preedit,
+            post_paint_replies,
         }
     }
 
@@ -2315,49 +3591,45 @@ impl Element for TerminalGridElement {
             window.paint_quad(fill(Bounds::new(quad_origin, quad_size), color));
         }
 
-        // 5. Cached glyph placement locked to exact (col * cell_w, row * cell_h) origins.
-        //    When ligatures are disabled, shapes per cell; when enabled, groups contiguous
-        //    same-style narrow ASCII cells into multi-cell runs with OpenType calt/liga
-        //    while keeping wide emoji/CJK/fallback boundaries column-locked.
+        // 5. Row-level cached ShapedLine painting (at most 1 ShapedLine::paint() call per
+        //    pure-ASCII row, with column-anchored segments for wide CJK/emoji/combining rows).
         {
             let ligatures = self.font_config.ligatures;
-            let mut cache = self.shaped_cell_cache.borrow_mut();
+            let mut cache = self.shaped_row_cache.borrow_mut();
             cache.sync_metrics(
                 prepaint.metrics.font_id,
                 prepaint.metrics.font_size_px,
                 prepaint.metrics.scale_factor,
+                ligatures,
             );
             for (row_idx, row) in prepaint.snapshot.rows.iter().enumerate() {
                 if row.cells.is_empty() {
                     continue;
                 }
-                for run_group in group_row_shaping_runs(&row.cells, ligatures) {
+                let key = ShapedRowKey::new(
+                    row.content_hash,
+                    prepaint.metrics.font_id,
+                    prepaint.metrics.font_size_px,
+                    prepaint.metrics.scale_factor,
+                    ligatures,
+                );
+                let shaped_row = cache.get_or_insert_with(key, || {
+                    shape_terminal_row(
+                        window.text_system(),
+                        &prepaint.base_font,
+                        font_size,
+                        cell_w,
+                        &row.cells,
+                        ligatures,
+                    )
+                });
+                for segment in &shaped_row.segments {
                     let origin =
-                        cell_origin(bounds.origin, run_group.start_col, row_idx, cell_w, cell_h);
-                    let run_ligatures = ligatures && run_group.col_len > 1;
-                    let key = ShapedCellKey::with_ligatures(
-                        SharedString::from(run_group.text.clone()),
-                        run_group.style,
-                        prepaint.metrics.font_id,
-                        prepaint.metrics.font_size_px,
-                        prepaint.metrics.scale_factor,
-                        run_ligatures,
-                    );
-                    let shaped = cache.get_or_insert_with(key, || {
-                        let run = build_cell_text_run_with_ligatures(
-                            &prepaint.base_font,
-                            run_group.style,
-                            run_group.text.len(),
-                            run_ligatures,
-                        );
-                        window.text_system().shape_line(
-                            SharedString::from(run_group.text.clone()),
-                            font_size,
-                            &[run],
-                            None,
-                        )
-                    });
-                    let _ = shaped.paint(origin, px(cell_h), TextAlign::Left, None, window, cx);
+                        cell_origin(bounds.origin, segment.start_col, row_idx, cell_w, cell_h);
+                    let _ =
+                        segment
+                            .shaped
+                            .paint(origin, px(cell_h), TextAlign::Left, None, window, cx);
                 }
             }
         }
@@ -2411,17 +3683,19 @@ impl Element for TerminalGridElement {
         //    and request the next vsync animation frame while probing so both idle
         //    calibration and active redraws populate real GPU paint intervals.
         let now = Instant::now();
-        let probe_running = {
+        let (probe_running, session_ended) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.frame_probe.record_paint_at(now);
-            state.frame_probe.is_running()
+            (state.frame_probe.is_running(), state.session_ended)
         };
+        flush_post_paint_replies(
+            &mut prepaint.post_paint_replies,
+            session_ended,
+            &self.pty_write,
+        );
         if probe_running {
             window.request_animation_frame();
         }
-
-        // Keep prepaint.snapshot.a11y live for accessibility inspection.
-        let _ = prepaint.snapshot.a11y.cursor_row_1based;
     }
 
     fn a11y_role(&self) -> Option<A11yRole> {
@@ -2439,6 +3713,7 @@ impl Element for TerminalGridElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::SelectionRange;
 
     #[test]
     fn encode_key_to_pty_maps_ctrl_c_and_special_keys() {
@@ -2653,6 +3928,199 @@ mod tests {
         assert_eq!(
             encode_sgr_mouse_wheel(false, 15, 7, false, false),
             b"\x1b[<65;15;7M"
+        );
+    }
+
+    #[test]
+    fn encode_x10_mouse_emits_valid_sequences_and_skips_out_of_range_coords() {
+        // Left/middle/right press and release (release uses button code 3).
+        assert_eq!(
+            encode_x10_mouse_button(MouseButton::Left, true, 12, 5, false, false),
+            Some(vec![0x1b, b'[', b'M', 32, 44, 37])
+        );
+        assert_eq!(
+            encode_x10_mouse_button(MouseButton::Left, false, 12, 5, false, false),
+            Some(vec![0x1b, b'[', b'M', 35, 44, 37])
+        );
+        assert_eq!(
+            encode_x10_mouse_button(MouseButton::Middle, true, 3, 4, false, false),
+            Some(vec![0x1b, b'[', b'M', 33, 35, 36])
+        );
+        assert_eq!(
+            encode_x10_mouse_button(MouseButton::Right, true, 8, 9, true, true),
+            Some(vec![0x1b, b'[', b'M', 32 + 26, 40, 41])
+        );
+
+        // Drag (left button + 32) and any-event motion (3 + 32).
+        assert_eq!(
+            encode_x10_mouse_motion(Some(MouseButton::Left), 20, 10, false, false),
+            Some(vec![0x1b, b'[', b'M', 64, 52, 42])
+        );
+        assert_eq!(
+            encode_x10_mouse_motion(None, 20, 10, false, false),
+            Some(vec![0x1b, b'[', b'M', 67, 52, 42])
+        );
+
+        // Wheel up (64) and down (65).
+        assert_eq!(
+            encode_x10_mouse_wheel(true, 15, 7, false, false),
+            Some(vec![0x1b, b'[', b'M', 96, 47, 39])
+        );
+        assert_eq!(
+            encode_x10_mouse_wheel(false, 15, 7, false, false),
+            Some(vec![0x1b, b'[', b'M', 97, 47, 39])
+        );
+
+        // Boundary at 223 succeeds (223 + 32 = 255 == u8::MAX); 0 and >223 are skipped.
+        assert_eq!(
+            encode_x10_mouse_button(
+                MouseButton::Left,
+                true,
+                X10_MOUSE_MAX_COORD,
+                X10_MOUSE_MAX_COORD,
+                false,
+                false
+            ),
+            Some(vec![0x1b, b'[', b'M', 32, 255, 255])
+        );
+        assert_eq!(
+            encode_x10_mouse_button(
+                MouseButton::Left,
+                true,
+                X10_MOUSE_MAX_COORD + 1,
+                1,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            encode_x10_mouse_motion(None, 1, X10_MOUSE_MAX_COORD + 1, false, false),
+            None
+        );
+        assert_eq!(encode_x10_mouse_wheel(true, 0, 1, false, false), None);
+    }
+
+    #[test]
+    fn shift_enter_and_macos_line_editing_chords_match_shipping_keymap() {
+        let shift_only = KeyModifiersSnapshot {
+            shift: true,
+            ..Default::default()
+        };
+
+        // 1. Agent session on normal screen -> ESC CR.
+        let mut agent = TerminalPaneState::new(10, 40, true, Some(100));
+        assert_eq!(
+            dispatch_key_down_for_os(&mut agent, "enter", None, shift_only, true),
+            KeyDispatchAction::WriteToPty(b"\x1b\r".to_vec())
+        );
+
+        // 2. Agent session on alternate screen -> still ESC CR.
+        agent.feed(b"\x1b[?1049h");
+        assert!(agent.is_alt_screen());
+        assert_eq!(
+            dispatch_key_down_for_os(&mut agent, "enter", None, shift_only, true),
+            KeyDispatchAction::WriteToPty(b"\x1b\r".to_vec())
+        );
+
+        // 3. Plain shell on normal screen -> ESC CR.
+        let mut shell = TerminalPaneState::new(10, 40, false, Some(100));
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "enter", None, shift_only, true),
+            KeyDispatchAction::WriteToPty(b"\x1b\r".to_vec())
+        );
+
+        // 4. Plain shell on alternate screen -> raw CR.
+        shell.feed(b"\x1b[?1049h");
+        assert!(shell.is_alt_screen());
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "enter", None, shift_only, true),
+            KeyDispatchAction::WriteToPty(b"\r".to_vec())
+        );
+
+        // Leave alternate screen to test macOS normal-screen line-editing chords.
+        shell.feed(b"\x1b[?1049l");
+        assert!(!shell.is_alt_screen());
+
+        let cmd = KeyModifiersSnapshot {
+            platform: true,
+            ..Default::default()
+        };
+        let opt = KeyModifiersSnapshot {
+            alt: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, cmd, true),
+            KeyDispatchAction::WriteToPty(b"\x01".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "right", None, cmd, true),
+            KeyDispatchAction::WriteToPty(b"\x05".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "backspace", None, cmd, true),
+            KeyDispatchAction::WriteToPty(b"\x15".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, opt, true),
+            KeyDispatchAction::WriteToPty(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "right", None, opt, true),
+            KeyDispatchAction::WriteToPty(b"\x1bf".to_vec())
+        );
+
+        // Cmd+C, Cmd+V, and Cmd+F keep their view-level behavior on macOS.
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "c", Some("c"), cmd, true),
+            KeyDispatchAction::CopySelection
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "v", Some("v"), cmd, true),
+            KeyDispatchAction::PasteClipboard
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "f", Some("f"), cmd, true),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(shell.find_bar.open);
+        // Find Bar traps Shift+Enter and Cmd+Left while open.
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "enter", None, shift_only, true),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, cmd, true),
+            KeyDispatchAction::Consumed { notify: false }
+        );
+        shell.find_bar.close();
+
+        // On alternate screen, macOS line-editing chords yield raw keys (Opt arrows -> CSI 1;3D/C, Cmd -> None).
+        shell.feed(b"\x1b[?1049h");
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, opt, true),
+            KeyDispatchAction::WriteToPty(b"\x1b[1;3D".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "right", None, opt, true),
+            KeyDispatchAction::WriteToPty(b"\x1b[1;3C".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, cmd, true),
+            KeyDispatchAction::Consumed { notify: false }
+        );
+
+        // Non-macOS does not apply macOS line-editing chords even on normal screen.
+        shell.feed(b"\x1b[?1049l");
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, opt, false),
+            KeyDispatchAction::WriteToPty(b"\x1b[1;3D".to_vec())
+        );
+        assert_eq!(
+            dispatch_key_down_for_os(&mut shell, "left", None, cmd, false),
+            KeyDispatchAction::Consumed { notify: false }
         );
     }
 
@@ -3092,6 +4560,108 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_key_down_reopening_find_bar_reruns_search_and_handles_empty_or_stale_queries() {
+        let cmd_f = KeyModifiersSnapshot {
+            platform: true,
+            ..Default::default()
+        };
+        let ctrl_shift_f = KeyModifiersSnapshot {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // 1. Retained query recomputes matches, active_index, and viewport highlights on reopen.
+        let mut state = TerminalPaneState::new(6, 40, false, Some(100));
+        state.feed(b"needle one\r\nother line\r\nneedle two\r\n");
+
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", Some("f"), cmd_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        state.find_bar.set_query("needle");
+        assert_eq!(state.run_search(), 2);
+        assert_eq!(state.find_bar.active_index, Some(0));
+
+        // Close with Escape -> matches cleared, query retained.
+        assert_eq!(
+            dispatch_key_down(&mut state, "escape", None, KeyModifiersSnapshot::default()),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(!state.find_bar.open);
+        assert_eq!(state.find_bar.query, "needle");
+        assert!(state.find_bar.matches.is_empty());
+        assert_eq!(state.find_bar.active_index, None);
+
+        // Reopen with Cmd+F -> matches and highlights are immediately restored.
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", Some("f"), cmd_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(state.find_bar.matches.len(), 2);
+        assert_eq!(state.find_bar.active_index, Some(0));
+        let snap = state.styled_viewport_snapshot();
+        assert!(snap
+            .highlights
+            .iter()
+            .any(|h| h.kind == HighlightKind::ActiveSearchMatch));
+        assert!(snap
+            .highlights
+            .iter()
+            .any(|h| h.kind == HighlightKind::SearchMatch));
+
+        // Close and reopen with Ctrl+Shift+F -> matches are also restored.
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", None, ctrl_shift_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(!state.find_bar.open);
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", None, ctrl_shift_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(state.find_bar.matches.len(), 2);
+        assert_eq!(state.find_bar.active_index, Some(0));
+
+        // 2. Stale query whose matches scrolled out of scrollback shows (0/0) cleanly.
+        assert_eq!(
+            dispatch_key_down(&mut state, "escape", None, KeyModifiersSnapshot::default()),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        for i in 0..130 {
+            state.feed(format!("filler-{i:03}\r\n").as_bytes());
+        }
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", Some("f"), cmd_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(state.find_bar.query, "needle");
+        assert!(state.find_bar.matches.is_empty());
+        assert_eq!(state.find_bar.active_index, None);
+
+        // 3. Reopening with an empty query is a no-op and does not scroll display_offset.
+        let mut empty_state = TerminalPaneState::new(4, 30, false, Some(100));
+        for i in 0..20 {
+            empty_state.feed(format!("row-{i:02}\r\n").as_bytes());
+        }
+        empty_state.scroll_lines(5);
+        assert_eq!(empty_state.display_offset(), 5);
+        assert_eq!(
+            dispatch_key_down(&mut empty_state, "f", Some("f"), cmd_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(empty_state.find_bar.open);
+        assert!(empty_state.find_bar.query.is_empty());
+        assert!(empty_state.find_bar.matches.is_empty());
+        assert_eq!(empty_state.find_bar.active_index, None);
+        assert_eq!(empty_state.display_offset(), 5);
+    }
+
+    #[test]
     fn pending_drag_requires_cell_change_or_four_pixel_threshold() {
         let anchor = GridPoint { line: 2, col: 5 };
         // Sub-threshold jitter within the same cell does not promote.
@@ -3199,5 +4769,787 @@ mod tests {
             .tag_value_list()
             .iter()
             .any(|(tag, val)| tag == "liga" && *val == 1));
+    }
+
+    #[test]
+    fn accumulate_pixel_scroll_carries_sub_cell_deltas_and_handles_edge_cases() {
+        let mut rem = 0.0f32;
+        let cell_h = 16.0f32;
+
+        // Sub-cell trackpad gestures accumulate across frames instead of dropping.
+        assert_eq!(accumulate_pixel_scroll(&mut rem, 6.0, cell_h), 0);
+        assert!((rem - 6.0).abs() < 1e-5);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, 6.0, cell_h), 0);
+        assert!((rem - 12.0).abs() < 1e-5);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, 6.0, cell_h), 1);
+        assert!((rem - 2.0).abs() < 1e-5);
+
+        // Direction flip resets leftover remainder so reversal feels immediate.
+        assert_eq!(accumulate_pixel_scroll(&mut rem, -12.5, cell_h), 0);
+        assert!((rem - (-12.5)).abs() < 1e-5);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, -4.5, cell_h), -1);
+        assert!((rem - (-1.0)).abs() < 1e-5);
+
+        // Very small deltas (e.g. -0.1 px) eventually cross a full cell.
+        let mut fine_rem = 0.0f32;
+        let mut total_lines = 0isize;
+        for _ in 0..165 {
+            total_lines += accumulate_pixel_scroll(&mut fine_rem, -0.1, cell_h);
+        }
+        assert_eq!(total_lines, -1);
+
+        // Zero and non-finite deltas are ignored without corrupting remainder.
+        let saved_rem = rem;
+        assert_eq!(accumulate_pixel_scroll(&mut rem, 0.0, cell_h), 0);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, f32::NAN, cell_h), 0);
+        assert_eq!(accumulate_pixel_scroll(&mut rem, f32::INFINITY, cell_h), 0);
+        assert_eq!(
+            accumulate_pixel_scroll(&mut rem, f32::NEG_INFINITY, cell_h),
+            0
+        );
+        assert_eq!(rem, saved_rem);
+
+        // Degenerate cell heights clamp to 1.0 instead of dividing by zero or NaN.
+        let mut clamped_rem = 0.0f32;
+        assert_eq!(accumulate_pixel_scroll(&mut clamped_rem, 2.5, 0.0), 2);
+        assert!((clamped_rem - 0.5).abs() < 1e-5);
+        assert_eq!(accumulate_pixel_scroll(&mut clamped_rem, 1.0, -8.0), 1);
+        assert_eq!(accumulate_pixel_scroll(&mut clamped_rem, 1.0, f32::NAN), 1);
+    }
+
+    #[test]
+    fn encode_alt_screen_scroll_respects_direction_and_app_cursor_mode() {
+        assert_eq!(encode_alt_screen_scroll(true, false), b"\x1b[A");
+        assert_eq!(encode_alt_screen_scroll(false, false), b"\x1b[B");
+        assert_eq!(encode_alt_screen_scroll(true, true), b"\x1bOA");
+        assert_eq!(encode_alt_screen_scroll(false, true), b"\x1bOB");
+    }
+
+    #[test]
+    fn sync_expiry_planner_arms_reuses_replaces_expires_and_clears() {
+        let now = Instant::now();
+        let d1 = now + Duration::from_millis(120);
+        let d2 = now + Duration::from_millis(240);
+
+        // No open synchronized update -> clear any armed timer.
+        assert_eq!(plan_sync_expiry(None, None, now), SyncExpiryAction::Clear);
+        assert_eq!(
+            plan_sync_expiry(None, Some(d1), now),
+            SyncExpiryAction::Clear
+        );
+
+        // Unarmed future deadline -> arm timer for remaining duration.
+        assert_eq!(
+            plan_sync_expiry(Some(d1), None, now),
+            SyncExpiryAction::Arm {
+                deadline: d1,
+                delay: Duration::from_millis(120),
+            }
+        );
+
+        // Same deadline already armed -> keep existing timer without respawning.
+        assert_eq!(
+            plan_sync_expiry(Some(d1), Some(d1), now + Duration::from_millis(10)),
+            SyncExpiryAction::KeepArmed
+        );
+
+        // Newer deadline replaces the previous timer.
+        assert_eq!(
+            plan_sync_expiry(Some(d2), Some(d1), now),
+            SyncExpiryAction::Arm {
+                deadline: d2,
+                delay: Duration::from_millis(240),
+            }
+        );
+
+        // Deadline at or before now -> expire immediately.
+        assert_eq!(
+            plan_sync_expiry(Some(d1), Some(d1), d1),
+            SyncExpiryAction::ExpireNow
+        );
+        assert_eq!(
+            plan_sync_expiry(Some(d1), None, d1 + Duration::from_millis(5)),
+            SyncExpiryAction::ExpireNow
+        );
+    }
+
+    #[test]
+    fn sync_expiry_planner_tracks_unclosed_replay_and_normal_esu_cleanup() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+
+        // Attach replay ending with an unclosed BSU arms a timer on view init.
+        pane.feed_replay(b"\x1b[?2026hreplayed-held");
+        let deadline = pane
+            .sync_deadline()
+            .expect("unclosed replay BSU must report a deadline");
+        let now = Instant::now();
+        assert!(matches!(
+            plan_sync_expiry(Some(deadline), None, now),
+            SyncExpiryAction::Arm { .. } | SyncExpiryAction::ExpireNow
+        ));
+
+        // Receiving ESU before timer fires clears the deadline and makes expiry a no-op.
+        pane.feed(b"\x1b[?2026l");
+        assert_eq!(
+            plan_sync_expiry(pane.sync_deadline(), Some(deadline), Instant::now()),
+            SyncExpiryAction::Clear
+        );
+        assert!(!pane.expire_sync(deadline));
+        assert!(pane.visible_lines().join("\n").contains("replayed-held"));
+    }
+
+    #[test]
+    fn mouse_bounds_guard_rejects_out_of_bounds_clicks_motion_and_unpressed_releases() {
+        let grid_bounds = Bounds::new(point(px(10.0), px(28.0)), size(px(640.0), px(384.0)));
+        let inside = point(px(10.0), px(28.0));
+        let inside_far = point(px(649.9), px(411.9));
+        let above_top = point(px(50.0), px(12.0)); // negative rel_y (banner region)
+        let left_of_grid = point(px(9.9), px(50.0));
+        let right_edge = point(px(650.0), px(50.0));
+        let bottom_edge = point(px(50.0), px(412.0));
+
+        // point_in_bounds accepts interior points and rejects outside/edge/degenerate bounds.
+        assert!(point_in_bounds(grid_bounds, inside));
+        assert!(point_in_bounds(grid_bounds, inside_far));
+        assert!(!point_in_bounds(grid_bounds, above_top));
+        assert!(!point_in_bounds(grid_bounds, left_of_grid));
+        assert!(!point_in_bounds(grid_bounds, right_edge));
+        assert!(!point_in_bounds(grid_bounds, bottom_edge));
+        assert!(!point_in_bounds(Bounds::default(), inside));
+        assert!(!point_in_bounds(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(100.0))),
+            point(px(0.0), px(10.0))
+        ));
+        assert!(!point_in_bounds(grid_bounds, point(px(f32::NAN), px(50.0))));
+
+        // Non-drag SGR motion is rejected outside bounds, accepted inside bounds.
+        assert!(!should_forward_mouse_motion(
+            grid_bounds,
+            above_top,
+            true,
+            false,
+            None,
+            None,
+        ));
+        assert!(should_forward_mouse_motion(
+            grid_bounds,
+            inside,
+            true,
+            false,
+            None,
+            None,
+        ));
+
+        // Active SGR drag continues reporting outside bounds (e.g. dragging upward over overlay).
+        assert!(should_forward_mouse_motion(
+            grid_bounds,
+            above_top,
+            false,
+            true,
+            Some(MouseButton::Left),
+            Some(MouseButton::Left),
+        ));
+        assert!(should_forward_mouse_motion(
+            grid_bounds,
+            above_top,
+            true,
+            false,
+            Some(MouseButton::Left),
+            Some(MouseButton::Left),
+        ));
+
+        // Unpressed SGR releases outside bounds are rejected; inside bounds (without shift) accepted.
+        assert!(!should_forward_mouse_up(
+            grid_bounds,
+            above_top,
+            false,
+            false,
+            true,
+        ));
+        assert!(should_forward_mouse_up(
+            grid_bounds,
+            inside,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_forward_mouse_up(
+            grid_bounds,
+            inside,
+            false,
+            true,
+            true,
+        ));
+
+        // Releases for a previously reported press always forward even outside bounds or with shift.
+        assert!(should_forward_mouse_up(
+            grid_bounds,
+            above_top,
+            true,
+            false,
+            true,
+        ));
+        assert!(should_forward_mouse_up(
+            grid_bounds,
+            above_top,
+            true,
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn active_edge_drag_continues_scrolling_and_selecting_above_last_bounds() {
+        let mut state = TerminalPaneState::new(6, 40, false, Some(200));
+        state.set_cell_metrics(8.0, 16.0);
+        for i in 0..20 {
+            state.feed(format!("line {i:02}\r\n").as_bytes());
+        }
+        assert_eq!(state.display_offset(), 0);
+
+        let last_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(96.0)));
+        let anchor_pos = point(px(24.0), px(36.0));
+        assert!(point_in_bounds(last_bounds, anchor_pos));
+        let anchor = pixel_to_grid_with_state(&state, last_bounds, anchor_pos);
+
+        // Drag upward above last_bounds (into overlay / above top edge).
+        let drag_above = point(px(24.0), px(-12.0));
+        assert!(!point_in_bounds(last_bounds, drag_above));
+
+        let scroll_delta = edge_drag_scroll_delta(
+            f32::from(drag_above.y),
+            f32::from(last_bounds.origin.y),
+            f32::from(last_bounds.size.height),
+            state.cell_height_px,
+            state.is_alt_screen(),
+        );
+        assert!(scroll_delta > 0);
+        state.scroll_lines(scroll_delta);
+        assert!(state.display_offset() > 0);
+
+        let cur = pixel_to_grid_with_state(&state, last_bounds, drag_above);
+        assert!(cur.line < anchor.line);
+        let range = SelectionRange::ordered(anchor, cur);
+        state.set_selection(Some(range));
+        let selected = state.selected_text().unwrap_or_default();
+        assert!(!selected.is_empty());
+    }
+
+    #[test]
+    fn resize_controller_stays_stable_when_overlay_banners_keep_grid_bounds_unchanged() {
+        let t0 = Instant::now();
+        let pane_width_px = 640.0;
+        let pane_height_px = 384.0;
+        let cell_w = 8.0;
+        let cell_h = 16.0;
+
+        let (initial_rows, initial_cols) =
+            bounds_to_grid_size(pane_width_px, pane_height_px, cell_w, cell_h).unwrap();
+        assert_eq!((initial_rows, initial_cols), (24, 80));
+
+        let mut ctrl = ResizeController::new(initial_rows, initial_cols, Duration::from_millis(50));
+
+        // Repeated prepaints while Find Bar, session status, and scrollback banners
+        // toggle as overlays report identical full-pane grid bounds -> zero resizes or SIGWINCH.
+        for step in 1..=6 {
+            let (rows, cols) =
+                bounds_to_grid_size(pane_width_px, pane_height_px, cell_w, cell_h).unwrap();
+            let decision = ctrl.on_bounds(rows, cols, t0 + Duration::from_millis(step * 100));
+            assert_eq!(
+                decision,
+                ResizeDecision {
+                    resize_grid: false,
+                    notify_pty: None,
+                    schedule_flush: false,
+                },
+                "overlay toggle step {step} must not resize VtCore or emit PTY SIGWINCH"
+            );
+        }
+        assert_eq!(ctrl.flush_pending(t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn selection_drag_anchor_stays_pinned_during_streaming_and_clears_on_eviction() {
+        let mut state = TerminalPaneState::new(5, 40, false, Some(100));
+        state.set_cell_metrics(8.0, 16.0);
+        for i in 0..120 {
+            state.feed(format!("line-{i:03}\r\n").as_bytes());
+        }
+        assert_eq!(state.history_size(), 100);
+        state.scroll_lines(20);
+        let anchored_row0 = state.visible_lines()[0].clone();
+        let anchored_row1 = state.visible_lines()[1].clone();
+
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(80.0)));
+        let down_pos = point(px(4.0), px(8.0)); // row 0, col 0
+        let pt = pixel_to_grid_with_state(&state, bounds, down_pos);
+        let mut drag = Some(SelectionDragMode::PendingCell {
+            anchor: state.to_absolute_point(pt),
+            epoch: state.history_reset_epoch(),
+            down_x: f32::from(down_pos.x),
+            down_y: f32::from(down_pos.y),
+        });
+
+        // Stream 50 lines while drag is in progress past scrollback_limit.
+        for i in 120..170 {
+            state.feed(format!("line-{i:03}\r\n").as_bytes());
+        }
+        // Viewport stayed pinned on anchored_row0; move pointer to row 1 col 7.
+        let move_pos = point(px(60.0), px(24.0));
+        assert!(advance_selection_drag(
+            &mut drag, &mut state, bounds, move_pos
+        ));
+        assert_eq!(
+            state.selected_text().as_deref(),
+            Some(format!("{anchored_row0}\n{anchored_row1}").as_str())
+        );
+
+        // Evict the anchor row from scrollback -> drag and selection clear cleanly.
+        for i in 170..320 {
+            state.feed(format!("line-{i:03}\r\n").as_bytes());
+        }
+        assert!(advance_selection_drag(
+            &mut drag, &mut state, bounds, move_pos
+        ));
+        assert!(drag.is_none());
+        assert!(state.selection().is_none());
+    }
+
+    #[test]
+    fn pty_input_paste_and_ime_commit_snap_scrollback_to_bottom_while_shortcuts_preserve_offset() {
+        let mut state = TerminalPaneState::new(5, 40, false, Some(100));
+        for i in 0..40 {
+            state.feed(format!("row-{i:02}\r\n").as_bytes());
+        }
+        state.scroll_lines(15);
+        assert_eq!(state.display_offset(), 15);
+
+        // Cmd+C preserves scrollback offset.
+        assert_eq!(
+            dispatch_key_down(
+                &mut state,
+                "c",
+                Some("c"),
+                KeyModifiersSnapshot {
+                    platform: true,
+                    ..Default::default()
+                }
+            ),
+            KeyDispatchAction::CopySelection
+        );
+        assert_eq!(state.display_offset(), 15);
+
+        // Shift+PageUp scrolls further up and stays scrolled back.
+        assert_eq!(
+            dispatch_key_down(
+                &mut state,
+                "pageup",
+                None,
+                KeyModifiersSnapshot {
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert_eq!(state.display_offset(), 20);
+
+        // Cmd+F opens Find Bar and preserves scrollback offset.
+        assert_eq!(
+            dispatch_key_down(
+                &mut state,
+                "f",
+                Some("f"),
+                KeyModifiersSnapshot {
+                    platform: true,
+                    ..Default::default()
+                }
+            ),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(state.display_offset(), 20);
+
+        // Pasting and committing IME into the Find Bar (no match) preserves scrollback offset.
+        assert_eq!(
+            route_clipboard_paste(&mut state, "no-such-token"),
+            PasteAction::AppendedToFindBar
+        );
+        assert_eq!(state.display_offset(), 20);
+        assert_eq!(
+            route_ime_commit(&mut state, "zzz"),
+            ImeCommitAction::AppendedToFindBar
+        );
+        assert_eq!(state.display_offset(), 20);
+
+        // Close Find Bar.
+        state.find_bar.close();
+
+        // 1. Typing (WriteToPty) snaps scrolled-back viewport to bottom (0).
+        assert_eq!(
+            dispatch_key_down(&mut state, "a", Some("a"), KeyModifiersSnapshot::default()),
+            KeyDispatchAction::WriteToPty(b"a".to_vec())
+        );
+        assert_eq!(state.display_offset(), 0);
+        assert!(!state.is_scrolled_back());
+
+        // 2. Non-Find-Bar PasteClipboard snaps scrolled-back viewport to bottom (0).
+        state.scroll_lines(12);
+        assert!(state.is_scrolled_back());
+        assert_eq!(
+            route_clipboard_paste(&mut state, "ls -la"),
+            PasteAction::WriteToPty {
+                payload: b"ls -la".to_vec(),
+                scrolled_to_bottom: true,
+            }
+        );
+        assert_eq!(state.display_offset(), 0);
+
+        // 3. Non-Find-Bar ImeCommitAction::WriteToPty snaps scrolled-back viewport to bottom (0).
+        state.scroll_lines(12);
+        assert!(state.is_scrolled_back());
+        assert_eq!(
+            route_ime_commit(&mut state, "日本語"),
+            ImeCommitAction::WriteToPty("日本語".as_bytes().to_vec())
+        );
+        assert_eq!(state.display_offset(), 0);
+    }
+
+    #[test]
+    fn row_shaping_packs_multicolor_ascii_row_into_single_paint_call() {
+        let platform = gpui_platform::current_platform(true);
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let window_text_system = WindowTextSystem::new(text_system);
+        let font_cfg = TerminalFontConfig::default();
+        let base_font = font_cfg.to_gpui_font();
+        let font_size = px(font_cfg.font_size_px);
+        let metrics =
+            measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
+
+        let mut pane = TerminalPaneState::new(4, 80, false, Some(200));
+        // Pure-ASCII row with multiple ANSI colors, bold, underline, and interior spaces.
+        pane.feed(
+            b"\x1b[31mRED\x1b[0m  \x1b[1;32mGREEN\x1b[0m  \x1b[4;34mBLUE\x1b[0m  \x1b[38;2;255;128;0mRGB\x1b[0m",
+        );
+        let snap = pane.cached_viewport_snapshot();
+        let row = &snap.rows[0];
+
+        let plan = build_row_shaping_plan(&row.cells);
+        assert_eq!(
+            plan.len(),
+            1,
+            "pure-ASCII multi-color row must pack into 1 segment"
+        );
+        assert!(plan[0].is_ascii_only);
+        assert_eq!(plan[0].start_col, 0);
+        assert_eq!(plan[0].text, "RED  GREEN  BLUE  RGB");
+        // Verify blank spaces after underlined "BLUE" do NOT inherit underline.
+        let total_run_bytes: usize = plan[0].runs.iter().map(|(len, _)| *len).sum();
+        assert_eq!(total_run_bytes, plan[0].text.len());
+        let mut offset = 0usize;
+        for (len, style) in &plan[0].runs {
+            let slice = &plan[0].text[offset..offset + *len];
+            if slice.trim().is_empty() {
+                assert!(
+                    !style.underline && !style.strikeout,
+                    "blank gap '{slice}' must not inherit text decoration"
+                );
+            }
+            offset += *len;
+        }
+
+        let shaped_row = shape_terminal_row(
+            &window_text_system,
+            &base_font,
+            font_size,
+            metrics.cell_width_px,
+            &row.cells,
+            false,
+        );
+        assert_eq!(
+            shaped_row.paint_call_count(),
+            1,
+            "pure-ASCII multi-color row must submit exactly 1 ShapedLine::paint() call"
+        );
+    }
+
+    #[test]
+    fn row_cache_reuses_unchanged_rows_with_zero_reshaping_and_invalidates_cleanly() {
+        let platform = gpui_platform::current_platform(true);
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let window_text_system = WindowTextSystem::new(text_system);
+        let font_cfg = TerminalFontConfig::default();
+        let base_font = font_cfg.to_gpui_font();
+        let font_size = px(font_cfg.font_size_px);
+        let metrics =
+            measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
+
+        let mut pane = TerminalPaneState::new(8, 60, false, Some(200));
+        for r in 0..8 {
+            pane.feed(
+                format!("\x1b[{};1H\x1b[32mline-{r:02}\x1b[0m static content", r + 1).as_bytes(),
+            );
+        }
+
+        let mut cache = ShapedRowCache::new(64);
+        cache.sync_metrics(
+            metrics.font_id,
+            metrics.font_size_px,
+            metrics.scale_factor,
+            false,
+        );
+
+        // Frame 1 (cold): shapes all 8 rows once.
+        let mut shape_calls = 0usize;
+        let snap1 = pane.cached_viewport_snapshot();
+        for row in &snap1.rows {
+            let key = ShapedRowKey::new(
+                row.content_hash,
+                metrics.font_id,
+                metrics.font_size_px,
+                metrics.scale_factor,
+                false,
+            );
+            let _ = cache.get_or_insert_with(key, || {
+                shape_calls += 1;
+                shape_terminal_row(
+                    &window_text_system,
+                    &base_font,
+                    font_size,
+                    metrics.cell_width_px,
+                    &row.cells,
+                    false,
+                )
+            });
+        }
+        assert_eq!(shape_calls, 8);
+        assert_eq!(cache.stats().misses, 8);
+        assert_eq!(cache.stats().hits, 0);
+
+        // Frame 2 (unchanged): zero shape_line() calls, 100% cache hits.
+        let snap2 = pane.cached_viewport_snapshot();
+        assert_eq!(snap2.dirty_row_count, 0);
+        for row in &snap2.rows {
+            let key = ShapedRowKey::new(
+                row.content_hash,
+                metrics.font_id,
+                metrics.font_size_px,
+                metrics.scale_factor,
+                false,
+            );
+            let _ = cache.get_or_insert_with(key, || {
+                shape_calls += 1;
+                shape_terminal_row(
+                    &window_text_system,
+                    &base_font,
+                    font_size,
+                    metrics.cell_width_px,
+                    &row.cells,
+                    false,
+                )
+            });
+        }
+        assert_eq!(
+            shape_calls, 8,
+            "unchanged frame must perform zero re-shaping"
+        );
+        assert_eq!(cache.stats().hits, 8);
+
+        // Frame 3 (incremental update to bottom row only): only 1 shape_line() call.
+        pane.feed(b"\x1b[8;1H\x1b[33mline-07\x1b[0m progress 42%");
+        let snap3 = pane.cached_viewport_snapshot();
+        assert_eq!(snap3.dirty_row_count, 1);
+        for row in &snap3.rows {
+            let key = ShapedRowKey::new(
+                row.content_hash,
+                metrics.font_id,
+                metrics.font_size_px,
+                metrics.scale_factor,
+                false,
+            );
+            let _ = cache.get_or_insert_with(key, || {
+                shape_calls += 1;
+                shape_terminal_row(
+                    &window_text_system,
+                    &base_font,
+                    font_size,
+                    metrics.cell_width_px,
+                    &row.cells,
+                    false,
+                )
+            });
+        }
+        assert_eq!(shape_calls, 9, "only the single dirty row should re-shape");
+        assert_eq!(cache.stats().hits, 15);
+
+        // Invalidation checks: ligature toggle, DPI scale, font size, font ID.
+        assert!(cache.sync_metrics(
+            metrics.font_id,
+            metrics.font_size_px,
+            metrics.scale_factor,
+            true
+        ));
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats().invalidations, 1);
+
+        assert!(cache.sync_metrics(metrics.font_id, metrics.font_size_px, 2.0, true));
+        assert_eq!(cache.stats().invalidations, 2);
+
+        assert!(cache.sync_metrics(metrics.font_id, metrics.font_size_px + 2.0, 2.0, true));
+        assert_eq!(cache.stats().invalidations, 3);
+
+        assert!(cache.sync_metrics(
+            FontId(metrics.font_id.0 + 1),
+            metrics.font_size_px + 2.0,
+            2.0,
+            true
+        ));
+        assert_eq!(cache.stats().invalidations, 4);
+    }
+
+    #[test]
+    fn mixed_ascii_cjk_zwj_emoji_and_combining_marks_maintain_column_alignment() {
+        let platform = gpui_platform::current_platform(true);
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let window_text_system = WindowTextSystem::new(text_system);
+        let font_cfg = TerminalFontConfig::default();
+        let base_font = font_cfg.to_gpui_font();
+        let font_size = px(font_cfg.font_size_px);
+        let metrics =
+            measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
+        let cell_w = metrics.cell_width_px;
+        let cell_h = metrics.cell_height_px;
+        let origin = point(px(12.0), px(24.0));
+
+        let mut pane = TerminalPaneState::new(4, 60, false, Some(200));
+        // Enable Mode 2027 grapheme clustering for ZWJ emoji parity.
+        pane.feed(b"\x1b[?2027h");
+        pane.feed("abc 世 def 👨‍👩‍👧‍👦 ghi e\u{0301} jkl".as_bytes());
+        let snap = pane.cached_viewport_snapshot();
+        let row = &snap.rows[0];
+
+        let shaped_row = shape_terminal_row(
+            &window_text_system,
+            &base_font,
+            font_size,
+            cell_w,
+            &row.cells,
+            false,
+        );
+
+        // Verify exact column anchors for every segment:
+        // "abc" (col 0..3), "世" (col 4..6), "def" (col 7..10),
+        // "👨‍👩‍👧‍👦" (col 11..13), "ghi" (col 14..17), "e\u{0301}" (col 18..19), "jkl" (col 20..23)
+        let anchors: Vec<(usize, usize)> = shaped_row
+            .segments
+            .iter()
+            .map(|s| (s.start_col, s.col_len))
+            .collect();
+        assert_eq!(
+            anchors,
+            vec![(0, 3), (4, 2), (7, 3), (11, 2), (14, 3), (18, 1), (20, 3)]
+        );
+
+        // Every ASCII segment's origin matches cell_origin() and its advance width matches col_len * cell_w.
+        for seg in &shaped_row.segments {
+            let seg_origin = cell_origin(origin, seg.start_col, 0, cell_w, cell_h);
+            assert!(
+                (f32::from(seg_origin.x) - (12.0 + seg.start_col as f32 * cell_w)).abs() < 1e-4
+            );
+            if seg.col_len == 3 {
+                let expected_w = seg.col_len as f32 * cell_w;
+                let actual_w = f32::from(seg.shaped.width());
+                assert!(
+                    (actual_w - expected_w).abs() <= (cell_w * 0.45).max(1.0),
+                    "ASCII segment at col {} drifted: actual={actual_w:.3}px expected={expected_w:.3}px",
+                    seg.start_col
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn post_paint_dsr_replies_wait_for_paint_turn_and_reflect_ui_thread_stall() {
+        type RecordedReply = (Instant, Vec<u8>);
+        let state = Arc::new(Mutex::new(TerminalPaneState::new(24, 80, true, None)));
+        let sent: Arc<Mutex<Vec<RecordedReply>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_cb = Arc::clone(&sent);
+        let pty_write: PtyWriteCallback = Arc::new(move |bytes: &[u8]| {
+            sent_cb
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((Instant::now(), bytes.to_vec()));
+        });
+
+        // Reader thread parses PTY output and enqueues DSR reply without writing to PTY.
+        let dsr_arrived_at = Instant::now();
+        {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let replies = st.feed(b"\x1b[2;3H\x1b[6n");
+            st.enqueue_post_paint_replies(replies);
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "DSR reply must not be emitted before the GPUI paint turn"
+        );
+
+        // Simulate a 40ms GPUI UI-thread stall before prepaint + paint runs.
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Prepaint drains only replies already present in the frame snapshot.
+        let mut frame1_replies = {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            take_prepaint_replies(&mut st)
+        };
+        assert_eq!(frame1_replies, vec![b"\x1b[2;3R".to_vec()]);
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "DSR reply must not be emitted until paint finishes"
+        );
+
+        // A second DSR arriving after prepaint must wait for the next paint turn.
+        {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let replies = st.feed(b"\x1b[5;6H\x1b[6n");
+            st.enqueue_post_paint_replies(replies);
+        }
+
+        // Frame 1 paint finishes and flushes only frame 1's reply.
+        flush_post_paint_replies(&mut frame1_replies, false, &pty_write);
+        {
+            let recorded = sent.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1, b"\x1b[2;3R");
+            assert!(
+                recorded[0].0.saturating_duration_since(dsr_arrived_at)
+                    >= Duration::from_millis(35),
+                "post-paint DSR latency must include the simulated UI-thread stall"
+            );
+        }
+
+        // Frame 2 prepaint + paint flushes the second DSR reply.
+        let mut frame2_replies = {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            take_prepaint_replies(&mut st)
+        };
+        flush_post_paint_replies(&mut frame2_replies, false, &pty_write);
+        {
+            let recorded = sent.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[1].1, b"\x1b[5;6R");
+        }
+
+        // Replies are suppressed if the session ended before paint flushes.
+        {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let replies = st.feed(b"\x1b[6n");
+            st.enqueue_post_paint_replies(replies);
+        }
+        let mut frame3_replies = {
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            take_prepaint_replies(&mut st)
+        };
+        flush_post_paint_replies(&mut frame3_replies, true, &pty_write);
+        assert_eq!(sent.lock().unwrap().len(), 2);
     }
 }

@@ -7,6 +7,7 @@
 //! `src-tauri/Cargo.toml`, and `src-tauri/Cargo.lock` remain untouched.
 
 pub mod bench;
+pub mod osc52;
 pub mod ptyd;
 pub mod replies;
 pub mod terminal;

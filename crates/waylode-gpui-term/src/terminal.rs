@@ -8,16 +8,20 @@
 //! - Unicode 11 wide/combining cell inspection
 //! - Manual IME composition state & baseline AccessKit accessibility metadata
 
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
 
 use unicode_width::UnicodeWidthChar;
-use waylode_vt::alacritty_terminal::grid::Dimensions;
+use waylode_vt::alacritty_terminal::grid::{Dimensions, Row};
 use waylode_vt::alacritty_terminal::index::{Column, Line};
 use waylode_vt::alacritty_terminal::term::cell::{Cell, Flags};
 use waylode_vt::alacritty_terminal::term::TermMode;
 use waylode_vt::alacritty_terminal::vte::ansi::{Color, NamedColor};
 use waylode_vt::VtCore;
 
+use crate::osc52::Osc52Gate;
 use crate::replies::{FrameProbe, QueryContext, ReplyScanner};
 
 /// Minimum allowed scrollback history in rows (`src/lib/terminal/viewControls.ts`).
@@ -174,14 +178,23 @@ impl SelectToCopyController {
     }
 }
 
-/// A coordinate in the terminal grid (`line` is negative in scrollback, `0..rows` on screen).
+/// A screen-relative coordinate in the terminal grid (`line` is negative in scrollback, `0..rows` on screen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GridPoint {
     pub line: i32,
     pub col: usize,
 }
 
-/// Ordered cell selection range (inclusive start, inclusive end).
+/// A monotonic absolute coordinate in the terminal grid (`abs_line = total_scrolled_lines + rel_line`).
+///
+/// Remains stable as new lines scroll into history even after `history_size()` reaches `scrollback_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AbsoluteGridPoint {
+    pub abs_line: i64,
+    pub col: usize,
+}
+
+/// Ordered screen-relative cell selection range (inclusive start, inclusive end).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectionRange {
     pub start: GridPoint,
@@ -202,13 +215,43 @@ impl SelectionRange {
     }
 }
 
+/// Ordered absolute cell selection range tagged with the `history_reset_epoch` at creation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsoluteSelectionRange {
+    pub start: AbsoluteGridPoint,
+    pub end: AbsoluteGridPoint,
+    pub epoch: u64,
+}
+
+impl AbsoluteSelectionRange {
+    pub fn ordered(a: AbsoluteGridPoint, b: AbsoluteGridPoint, epoch: u64) -> Self {
+        if a <= b {
+            Self {
+                start: a,
+                end: b,
+                epoch,
+            }
+        } else {
+            Self {
+                start: b,
+                end: a,
+                epoch,
+            }
+        }
+    }
+}
+
 /// One search match mapped back to grid coordinates (supporting soft-wrapped lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchMatch {
-    /// Grid coordinate of the first character of the match.
+    /// Screen-relative grid coordinate of the first character of the match (at search/resolution time).
     pub start: GridPoint,
-    /// Grid coordinate of the last character of the match (inclusive).
+    /// Screen-relative grid coordinate of the last character of the match (inclusive).
     pub end: GridPoint,
+    /// Monotonic absolute line of `start` (`total_scrolled_lines + start.line`).
+    pub start_abs_line: i64,
+    /// Monotonic absolute line of `end` (`total_scrolled_lines + end.line`).
+    pub end_abs_line: i64,
     /// Matched substring from the logical line.
     pub matched_text: String,
     /// Logical line index (0 = oldest line in scrollback).
@@ -223,6 +266,7 @@ pub struct FindBarState {
     pub query: String,
     pub case_sensitive: bool,
     pub matches: Vec<SearchMatch>,
+    pub matches_epoch: u64,
     pub active_index: Option<usize>,
     pub truncated: bool,
 }
@@ -234,6 +278,11 @@ impl FindBarState {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.clear_matches();
+    }
+
+    /// Clears all search matches and active navigation state while preserving `open` and `query`.
+    pub fn clear_matches(&mut self) {
         self.matches.clear();
         self.active_index = None;
         self.truncated = false;
@@ -536,6 +585,9 @@ pub struct BackgroundRun {
 pub struct StyledRow {
     pub cells: Vec<StyledCell>,
     pub bg_runs: Vec<BackgroundRun>,
+    /// Deterministic 64-bit hash of the row's occupied cells, columns, wide flags,
+    /// UTF-8 grapheme text, and foreground/decoration styles.
+    pub content_hash: u64,
 }
 
 /// Semantic kind of a highlight overlay rectangle.
@@ -558,7 +610,10 @@ pub struct HighlightRect {
     pub kind: HighlightKind,
 }
 
-/// Unified single-pass viewport snapshot read once per frame from `VtCore::term().grid()`.
+/// Unified single-pass viewport snapshot read from `VtCore::term().grid()`.
+///
+/// AccessKit text is intentionally omitted here to avoid per-frame string allocations;
+/// accessibility queries use [`TerminalPaneState::a11y_snapshot`] on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyledViewportSnapshot {
     pub rows: Vec<StyledRow>,
@@ -568,7 +623,272 @@ pub struct StyledViewportSnapshot {
     pub screen_rows: usize,
     pub screen_cols: usize,
     pub display_offset: usize,
-    pub a11y: A11yTerminalSnapshot,
+}
+
+/// Dirty-tracked viewport snapshot sharing immutable [`Arc<StyledRow>`] buffers for
+/// unchanged rows so incremental frames incur zero per-cell string allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedViewportSnapshot {
+    pub rows: Vec<Arc<StyledRow>>,
+    /// Per-visible-row monotonic revision counter (bumped only when that row's content changes).
+    pub row_revisions: Vec<u64>,
+    /// Per-visible-row flag indicating whether the row changed since the previous sync.
+    pub dirty_rows: Vec<bool>,
+    /// Total number of visible rows that changed since the previous sync.
+    pub dirty_row_count: usize,
+    pub highlights: Vec<HighlightRect>,
+    pub cursor: (usize, usize),
+    pub cursor_visible: bool,
+    pub screen_rows: usize,
+    pub screen_cols: usize,
+    pub display_offset: usize,
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_mix_u64(mut hash: u64, value: u64) -> u64 {
+    hash ^= value;
+    hash.wrapping_mul(FNV_PRIME)
+}
+
+#[inline]
+fn fnv_mix_style(hash: u64, style: CellStyle) -> u64 {
+    let packed: u64 = ((style.fg.r as u64) << 24)
+        | ((style.fg.g as u64) << 16)
+        | ((style.fg.b as u64) << 8)
+        | (u64::from(style.bold) << 6)
+        | (u64::from(style.italic) << 5)
+        | (u64::from(style.dim) << 4)
+        | (u64::from(style.underline) << 3)
+        | (u64::from(style.undercurl) << 2)
+        | (u64::from(style.strikeout) << 1);
+    fnv_mix_u64(hash, packed)
+}
+
+/// Computes allocation-free `(content_hash, bg_hash)` for a single grid row.
+fn hash_grid_row_content_and_bg(row: &Row<Cell>, screen_cols: usize) -> (u64, u64) {
+    let mut content_hash = FNV_OFFSET_BASIS;
+    let mut bg_hash = FNV_OFFSET_BASIS;
+    let mut prev_wide_bg: Option<RgbColor> = None;
+
+    for col in 0..screen_cols {
+        let cell = &row[Column(col)];
+        let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && col > 0
+            && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
+        let margin_blank =
+            cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == screen_cols;
+
+        let (style, effective_bg) = if second_half {
+            let bg = prev_wide_bg.unwrap_or_else(|| resolve_cell_colors_and_style(cell).1);
+            (
+                CellStyle {
+                    fg: DEFAULT_FG,
+                    bold: false,
+                    italic: false,
+                    dim: false,
+                    underline: false,
+                    undercurl: false,
+                    strikeout: false,
+                },
+                bg,
+            )
+        } else {
+            let resolved = resolve_cell_colors_and_style(cell);
+            prev_wide_bg = if cell.flags.contains(Flags::WIDE_CHAR) {
+                Some(resolved.1)
+            } else {
+                None
+            };
+            resolved
+        };
+
+        if effective_bg != DEFAULT_BG {
+            let bg_packed = ((col as u64) << 24)
+                | ((effective_bg.r as u64) << 16)
+                | ((effective_bg.g as u64) << 8)
+                | (effective_bg.b as u64);
+            bg_hash = fnv_mix_u64(bg_hash, bg_packed);
+        }
+
+        if !second_half && !margin_blank {
+            let base_ch = if cell.c == '\t' || cell.c == '\0' {
+                ' '
+            } else {
+                cell.c
+            };
+            let has_glyph = base_ch != ' ';
+            let has_zw = cell.zerowidth().is_some();
+            let has_decor = style.underline || style.strikeout;
+            if has_glyph || has_zw || has_decor {
+                let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+                content_hash = fnv_mix_u64(content_hash, ((col as u64) << 1) | u64::from(is_wide));
+                content_hash = fnv_mix_u64(content_hash, base_ch as u64);
+                if let Some(extra) = cell.zerowidth() {
+                    content_hash = fnv_mix_u64(content_hash, extra.len() as u64);
+                    for &zw in extra {
+                        content_hash = fnv_mix_u64(content_hash, zw as u64);
+                    }
+                }
+                content_hash = fnv_mix_style(content_hash, style);
+            }
+        }
+    }
+
+    (content_hash, bg_hash)
+}
+
+/// Builds a [`StyledRow`] (cells, coalesced non-default backgrounds, and content hash)
+/// from a single `alacritty_terminal` grid row.
+fn build_styled_row(row: &Row<Cell>, screen_cols: usize) -> StyledRow {
+    let mut bg_runs: Vec<BackgroundRun> = Vec::new();
+    let mut cells: Vec<StyledCell> = Vec::new();
+    let mut prev_wide_bg: Option<RgbColor> = None;
+    let mut content_hash = FNV_OFFSET_BASIS;
+
+    for col in 0..screen_cols {
+        let cell = &row[Column(col)];
+        let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && col > 0
+            && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
+        let margin_blank =
+            cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == screen_cols;
+
+        let (style, effective_bg) = if second_half {
+            let bg = prev_wide_bg.unwrap_or_else(|| resolve_cell_colors_and_style(cell).1);
+            (
+                CellStyle {
+                    fg: DEFAULT_FG,
+                    bold: false,
+                    italic: false,
+                    dim: false,
+                    underline: false,
+                    undercurl: false,
+                    strikeout: false,
+                },
+                bg,
+            )
+        } else {
+            let resolved = resolve_cell_colors_and_style(cell);
+            prev_wide_bg = if cell.flags.contains(Flags::WIDE_CHAR) {
+                Some(resolved.1)
+            } else {
+                None
+            };
+            resolved
+        };
+
+        if effective_bg != DEFAULT_BG {
+            if let Some(last) = bg_runs.last_mut() {
+                if last.start_col + last.col_len == col && last.color == effective_bg {
+                    last.col_len += 1;
+                } else {
+                    bg_runs.push(BackgroundRun {
+                        start_col: col,
+                        col_len: 1,
+                        color: effective_bg,
+                    });
+                }
+            } else {
+                bg_runs.push(BackgroundRun {
+                    start_col: col,
+                    col_len: 1,
+                    color: effective_bg,
+                });
+            }
+        }
+
+        if !second_half && !margin_blank {
+            let base_ch = if cell.c == '\t' || cell.c == '\0' {
+                ' '
+            } else {
+                cell.c
+            };
+
+            let has_glyph = base_ch != ' ';
+            let has_zw = cell.zerowidth().is_some();
+            let has_decor = style.underline || style.strikeout;
+            if has_glyph || has_zw || has_decor {
+                let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+                content_hash = fnv_mix_u64(content_hash, ((col as u64) << 1) | u64::from(is_wide));
+                content_hash = fnv_mix_u64(content_hash, base_ch as u64);
+                let mut text = String::new();
+                text.push(base_ch);
+                if let Some(extra) = cell.zerowidth() {
+                    content_hash = fnv_mix_u64(content_hash, extra.len() as u64);
+                    for &zw in extra {
+                        content_hash = fnv_mix_u64(content_hash, zw as u64);
+                        text.push(zw);
+                    }
+                }
+                content_hash = fnv_mix_style(content_hash, style);
+                cells.push(StyledCell {
+                    col,
+                    is_wide,
+                    text,
+                    style,
+                });
+            }
+        }
+    }
+
+    StyledRow {
+        cells,
+        bg_runs,
+        content_hash,
+    }
+}
+
+/// Per-visible-row dirty tracker and immutable row cache for [`TerminalPaneState`].
+struct RowDirtyTracker {
+    viewport_dirty: bool,
+    synced_rows: usize,
+    synced_cols: usize,
+    synced_display_offset: usize,
+    /// Monotonic absolute line index of the top visible row at the last sync.
+    synced_top_abs_line: i64,
+    /// `history_reset_epoch` the absolute line index belongs to.
+    synced_epoch: u64,
+    synced_alt_screen: bool,
+    row_content_hashes: Vec<u64>,
+    row_bg_hashes: Vec<u64>,
+    row_revisions: Vec<u64>,
+    cached_rows: Vec<Arc<StyledRow>>,
+    last_dirty_rows: Vec<bool>,
+    next_revision: u64,
+}
+
+impl RowDirtyTracker {
+    fn new() -> Self {
+        Self {
+            viewport_dirty: true,
+            synced_rows: 0,
+            synced_cols: 0,
+            synced_display_offset: 0,
+            synced_top_abs_line: 0,
+            synced_epoch: 0,
+            synced_alt_screen: false,
+            row_content_hashes: Vec::new(),
+            row_bg_hashes: Vec::new(),
+            row_revisions: Vec::new(),
+            cached_rows: Vec::new(),
+            last_dirty_rows: Vec::new(),
+            next_revision: 1,
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self) {
+        self.viewport_dirty = true;
+    }
+
+    fn bump_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        rev
+    }
 }
 
 /// Single-scalar Unicode 11 display width fallback aligned with `@xterm/addon-unicode11`
@@ -597,23 +917,34 @@ pub fn grapheme_cluster_width(cluster: &str, mode_2027: bool) -> u8 {
     waylode_vt::grapheme_width(cluster, true)
 }
 
+/// Maximum queued post-paint PTY query replies retained per pane before dropping
+/// the oldest entry so an unpainted/occluded window cannot grow memory without bound.
+pub const MAX_PENDING_POST_PAINT_REPLIES: usize = 4_096;
+
 /// Full Stage 1 terminal pane state wrapping `waylode_vt::VtCore`.
 pub struct TerminalPaneState {
     core: VtCore,
+    is_agent: bool,
     scrollback_limit: usize,
     display_offset: usize,
-    selection: Option<SelectionRange>,
+    selection: Option<AbsoluteSelectionRange>,
     pub select_to_copy: SelectToCopyController,
     pub find_bar: FindBarState,
     pub ime: ImeCompositionState,
+    pub osc52: Osc52Gate,
+    /// True while bytes from an attach replay are still held inside an open
+    /// synchronized update, so clipboard writes flushed from it are discarded.
+    replay_sync_held: bool,
     scanner: ReplyScanner,
     pub frame_probe: FrameProbe,
+    pending_post_paint_replies: VecDeque<Vec<u8>>,
     pub cell_width_px: f32,
     pub cell_height_px: f32,
     /// Optional status banner (e.g. attach output-loss or session-ended notice).
     pub session_status: Option<String>,
     /// True once the attached daemon session has ended or disconnected.
     pub session_ended: bool,
+    row_tracker: RowDirtyTracker,
 }
 
 impl TerminalPaneState {
@@ -627,19 +958,29 @@ impl TerminalPaneState {
         let scrollback_limit = scrollback_for_session(is_agent, configured_scrollback);
         Self {
             core: VtCore::new(rows, cols, scrollback_limit),
+            is_agent,
             scrollback_limit,
             display_offset: 0,
             selection: None,
             select_to_copy: SelectToCopyController::new(false),
             find_bar: FindBarState::default(),
             ime: ImeCompositionState::default(),
+            osc52: Osc52Gate::default(),
+            replay_sync_held: false,
             scanner: ReplyScanner::default(),
             frame_probe: FrameProbe::default(),
+            pending_post_paint_replies: VecDeque::new(),
             cell_width_px: DEFAULT_CELL_WIDTH_PX,
             cell_height_px: DEFAULT_CELL_HEIGHT_PX,
             session_status: None,
             session_ended: false,
+            row_tracker: RowDirtyTracker::new(),
         }
+    }
+
+    /// Returns `true` when this pane hosts a coding-agent CLI session.
+    pub fn is_agent(&self) -> bool {
+        self.is_agent
     }
 
     pub fn core(&self) -> &VtCore {
@@ -683,6 +1024,67 @@ impl TerminalPaneState {
         self.core.term().history_size()
     }
 
+    /// Monotonic count of primary-screen rows pushed into scrollback.
+    pub fn total_scrolled_lines(&self) -> u64 {
+        self.core.total_scrolled_lines()
+    }
+
+    /// Monotonic epoch incremented on `ED 3`, `RIS`, or dimension-changing `resize`.
+    pub fn history_reset_epoch(&self) -> u64 {
+        self.core.history_reset_epoch()
+    }
+
+    /// Converts a screen-relative [`GridPoint`] into a monotonic [`AbsoluteGridPoint`].
+    pub fn to_absolute_point(&self, pt: GridPoint) -> AbsoluteGridPoint {
+        AbsoluteGridPoint {
+            abs_line: (self.core.total_scrolled_lines() as i64).saturating_add(pt.line as i64),
+            col: pt.col,
+        }
+    }
+
+    /// Converts a screen-relative [`SelectionRange`] into an [`AbsoluteSelectionRange`]
+    /// tagged with the current `history_reset_epoch`.
+    pub fn to_absolute_range(&self, range: SelectionRange) -> AbsoluteSelectionRange {
+        AbsoluteSelectionRange::ordered(
+            self.to_absolute_point(range.start),
+            self.to_absolute_point(range.end),
+            self.core.history_reset_epoch(),
+        )
+    }
+
+    /// Resolves a monotonic absolute line index back to a current screen-relative `i32`
+    /// line index in O(1), returning `None` if the epoch no longer matches or if the
+    /// line has been evicted below `-(history_size as i32)`.
+    pub fn resolve_absolute_line(&self, abs_line: i64, epoch: u64) -> Option<i32> {
+        if epoch != self.core.history_reset_epoch() {
+            return None;
+        }
+        let rel = abs_line.checked_sub(self.core.total_scrolled_lines() as i64)?;
+        let top = -(self.history_size() as i64);
+        let bottom = (self.rows() as i64).saturating_sub(1);
+        if rel < top || rel > bottom {
+            return None;
+        }
+        i32::try_from(rel).ok()
+    }
+
+    /// Resolves an [`AbsoluteGridPoint`] back to a screen-relative [`GridPoint`] in O(1).
+    pub fn resolve_absolute_point(&self, pt: AbsoluteGridPoint, epoch: u64) -> Option<GridPoint> {
+        let line = self.resolve_absolute_line(pt.abs_line, epoch)?;
+        Some(GridPoint { line, col: pt.col })
+    }
+
+    /// Resolves an [`AbsoluteSelectionRange`] back to a screen-relative [`SelectionRange`]
+    /// in O(1), returning `None` if invalidated by an epoch change or evicted from scrollback.
+    pub fn resolve_absolute_selection(
+        &self,
+        range: AbsoluteSelectionRange,
+    ) -> Option<SelectionRange> {
+        let start = self.resolve_absolute_point(range.start, range.epoch)?;
+        let end = self.resolve_absolute_point(range.end, range.epoch)?;
+        Some(SelectionRange::ordered(start, end))
+    }
+
     pub fn display_offset(&self) -> usize {
         self.display_offset
     }
@@ -693,6 +1095,13 @@ impl TerminalPaneState {
 
     pub fn is_alt_screen(&self) -> bool {
         self.core.term().mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Returns true when DEC private mode 1007 (`ALTERNATE_SCROLL`) is enabled,
+    /// allowing mouse wheel ticks on the alternate screen to translate into
+    /// Up/Down arrow keys when mouse reporting is inactive.
+    pub fn alternate_scroll_mode(&self) -> bool {
+        self.core.term().mode().contains(TermMode::ALTERNATE_SCROLL)
     }
 
     /// Returns true when DEC private mode 2004 (`BRACKETED_PASTE`) is enabled.
@@ -738,16 +1147,85 @@ impl TerminalPaneState {
         self.core.term().mode().intersects(TermMode::MOUSE_MODE)
     }
 
+    /// Returns true when DEC private mode 1004 (`FOCUS_IN_OUT`) is enabled.
+    pub fn focus_in_out_mode(&self) -> bool {
+        self.core.term().mode().contains(TermMode::FOCUS_IN_OUT)
+    }
+
+    /// Returns the `DECSET 1004` focus-in (`\x1b[I`) or focus-out (`\x1b[O`)
+    /// report bytes when `TermMode::FOCUS_IN_OUT` is active, or `None` otherwise.
+    pub fn encode_focus_event(&self, focused: bool) -> Option<&'static [u8]> {
+        if !self.focus_in_out_mode() {
+            return None;
+        }
+        Some(if focused { b"\x1b[I" } else { b"\x1b[O" })
+    }
+
     pub fn cursor_point(&self) -> (usize, usize) {
         let pt = self.core.term().grid().cursor.point;
         (pt.line.0.max(0) as usize, pt.column.0)
+    }
+
+    /// Returns when the currently open DECSET 2026 synchronized update must be
+    /// flushed, if one is open.
+    ///
+    /// Callers should arm a timer for this deadline and invoke [`Self::expire_sync`]
+    /// so an unclosed BSU cannot freeze the viewport indefinitely.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.core.sync_deadline()
+    }
+
+    /// Immediately applies any bytes held inside an open DECSET 2026 synchronized
+    /// update and closes the update, preserving the bottom-pin scrollback guard.
+    ///
+    /// Returns `true` when an open synchronized update was closed and flushed.
+    pub fn stop_sync(&mut self) -> bool {
+        if self.core.sync_deadline().is_none() {
+            return false;
+        }
+        let scrolled_before = self.core.total_scrolled_lines();
+        let epoch_before = self.core.history_reset_epoch();
+        self.core.stop_sync();
+        self.finish_feed(scrolled_before, epoch_before);
+        self.route_clipboard_writes();
+        true
+    }
+
+    /// Closes and flushes an open DECSET 2026 synchronized update if its deadline
+    /// is at or before `now`, preserving the bottom-pin scrollback guard.
+    ///
+    /// Returns `true` if a synchronized update was expired and flushed.
+    pub fn expire_sync(&mut self, now: Instant) -> bool {
+        let scrolled_before = self.core.total_scrolled_lines();
+        let epoch_before = self.core.history_reset_epoch();
+        let expired = self.core.expire_sync(now);
+        if expired {
+            self.finish_feed(scrolled_before, epoch_before);
+            self.route_clipboard_writes();
+        }
+        expired
+    }
+
+    /// Routes OSC 52 clipboard-write payloads through the per-pane consent gate,
+    /// discarding those that came from a held attach replay.
+    fn route_clipboard_writes(&mut self) {
+        let writes = self.core.drain_clipboard_writes();
+        if self.replay_sync_held {
+            self.replay_sync_held = self.core.sync_deadline().is_some();
+            return;
+        }
+        for payload in writes {
+            self.osc52.handle_write(payload);
+        }
     }
 
     /// Feeds raw PTY output bytes into `VtCore`, enforces the bottom-pin guard
     /// during streaming, and returns any PTY replies (DSR, DA, color, size, OSC 7700)
     /// that must be written back to the PTY.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        let history_before = self.history_size();
+        self.expire_sync(Instant::now());
+        let scrolled_before = self.core.total_scrolled_lines();
+        let epoch_before = self.core.history_reset_epoch();
         let queries = self.scanner.scan(bytes);
         let mut replies = Vec::new();
         let mut cursor = 0usize;
@@ -766,20 +1244,43 @@ impl TerminalPaneState {
             self.core.feed(&bytes[cursor..]);
         }
 
-        // Bottom-pin guard: if the user is scrolled back (display_offset > 0) and
-        // new lines entered history while streaming, advance display_offset by the
-        // growth delta so the viewport stays anchored on the same historical lines.
-        let history_after = self.history_size();
-        if self.display_offset > 0 {
-            if self.is_alt_screen() {
-                self.display_offset = 0;
-            } else {
-                let delta = history_after.saturating_sub(history_before);
-                self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
-            }
-        }
-
+        self.finish_feed(scrolled_before, epoch_before);
+        self.route_clipboard_writes();
         replies
+    }
+
+    /// Buffers PTY query replies (such as DSR `CSI 6 n` cursor position reports)
+    /// so the GPUI UI thread flushes them only after the corresponding frame paints.
+    ///
+    /// Routing replies through the paint turn aligns GPUI's DSR latency with the
+    /// UI/render loop instead of answering immediately on the background reader thread.
+    pub fn enqueue_post_paint_replies<I>(&mut self, replies: I)
+    where
+        I: IntoIterator<Item = Vec<u8>>,
+    {
+        for reply in replies {
+            if reply.is_empty() {
+                continue;
+            }
+            if self.pending_post_paint_replies.len() >= MAX_PENDING_POST_PAINT_REPLIES {
+                self.pending_post_paint_replies.pop_front();
+            }
+            self.pending_post_paint_replies.push_back(reply);
+        }
+    }
+
+    /// Drains all buffered post-paint PTY query replies in FIFO order.
+    ///
+    /// Called during `TerminalGridElement::prepaint` alongside snapshotting the
+    /// viewport so only replies whose terminal output is included in the current
+    /// painted frame are flushed at the end of `paint`.
+    pub fn drain_post_paint_replies(&mut self) -> Vec<Vec<u8>> {
+        self.pending_post_paint_replies.drain(..).collect()
+    }
+
+    /// Returns the number of PTY query replies currently waiting for a paint turn.
+    pub fn pending_post_paint_reply_count(&self) -> usize {
+        self.pending_post_paint_replies.len()
     }
 
     /// Feeds historical attach-replay bytes into `VtCore` without running the
@@ -790,17 +1291,49 @@ impl TerminalPaneState {
     /// retained display output can never inject unsolicited input into the
     /// currently attached PTY.
     pub fn feed_replay(&mut self, bytes: &[u8]) {
-        let history_before = self.history_size();
+        let scrolled_before = self.core.total_scrolled_lines();
+        let epoch_before = self.core.history_reset_epoch();
         self.core.feed(bytes);
+        // Historical OSC 52 writes never reach the clipboard gate, including any
+        // still held inside a synchronized update the replay left open.
+        let _ = self.core.drain_clipboard_writes();
+        self.replay_sync_held = self.core.sync_deadline().is_some();
         self.scanner = ReplyScanner::default();
 
+        self.finish_feed(scrolled_before, epoch_before);
+    }
+
+    /// Bottom-pin guard and O(1) post-feed maintenance: updates `display_offset` from monotonic
+    /// `total_scrolled_lines`, invalidates stale state on history reset epochs
+    /// (`ED 3` / `RIS`), and drops evicted selections without scanning Find Bar matches.
+    fn finish_feed(&mut self, scrolled_before: u64, epoch_before: u64) {
+        let scrolled_after = self.core.total_scrolled_lines();
+        let epoch_after = self.core.history_reset_epoch();
         let history_after = self.history_size();
+        // Every path that applies bytes (live feed, replay, synchronized-update flush)
+        // ends here, so this is the one place that marks the visible rows for re-sync.
+        self.row_tracker.mark_dirty();
+
+        if epoch_after != epoch_before {
+            self.selection = None;
+            self.find_bar.clear_matches();
+            self.display_offset = self.display_offset.min(history_after);
+            return;
+        }
+
         if self.display_offset > 0 {
             if self.is_alt_screen() {
                 self.display_offset = 0;
             } else {
-                let delta = history_after.saturating_sub(history_before);
+                let delta = usize::try_from(scrolled_after.saturating_sub(scrolled_before))
+                    .unwrap_or(usize::MAX);
                 self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
+            }
+        }
+
+        if let Some(sel) = self.selection {
+            if self.resolve_absolute_selection(sel).is_none() {
+                self.selection = None;
             }
         }
     }
@@ -808,20 +1341,24 @@ impl TerminalPaneState {
     /// Scrolls the viewport by `delta_lines` (positive = scroll up into history,
     /// negative = scroll down toward live output).
     pub fn scroll_lines(&mut self, delta_lines: isize) {
+        let prev = self.display_offset;
         if self.is_alt_screen() {
             self.display_offset = 0;
-            return;
-        }
-        let max_offset = self.history_size();
-        if delta_lines >= 0 {
-            self.display_offset = self
-                .display_offset
-                .saturating_add(delta_lines as usize)
-                .min(max_offset);
         } else {
-            self.display_offset = self
-                .display_offset
-                .saturating_sub(delta_lines.unsigned_abs());
+            let max_offset = self.history_size();
+            if delta_lines >= 0 {
+                self.display_offset = self
+                    .display_offset
+                    .saturating_add(delta_lines as usize)
+                    .min(max_offset);
+            } else {
+                self.display_offset = self
+                    .display_offset
+                    .saturating_sub(delta_lines.unsigned_abs());
+            }
+        }
+        if self.display_offset != prev {
+            self.row_tracker.mark_dirty();
         }
     }
 
@@ -829,7 +1366,10 @@ impl TerminalPaneState {
     /// negative = down toward live output). Leaves the alternate screen untouched.
     pub fn scroll_page(&mut self, delta_pages: isize) {
         if self.is_alt_screen() {
-            self.display_offset = 0;
+            if self.display_offset != 0 {
+                self.display_offset = 0;
+                self.row_tracker.mark_dirty();
+            }
             return;
         }
         let page = self.rows().max(1) as isize;
@@ -838,61 +1378,131 @@ impl TerminalPaneState {
 
     /// Snaps the viewport back to the bottom (live output).
     pub fn scroll_to_bottom(&mut self) {
-        self.display_offset = 0;
+        if self.display_offset != 0 {
+            self.display_offset = 0;
+            self.row_tracker.mark_dirty();
+        }
     }
 
     /// Adjusts `display_offset` so `grid_line` (negative in scrollback, `0..rows` on screen)
     /// is visible inside the viewport. Leaves `display_offset` unchanged if already visible.
     pub fn scroll_to_grid_line(&mut self, grid_line: i32) {
+        let prev = self.display_offset;
         if self.is_alt_screen() {
             self.display_offset = 0;
+        } else {
+            let rows = self.rows() as i32;
+            if rows <= 0 {
+                return;
+            }
+            let history = self.history_size();
+            let offset = self.display_offset.min(history) as i32;
+            let vis_top = -offset;
+            let vis_bottom = rows - 1 - offset;
+            if grid_line >= vis_top && grid_line <= vis_bottom {
+                return;
+            }
+            let target_offset = (rows / 2) - grid_line;
+            self.display_offset = target_offset.clamp(0, history as i32) as usize;
+        }
+        if self.display_offset != prev {
+            self.row_tracker.mark_dirty();
+        }
+    }
+
+    /// Prunes Find Bar matches that were invalidated by a history-reset epoch change
+    /// or evicted from scrollback. Called on user-initiated navigation, never on `feed()`.
+    fn prune_stale_search_matches(&mut self) {
+        if self.find_bar.matches.is_empty() {
             return;
         }
-        let rows = self.rows() as i32;
-        if rows <= 0 {
+        let current_epoch = self.core.history_reset_epoch();
+        if self.find_bar.matches_epoch != current_epoch {
+            self.find_bar.clear_matches();
             return;
         }
-        let history = self.history_size();
-        let offset = self.display_offset.min(history) as i32;
-        let vis_top = -offset;
-        let vis_bottom = rows - 1 - offset;
-        if grid_line >= vis_top && grid_line <= vis_bottom {
+        let scrolled = self.core.total_scrolled_lines() as i64;
+        let top = -(self.history_size() as i64);
+        let bottom = (self.rows() as i64).saturating_sub(1);
+        let is_valid = |m: &SearchMatch| -> bool {
+            let rel_start = m.start_abs_line - scrolled;
+            let rel_end = m.end_abs_line - scrolled;
+            rel_start >= top && rel_end >= top && rel_start <= bottom
+        };
+        if self.find_bar.matches.iter().all(is_valid) {
             return;
         }
-        let target_offset = (rows / 2) - grid_line;
-        self.display_offset = target_offset.clamp(0, history as i32) as usize;
+        let old_active = self.find_bar.active_index;
+        let mut new_active = None;
+        let mut kept = Vec::with_capacity(self.find_bar.matches.len());
+        for (idx, m) in self.find_bar.matches.drain(..).enumerate() {
+            if is_valid(&m) {
+                if old_active == Some(idx) {
+                    new_active = Some(kept.len());
+                }
+                kept.push(m);
+            }
+        }
+        self.find_bar.matches = kept;
+        self.find_bar.active_index = if self.find_bar.matches.is_empty() {
+            None
+        } else {
+            Some(new_active.unwrap_or(0))
+        };
+    }
+
+    /// Resolves a [`SearchMatch`] to current screen-relative coordinates in O(1).
+    pub fn resolve_search_match(&self, m: &SearchMatch) -> Option<SearchMatch> {
+        let epoch = self.find_bar.matches_epoch;
+        let rel_start = self.resolve_absolute_line(m.start_abs_line, epoch)?;
+        let rel_end = self.resolve_absolute_line(m.end_abs_line, epoch)?;
+        let mut resolved = m.clone();
+        resolved.start.line = rel_start;
+        resolved.end.line = rel_end;
+        Some(resolved)
     }
 
     /// Scrolls the viewport if needed so the active find-bar match is visible.
     pub fn scroll_to_active_match(&mut self) {
+        self.prune_stale_search_matches();
         if let Some(m) = self.find_bar.active_match() {
-            let line = m.start.line;
-            self.scroll_to_grid_line(line);
+            if let Some(line) =
+                self.resolve_absolute_line(m.start_abs_line, self.find_bar.matches_epoch)
+            {
+                self.scroll_to_grid_line(line);
+            }
         }
     }
 
     /// Advances to the next find-bar match and scrolls it into view if off-screen.
     pub fn find_next_match(&mut self) -> Option<SearchMatch> {
-        let matched = self.find_bar.find_next().cloned();
-        if let Some(ref m) = matched {
-            self.scroll_to_grid_line(m.start.line);
-        }
-        matched
+        self.prune_stale_search_matches();
+        let matched = self.find_bar.find_next().cloned()?;
+        let resolved = self.resolve_search_match(&matched)?;
+        self.scroll_to_grid_line(resolved.start.line);
+        Some(resolved)
     }
 
     /// Moves to the previous find-bar match and scrolls it into view if off-screen.
     pub fn find_previous_match(&mut self) -> Option<SearchMatch> {
-        let matched = self.find_bar.find_previous().cloned();
-        if let Some(ref m) = matched {
-            self.scroll_to_grid_line(m.start.line);
-        }
-        matched
+        self.prune_stale_search_matches();
+        let matched = self.find_bar.find_previous().cloned()?;
+        let resolved = self.resolve_search_match(&matched)?;
+        self.scroll_to_grid_line(resolved.start.line);
+        Some(resolved)
     }
 
-    /// Resizes the terminal grid and clamps `display_offset` to the new history size.
+    /// Resizes the terminal grid, clamps `display_offset`, and clears stale
+    /// selections and Find Bar matches when dimensions actually change.
     pub fn resize(&mut self, rows: usize, cols: usize) {
+        let epoch_before = self.core.history_reset_epoch();
         self.core.resize(rows, cols);
         self.display_offset = self.display_offset.min(self.history_size());
+        if self.core.history_reset_epoch() != epoch_before {
+            self.selection = None;
+            self.find_bar.clear_matches();
+        }
+        self.row_tracker.mark_dirty();
     }
 
     /// Returns the 1-based cursor, dimensions, and theme colors for PTY query replies.
@@ -916,11 +1526,25 @@ impl TerminalPaneState {
     }
 
     pub fn set_selection(&mut self, range: Option<SelectionRange>) {
-        self.selection = range;
+        self.selection = range.map(|r| self.to_absolute_range(r));
     }
 
+    /// Stores a selection directly in monotonic absolute coordinates.
+    pub fn set_absolute_selection(&mut self, range: Option<AbsoluteSelectionRange>) {
+        self.selection = range.filter(|r| self.resolve_absolute_selection(*r).is_some());
+    }
+
+    /// Returns the stored absolute selection range, if still valid.
+    pub fn absolute_selection(&self) -> Option<AbsoluteSelectionRange> {
+        self.selection
+            .filter(|r| self.resolve_absolute_selection(*r).is_some())
+    }
+
+    /// Returns the active selection resolved to current screen-relative coordinates,
+    /// or `None` if no selection is active or it has been evicted/invalidated.
     pub fn selection(&self) -> Option<SelectionRange> {
         self.selection
+            .and_then(|r| self.resolve_absolute_selection(r))
     }
 
     /// Extracts text for `range` across soft-wrapped (`WRAPLINE`) and hard-broken rows
@@ -936,7 +1560,7 @@ impl TerminalPaneState {
         let mut raw = String::new();
         for line_idx in start_line..=end_line {
             let row = &term.grid()[Line(line_idx)];
-            let col_start = if line_idx == start_line {
+            let mut col_start = if line_idx == start_line {
                 range.start.col.min(cols.saturating_sub(1))
             } else {
                 0
@@ -946,6 +1570,15 @@ impl TerminalPaneState {
             } else {
                 cols.saturating_sub(1)
             };
+
+            if col_start > 0
+                && row[Column(col_start)]
+                    .flags
+                    .contains(Flags::WIDE_CHAR_SPACER)
+                && row[Column(col_start - 1)].flags.contains(Flags::WIDE_CHAR)
+            {
+                col_start -= 1;
+            }
 
             let mut row_text = String::new();
             for col in col_start..=col_end {
@@ -973,9 +1606,17 @@ impl TerminalPaneState {
         normalize_selected_text(&raw)
     }
 
-    /// Returns normalized text for the active selection, if any.
+    /// Extracts normalized text for an [`AbsoluteSelectionRange`], returning `None`
+    /// if the range was evicted from scrollback or invalidated by a history reset.
+    pub fn extract_absolute_selection(&self, range: AbsoluteSelectionRange) -> Option<String> {
+        self.resolve_absolute_selection(range)
+            .map(|rel| self.extract_selection(rel))
+    }
+
+    /// Returns normalized text for the active selection, if any and still in scrollback.
     pub fn selected_text(&self) -> Option<String> {
-        self.selection.map(|r| self.extract_selection(r))
+        self.selection
+            .and_then(|r| self.extract_absolute_selection(r))
     }
 
     /// Returns the `[start_line, end_line]` grid row bounds of the logical line
@@ -1030,6 +1671,17 @@ impl TerminalPaneState {
                 col: cols - 1,
             },
         }
+    }
+
+    /// Resolves `pt` from absolute coordinates and returns the covering logical line
+    /// as an [`AbsoluteSelectionRange`], or `None` if `pt` is evicted/stale.
+    pub fn logical_line_selection_abs_at(
+        &self,
+        pt: AbsoluteGridPoint,
+        epoch: u64,
+    ) -> Option<AbsoluteSelectionRange> {
+        let rel = self.resolve_absolute_point(pt, epoch)?;
+        Some(self.to_absolute_range(self.logical_line_selection_at(rel)))
     }
 
     /// Returns a selection range covering the word (or contiguous whitespace/delimiter
@@ -1133,18 +1785,29 @@ impl TerminalPaneState {
         SelectionRange::ordered(cells[left].1, cells[right].1)
     }
 
+    /// Resolves `pt` from absolute coordinates and returns the covering word token
+    /// as an [`AbsoluteSelectionRange`], or `None` if `pt` is evicted/stale.
+    pub fn word_selection_abs_at(
+        &self,
+        pt: AbsoluteGridPoint,
+        epoch: u64,
+    ) -> Option<AbsoluteSelectionRange> {
+        let rel = self.resolve_absolute_point(pt, epoch)?;
+        Some(self.to_absolute_range(self.word_selection_at(rel)))
+    }
+
     /// Runs an in-pane search across scrollback + screen, joining soft-wrapped
     /// lines (`WRAPLINE`) so matches spanning wrapped rows are found and mapped
     /// back to exact grid coordinates. Caps matches at [`SEARCH_HIGHLIGHT_LIMIT`].
     pub fn run_search(&mut self) -> usize {
-        self.find_bar.matches.clear();
-        self.find_bar.active_index = None;
-        self.find_bar.truncated = false;
+        self.find_bar.clear_matches();
+        self.find_bar.matches_epoch = self.core.history_reset_epoch();
 
         if self.find_bar.query.is_empty() {
             return 0;
         }
 
+        let scrolled = self.core.total_scrolled_lines() as i64;
         let term = self.core.term();
         let cols = term.columns();
         let top = -(term.history_size() as i32);
@@ -1240,9 +1903,13 @@ impl TerminalPaneState {
                     let start_idx = hay_orig_indices[pos];
                     let end_idx = hay_orig_indices[pos + needle_chars.len() - 1];
                     let matched_text: String = orig_chars[start_idx..=end_idx].iter().collect();
+                    let start_pt = points[start_idx];
+                    let end_pt = points[end_idx];
                     self.find_bar.matches.push(SearchMatch {
-                        start: points[start_idx],
-                        end: points[end_idx],
+                        start: start_pt,
+                        end: end_pt,
+                        start_abs_line: scrolled.saturating_add(start_pt.line as i64),
+                        end_abs_line: scrolled.saturating_add(end_pt.line as i64),
                         matched_text,
                         logical_line: logical_idx,
                     });
@@ -1320,122 +1987,30 @@ impl TerminalPaneState {
         out
     }
 
-    /// Builds a unified styled snapshot of the visible viewport in a single pass
-    /// over `VtCore::term().grid()`, including contiguous same-style UTF-8 spans,
-    /// non-default background quads, selection & search-match highlight rectangles,
-    /// cursor coordinates, and AccessKit accessibility metadata.
-    pub fn styled_viewport_snapshot(&self) -> StyledViewportSnapshot {
-        let term = self.core.term();
-        let grid = term.grid();
-        let screen_rows = term.screen_lines();
-        let screen_cols = term.columns();
-        let offset = self.display_offset.min(term.history_size());
-        let offset_i32 = offset as i32;
+    /// Counts Find Bar matches that still resolve to a line in scrollback or on screen.
+    fn valid_find_match_count(&self) -> usize {
+        let epoch = self.find_bar.matches_epoch;
+        self.find_bar
+            .matches
+            .iter()
+            .filter(|m| {
+                self.resolve_absolute_line(m.start_abs_line, epoch)
+                    .is_some()
+            })
+            .count()
+    }
+
+    /// Collects visible selection and find-bar highlight rectangles clamped to viewport
+    /// rows and wide-glyph boundaries.
+    fn collect_visible_highlights(
+        &self,
+        screen_rows: usize,
+        screen_cols: usize,
+        offset_i32: i32,
+    ) -> Vec<HighlightRect> {
+        let grid = self.core.term().grid();
         let vis_top = -offset_i32;
         let vis_bottom = (screen_rows as i32) - 1 - offset_i32;
-
-        let mut styled_rows = Vec::with_capacity(screen_rows);
-        let mut a11y_lines = Vec::with_capacity(screen_rows);
-
-        for r in 0..screen_rows {
-            let grid_line = (r as i32) - offset_i32;
-            let row = &grid[Line(grid_line)];
-
-            // 1. Collect contiguous non-default background quads, occupied per-cell
-            //    glyph entries, and clean AccessKit text in a single pass across all
-            //    columns, keeping wide-glyph spacer columns aligned with their leading cell.
-            let mut bg_runs: Vec<BackgroundRun> = Vec::new();
-            let mut cells: Vec<StyledCell> = Vec::new();
-            let mut a11y_row = String::new();
-            let mut prev_wide_bg: Option<RgbColor> = None;
-
-            for col in 0..screen_cols {
-                let cell = &row[Column(col)];
-                let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                    && col > 0
-                    && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
-                let margin_blank =
-                    cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == screen_cols;
-
-                let (style, effective_bg) = if second_half {
-                    let bg = prev_wide_bg.unwrap_or_else(|| resolve_cell_colors_and_style(cell).1);
-                    (
-                        CellStyle {
-                            fg: DEFAULT_FG,
-                            bold: false,
-                            italic: false,
-                            dim: false,
-                            underline: false,
-                            undercurl: false,
-                            strikeout: false,
-                        },
-                        bg,
-                    )
-                } else {
-                    let resolved = resolve_cell_colors_and_style(cell);
-                    prev_wide_bg = if cell.flags.contains(Flags::WIDE_CHAR) {
-                        Some(resolved.1)
-                    } else {
-                        None
-                    };
-                    resolved
-                };
-
-                if effective_bg != DEFAULT_BG {
-                    if let Some(last) = bg_runs.last_mut() {
-                        if last.start_col + last.col_len == col && last.color == effective_bg {
-                            last.col_len += 1;
-                        } else {
-                            bg_runs.push(BackgroundRun {
-                                start_col: col,
-                                col_len: 1,
-                                color: effective_bg,
-                            });
-                        }
-                    } else {
-                        bg_runs.push(BackgroundRun {
-                            start_col: col,
-                            col_len: 1,
-                            color: effective_bg,
-                        });
-                    }
-                }
-
-                if !second_half && !margin_blank {
-                    let base_ch = if cell.c == '\t' || cell.c == '\0' {
-                        ' '
-                    } else {
-                        cell.c
-                    };
-                    a11y_row.push(base_ch);
-                    if let Some(extra) = cell.zerowidth() {
-                        a11y_row.extend(extra.iter());
-                    }
-
-                    let has_glyph = base_ch != ' ';
-                    let has_zw = cell.zerowidth().is_some();
-                    let has_decor = style.underline || style.strikeout;
-                    if has_glyph || has_zw || has_decor {
-                        let mut text = String::new();
-                        text.push(base_ch);
-                        if let Some(extra) = cell.zerowidth() {
-                            text.extend(extra.iter());
-                        }
-                        cells.push(StyledCell {
-                            col,
-                            is_wide: cell.flags.contains(Flags::WIDE_CHAR),
-                            text,
-                            style,
-                        });
-                    }
-                }
-            }
-
-            a11y_lines.push(a11y_row.trim_end_matches(' ').to_owned());
-            styled_rows.push(StyledRow { cells, bg_runs });
-        }
-
-        // 3. Collect highlight rectangles clamped to visible rows and wide-glyph boundaries.
         let mut highlights = Vec::new();
         let push_range_highlights = |highlights: &mut Vec<HighlightRect>,
                                      start: GridPoint,
@@ -1490,18 +2065,42 @@ impl TerminalPaneState {
             }
         };
 
-        if self.find_bar.open {
+        let current_scrolled = self.core.total_scrolled_lines() as i64;
+        let current_epoch = self.core.history_reset_epoch();
+        let top_i64 = -(self.history_size() as i64);
+        let bottom_i64 = (screen_rows as i64).saturating_sub(1);
+
+        if self.find_bar.open && self.find_bar.matches_epoch == current_epoch {
             for (idx, m) in self.find_bar.matches.iter().enumerate() {
+                let rel_start = m.start_abs_line - current_scrolled;
+                let rel_end = m.end_abs_line - current_scrolled;
+                if rel_start < top_i64 || rel_end < top_i64 || rel_start > bottom_i64 {
+                    continue;
+                }
                 let kind = if self.find_bar.active_index == Some(idx) {
                     HighlightKind::ActiveSearchMatch
                 } else {
                     HighlightKind::SearchMatch
                 };
-                push_range_highlights(&mut highlights, m.start, m.end, kind);
+                push_range_highlights(
+                    &mut highlights,
+                    GridPoint {
+                        line: rel_start as i32,
+                        col: m.start.col,
+                    },
+                    GridPoint {
+                        line: rel_end.min(bottom_i64) as i32,
+                        col: m.end.col,
+                    },
+                    kind,
+                );
             }
         }
 
-        if let Some(sel) = self.selection {
+        if let Some(sel) = self
+            .selection
+            .and_then(|r| self.resolve_absolute_selection(r))
+        {
             push_range_highlights(
                 &mut highlights,
                 sel.start,
@@ -1510,20 +2109,161 @@ impl TerminalPaneState {
             );
         }
 
+        highlights
+    }
+
+    /// Synchronizes per-row content/background hashes and cached [`Arc<StyledRow>`]
+    /// entries for all visible rows, rebuilding only rows whose content or background
+    /// changed since the previous sync.
+    ///
+    /// Returns the number of visible rows that changed.
+    pub fn sync_dirty_rows(&mut self) -> usize {
+        let term = self.core.term();
+        let grid = term.grid();
+        let screen_rows = term.screen_lines();
+        let screen_cols = term.columns();
+        let offset = self.display_offset.min(term.history_size());
+        let offset_i32 = offset as i32;
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+
+        let geometry_changed = screen_rows != self.row_tracker.synced_rows
+            || screen_cols != self.row_tracker.synced_cols
+            || self.row_tracker.cached_rows.len() != screen_rows;
+        let top_abs_line = (self.core.total_scrolled_lines() as i64).saturating_sub(offset as i64);
+        let epoch = self.core.history_reset_epoch();
+        // `display_offset` alone cannot tell rows apart once scrollback is saturated, so the
+        // viewport identity is the absolute line index of its top row within its epoch.
+        let viewport_shifted = offset != self.row_tracker.synced_display_offset
+            || top_abs_line != self.row_tracker.synced_top_abs_line
+            || epoch != self.row_tracker.synced_epoch
+            || alt_screen != self.row_tracker.synced_alt_screen;
+
+        if !self.row_tracker.viewport_dirty && !geometry_changed && !viewport_shifted {
+            self.row_tracker.last_dirty_rows.fill(false);
+            return 0;
+        }
+
+        if geometry_changed {
+            self.row_tracker.row_content_hashes.clear();
+            self.row_tracker.row_bg_hashes.clear();
+            self.row_tracker.row_revisions.clear();
+            self.row_tracker.cached_rows.clear();
+            self.row_tracker.last_dirty_rows.clear();
+            self.row_tracker.row_content_hashes.reserve(screen_rows);
+            self.row_tracker.row_bg_hashes.reserve(screen_rows);
+            self.row_tracker.row_revisions.reserve(screen_rows);
+            self.row_tracker.cached_rows.reserve(screen_rows);
+            self.row_tracker.last_dirty_rows.reserve(screen_rows);
+
+            for r in 0..screen_rows {
+                let grid_line = (r as i32) - offset_i32;
+                let row = &grid[Line(grid_line)];
+                let (content_hash, bg_hash) = hash_grid_row_content_and_bg(row, screen_cols);
+                let styled = Arc::new(build_styled_row(row, screen_cols));
+                debug_assert_eq!(styled.content_hash, content_hash);
+                let rev = self.row_tracker.bump_revision();
+                self.row_tracker.row_content_hashes.push(content_hash);
+                self.row_tracker.row_bg_hashes.push(bg_hash);
+                self.row_tracker.row_revisions.push(rev);
+                self.row_tracker.cached_rows.push(styled);
+                self.row_tracker.last_dirty_rows.push(true);
+            }
+
+            self.row_tracker.synced_rows = screen_rows;
+            self.row_tracker.synced_cols = screen_cols;
+            self.row_tracker.synced_display_offset = offset;
+            self.row_tracker.synced_top_abs_line = top_abs_line;
+            self.row_tracker.synced_epoch = epoch;
+            self.row_tracker.synced_alt_screen = alt_screen;
+            self.row_tracker.viewport_dirty = false;
+            return screen_rows;
+        }
+
+        let mut dirty_count = 0usize;
+        for r in 0..screen_rows {
+            let grid_line = (r as i32) - offset_i32;
+            let row = &grid[Line(grid_line)];
+            let (content_hash, bg_hash) = hash_grid_row_content_and_bg(row, screen_cols);
+            let changed = content_hash != self.row_tracker.row_content_hashes[r]
+                || bg_hash != self.row_tracker.row_bg_hashes[r];
+            self.row_tracker.last_dirty_rows[r] = changed;
+            if changed {
+                let styled = Arc::new(build_styled_row(row, screen_cols));
+                debug_assert_eq!(styled.content_hash, content_hash);
+                let rev = self.row_tracker.bump_revision();
+                self.row_tracker.row_content_hashes[r] = content_hash;
+                self.row_tracker.row_bg_hashes[r] = bg_hash;
+                self.row_tracker.row_revisions[r] = rev;
+                self.row_tracker.cached_rows[r] = styled;
+                dirty_count += 1;
+            }
+        }
+
+        self.row_tracker.synced_display_offset = offset;
+        self.row_tracker.synced_top_abs_line = top_abs_line;
+        self.row_tracker.synced_epoch = epoch;
+        self.row_tracker.synced_alt_screen = alt_screen;
+        self.row_tracker.viewport_dirty = false;
+        dirty_count
+    }
+
+    /// Returns the current per-visible-row revision numbers after syncing dirty rows.
+    pub fn row_revisions(&mut self) -> &[u64] {
+        let _ = self.sync_dirty_rows();
+        &self.row_tracker.row_revisions
+    }
+
+    /// Builds a dirty-tracked viewport snapshot that reuses immutable [`Arc<StyledRow>`]
+    /// buffers for unchanged rows (zero per-cell string allocations on static rows) and
+    /// omits eager AccessKit text construction.
+    pub fn cached_viewport_snapshot(&mut self) -> CachedViewportSnapshot {
+        let dirty_row_count = self.sync_dirty_rows();
+        let term = self.core.term();
+        let grid = term.grid();
+        let screen_rows = term.screen_lines();
+        let screen_cols = term.columns();
+        let offset = self.display_offset.min(term.history_size());
+        let highlights = self.collect_visible_highlights(screen_rows, screen_cols, offset as i32);
         let cursor_pt = grid.cursor.point;
         let cursor = (cursor_pt.line.0.max(0) as usize, cursor_pt.column.0);
         let cursor_visible = term.mode().contains(TermMode::SHOW_CURSOR);
-        let a11y = A11yTerminalSnapshot {
-            label: format!("Waylode GPUI Terminal ({screen_cols}x{screen_rows})"),
-            rows: screen_rows,
-            cols: screen_cols,
-            cursor_row_1based: cursor.0 + 1,
-            cursor_col_1based: cursor.1 + 1,
-            scrolled_back: offset > 0,
-            visible_text: a11y_lines.join("\n"),
-            find_bar_open: self.find_bar.open,
-            find_match_count: self.find_bar.matches.len(),
-        };
+
+        CachedViewportSnapshot {
+            rows: self.row_tracker.cached_rows.clone(),
+            row_revisions: self.row_tracker.row_revisions.clone(),
+            dirty_rows: self.row_tracker.last_dirty_rows.clone(),
+            dirty_row_count,
+            highlights,
+            cursor,
+            cursor_visible,
+            screen_rows,
+            screen_cols,
+            display_offset: offset,
+        }
+    }
+
+    /// Builds a unified styled snapshot of the visible viewport in a single pass
+    /// over `VtCore::term().grid()`, including occupied cells, non-default background
+    /// quads, selection & search-match highlight rectangles, and cursor coordinates.
+    pub fn styled_viewport_snapshot(&self) -> StyledViewportSnapshot {
+        let term = self.core.term();
+        let grid = term.grid();
+        let screen_rows = term.screen_lines();
+        let screen_cols = term.columns();
+        let offset = self.display_offset.min(term.history_size());
+        let offset_i32 = offset as i32;
+
+        let mut styled_rows = Vec::with_capacity(screen_rows);
+        for r in 0..screen_rows {
+            let grid_line = (r as i32) - offset_i32;
+            let row = &grid[Line(grid_line)];
+            styled_rows.push(build_styled_row(row, screen_cols));
+        }
+
+        let highlights = self.collect_visible_highlights(screen_rows, screen_cols, offset_i32);
+        let cursor_pt = grid.cursor.point;
+        let cursor = (cursor_pt.line.0.max(0) as usize, cursor_pt.column.0);
+        let cursor_visible = term.mode().contains(TermMode::SHOW_CURSOR);
 
         StyledViewportSnapshot {
             rows: styled_rows,
@@ -1533,7 +2273,6 @@ impl TerminalPaneState {
             screen_rows,
             screen_cols,
             display_offset: offset,
-            a11y,
         }
     }
 
@@ -1550,7 +2289,7 @@ impl TerminalPaneState {
             scrolled_back: self.is_scrolled_back(),
             visible_text,
             find_bar_open: self.find_bar.open,
-            find_match_count: self.find_bar.matches.len(),
+            find_match_count: self.valid_find_match_count(),
         }
     }
 }
@@ -1772,8 +2511,9 @@ mod tests {
         assert_eq!(r2.cells[3].text, "z");
         assert_eq!(r2.cells[3].style.fg, ANSI_16_PALETTE[2]);
 
-        // Clean a11y_lines preserved across all rows.
-        let a11y_rows: Vec<&str> = snap.a11y.visible_text.lines().collect();
+        // Clean AccessKit visible text is served on demand via a11y_snapshot().
+        let a11y = pane.a11y_snapshot();
+        let a11y_rows: Vec<&str> = a11y.visible_text.lines().collect();
         assert_eq!(a11y_rows[0], "REDC256RGB");
         assert_eq!(a11y_rows[1], "BOITDMULSTIV");
         assert_eq!(a11y_rows[2], "a🚀é\u{0301}z");
@@ -1804,9 +2544,9 @@ mod tests {
             ]
         );
         assert!(r0.cells[4].style.underline);
-        // Clean a11y_lines retains interior spaces.
+        // Clean AccessKit visible text retains interior spaces.
         assert_eq!(
-            snap.a11y.visible_text.lines().next(),
+            pane.a11y_snapshot().visible_text.lines().next(),
             Some("A  世界  e\u{0301}   Z")
         );
     }
@@ -1980,6 +2720,79 @@ mod tests {
         assert!(!pane.mouse_motion());
         assert!(!pane.sgr_mouse());
         assert!(!pane.mouse_reporting_active());
+
+        // DECSET 1004 focus-in / focus-out reporting.
+        assert!(!pane.focus_in_out_mode());
+        assert_eq!(pane.encode_focus_event(true), None);
+        assert_eq!(pane.encode_focus_event(false), None);
+
+        pane.feed(b"\x1b[?1004h");
+        assert!(pane.focus_in_out_mode());
+        assert_eq!(pane.encode_focus_event(true), Some(b"\x1b[I".as_slice()));
+        assert_eq!(pane.encode_focus_event(false), Some(b"\x1b[O".as_slice()));
+
+        pane.feed(b"\x1b[?1004l");
+        assert!(!pane.focus_in_out_mode());
+        assert_eq!(pane.encode_focus_event(true), None);
+        assert_eq!(pane.encode_focus_event(false), None);
+    }
+
+    #[test]
+    fn feed_routes_osc52_through_consent_gate_and_replay_discards_it() {
+        use crate::osc52::Osc52Answer;
+
+        // Untrusted / unknown foreground holds OSC 52 payload until answered.
+        let mut pane = TerminalPaneState::new(10, 40, false, Some(100));
+        pane.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert!(pane.osc52.is_asking());
+        assert_eq!(pane.osc52.held_write(), Some("hello"));
+        assert_eq!(pane.osc52.take_ready_to_copy(), None);
+        assert_eq!(
+            pane.osc52.answer(Osc52Answer::Allow).as_deref(),
+            Some("hello")
+        );
+        assert!(!pane.osc52.is_asking());
+
+        // Trusted local launcher auto-copies OSC 52 payloads.
+        let mut agent_pane = TerminalPaneState::new(10, 40, true, Some(100));
+        agent_pane.osc52.set_foreground(Some("claude".to_owned()));
+        agent_pane.feed(b"\x1b]52;c;d29ybGQ=\x07");
+        assert!(!agent_pane.osc52.is_asking());
+        assert_eq!(
+            agent_pane.osc52.take_ready_to_copy().as_deref(),
+            Some("world")
+        );
+
+        // Historical attach replay must never trigger clipboard writes or prompts.
+        let mut replay_pane = TerminalPaneState::new(10, 40, false, Some(100));
+        replay_pane.feed_replay(b"\x1b]52;c;aGVsbG8=\x07");
+        assert!(!replay_pane.osc52.is_asking());
+        assert_eq!(replay_pane.osc52.take_ready_to_copy(), None);
+
+        // Replay that ends inside an open synchronized update stays discarded when flushed,
+        // and later live writes still reach the consent gate.
+        replay_pane.feed_replay(b"\x1b[?2026h\x1b]52;c;aGVsbG8=\x07");
+        assert!(replay_pane.stop_sync());
+        assert!(!replay_pane.osc52.is_asking());
+        replay_pane.feed(b"\x1b[?2026h\x1b]52;c;aGVsbG8=\x07");
+        assert!(!replay_pane.osc52.is_asking());
+        assert!(replay_pane.stop_sync());
+        assert_eq!(replay_pane.osc52.held_write(), Some("hello"));
+    }
+
+    #[test]
+    fn alternate_scroll_mode_toggles_with_decset_1007() {
+        let mut pane = TerminalPaneState::new(10, 40, false, Some(200));
+        // alacritty_terminal enables ALTERNATE_SCROLL by default.
+        assert!(pane.alternate_scroll_mode());
+
+        // DECRST 1007 disables alternate scroll mode.
+        pane.feed(b"\x1b[?1007l");
+        assert!(!pane.alternate_scroll_mode());
+
+        // DECSET 1007 re-enables alternate scroll mode.
+        pane.feed(b"\x1b[?1007h");
+        assert!(pane.alternate_scroll_mode());
     }
 
     #[test]
@@ -2076,10 +2889,475 @@ mod tests {
         );
 
         // AccessKit snapshot carries the exact UTF-8 text.
-        let snap = pane.styled_viewport_snapshot();
+        let a11y = pane.a11y_snapshot();
         assert_eq!(
-            snap.a11y.visible_text.lines().next(),
+            a11y.visible_text.lines().next(),
             Some("a => 👨‍👩‍👧‍👦 != 世 -> ❤️ === 🇺🇸")
+        );
+    }
+
+    #[test]
+    fn extract_selection_expands_left_when_starting_on_wide_char_spacer() {
+        let mut pane = TerminalPaneState::new(4, 20, false, Some(200));
+        // Row 0: "a🚀b" -> 'a' at 0, '🚀' at 1 (WIDE_CHAR) + 2 (WIDE_CHAR_SPACER), 'b' at 3.
+        pane.feed("a🚀b\r\n".as_bytes());
+        // Row 1: "世界x" -> '世' at 0..=1, '界' at 2..=3, 'x' at 4.
+        pane.feed("世界x\r\n".as_bytes());
+        // Row 2: "z👨‍👩‍👧‍👦!" -> 'z' at 0, ZWJ emoji at 1 (WIDE_CHAR + zerowidth) + 2 (WIDE_CHAR_SPACER), '!' at 3.
+        pane.feed("z👨‍👩‍👧‍👦!\r\n".as_bytes());
+
+        // Single-cell selection on '🚀' spacer (col 2) must copy the full emoji.
+        let single_emoji =
+            SelectionRange::ordered(GridPoint { line: 0, col: 2 }, GridPoint { line: 0, col: 2 });
+        assert_eq!(pane.extract_selection(single_emoji), "🚀");
+
+        // Multi-cell selection starting on '🚀' spacer (col 2..=3) must copy "🚀b".
+        let multi_emoji =
+            SelectionRange::ordered(GridPoint { line: 0, col: 2 }, GridPoint { line: 0, col: 3 });
+        assert_eq!(pane.extract_selection(multi_emoji), "🚀b");
+
+        // Selection starting on '世' spacer (col 1) across '界' and 'x' (col 1..=4) must copy "世界x".
+        let cjk_spacer =
+            SelectionRange::ordered(GridPoint { line: 1, col: 1 }, GridPoint { line: 1, col: 4 });
+        assert_eq!(pane.extract_selection(cjk_spacer), "世界x");
+
+        // Single-cell selection on ZWJ emoji spacer (col 2) must preserve all zerowidth code points.
+        let zwj_spacer =
+            SelectionRange::ordered(GridPoint { line: 2, col: 2 }, GridPoint { line: 2, col: 2 });
+        assert_eq!(pane.extract_selection(zwj_spacer), "👨‍👩‍👧‍👦");
+
+        // Selection starting at column 0 does not underflow and extracts normally.
+        let col_zero =
+            SelectionRange::ordered(GridPoint { line: 1, col: 0 }, GridPoint { line: 1, col: 1 });
+        assert_eq!(pane.extract_selection(col_zero), "世");
+    }
+
+    #[test]
+    fn synchronized_output_buffers_until_esu_or_deadline_expiry() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+        assert!(pane.sync_deadline().is_none());
+        assert!(!pane.stop_sync());
+        assert!(!pane.expire_sync(Instant::now()));
+
+        // Open DECSET 2026 BSU without ESU -> bytes are buffered and a deadline is set.
+        pane.feed(b"\x1b[?2026hheld-output");
+        let deadline = pane
+            .sync_deadline()
+            .expect("unclosed BSU must expose a sync deadline");
+        assert!(
+            !pane.visible_lines().join("\n").contains("held-output"),
+            "held bytes must not appear before ESU or expiry"
+        );
+
+        // Expiring before the deadline is a no-op.
+        let before_deadline = deadline
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap_or(deadline);
+        if before_deadline < deadline {
+            assert!(!pane.expire_sync(before_deadline));
+            assert!(pane.sync_deadline().is_some());
+            assert!(!pane.visible_lines().join("\n").contains("held-output"));
+        }
+
+        // Expiring at the deadline flushes held bytes and clears the deadline.
+        assert!(pane.expire_sync(deadline));
+        assert!(pane.sync_deadline().is_none());
+        assert!(pane.visible_lines().join("\n").contains("held-output"));
+        // Subsequent expire_sync is a safe no-op.
+        assert!(!pane.expire_sync(deadline));
+    }
+
+    #[test]
+    fn synchronized_output_normal_bsu_to_esu_closes_cleanly() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+        pane.feed(b"\x1b[?2026hatomic-frame\x1b[?2026l");
+        assert!(pane.sync_deadline().is_none());
+        assert!(pane.visible_lines().join("\n").contains("atomic-frame"));
+        assert!(!pane.stop_sync());
+        assert!(!pane.expire_sync(Instant::now()));
+    }
+
+    #[test]
+    fn stop_sync_and_expire_sync_preserve_bottom_pin_scrollback() {
+        let mut pane = TerminalPaneState::new(4, 30, false, Some(200));
+        for i in 0..10 {
+            pane.feed(format!("base-{i:02}\r\n").as_bytes());
+        }
+        let initial_history = pane.history_size();
+        assert!(initial_history >= 6);
+
+        // Scroll back 3 lines into history and anchor on the visible top line.
+        pane.scroll_lines(3);
+        assert_eq!(pane.display_offset(), 3);
+        let anchored_top = pane.visible_lines()[0].clone();
+
+        // Buffer 2 new lines inside an unclosed BSU; history and offset stay unchanged.
+        pane.feed(b"\x1b[?2026hheld-1\r\nheld-2\r\n");
+        assert!(pane.sync_deadline().is_some());
+        assert_eq!(pane.history_size(), initial_history);
+        assert_eq!(pane.display_offset(), 3);
+
+        // stop_sync flushes the held lines and advances display_offset by the history delta.
+        assert!(pane.stop_sync());
+        assert!(pane.sync_deadline().is_none());
+        let after_stop_history = pane.history_size();
+        assert_eq!(after_stop_history, initial_history + 2);
+        assert_eq!(pane.display_offset(), 5);
+        assert_eq!(pane.visible_lines()[0], anchored_top);
+
+        // Repeat with expire_sync to confirm deadline expiry also preserves the anchor.
+        pane.feed(b"\x1b[?2026hheld-3\r\nheld-4\r\n");
+        let deadline = pane.sync_deadline().expect("sync deadline expected");
+        assert!(pane.expire_sync(deadline));
+        assert_eq!(pane.history_size(), after_stop_history + 2);
+        assert_eq!(pane.display_offset(), 7);
+        assert_eq!(pane.visible_lines()[0], anchored_top);
+    }
+
+    #[test]
+    fn feed_expires_overdue_sync_before_applying_newer_bytes() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+        pane.feed(b"\x1b[?2026hfirst-");
+        let deadline = pane
+            .sync_deadline()
+            .expect("unclosed BSU must expose a sync deadline");
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_add(std::time::Duration::from_millis(5));
+        std::thread::sleep(wait);
+
+        // Feeding new bytes after the deadline must flush the held bytes first,
+        // preserving output order and clearing the expired sync update.
+        pane.feed(b"second");
+        assert!(pane.sync_deadline().is_none());
+        assert!(pane.visible_lines().join("\n").contains("first-second"));
+    }
+
+    #[test]
+    fn saturated_scrollback_keeps_viewport_anchored_in_feed_and_feed_replay() {
+        for use_replay in [false, true] {
+            let mut pane = TerminalPaneState::new(5, 40, false, Some(100));
+            for i in 0..150 {
+                let line = format!("row-{i:03}\r\n");
+                if use_replay {
+                    pane.feed_replay(line.as_bytes());
+                } else {
+                    pane.feed(line.as_bytes());
+                }
+            }
+            assert_eq!(pane.history_size(), 100);
+            pane.scroll_lines(20);
+            assert_eq!(pane.display_offset(), 20);
+            let anchored_top = pane.visible_lines()[0].clone();
+
+            for i in 150..180 {
+                let line = format!("row-{i:03}\r\n");
+                if use_replay {
+                    pane.feed_replay(line.as_bytes());
+                } else {
+                    pane.feed(line.as_bytes());
+                }
+            }
+            assert_eq!(pane.display_offset(), 50);
+            assert_eq!(
+                pane.visible_lines()[0],
+                anchored_top,
+                "viewport drifted after saturation (use_replay={use_replay})"
+            );
+
+            // Streaming 200 more lines evicts the anchored row and clamps display_offset to history_size.
+            for i in 180..380 {
+                let line = format!("row-{i:03}\r\n");
+                if use_replay {
+                    pane.feed_replay(line.as_bytes());
+                } else {
+                    pane.feed(line.as_bytes());
+                }
+            }
+            assert_eq!(pane.display_offset(), pane.history_size());
+            assert_eq!(pane.history_size(), 100);
+        }
+    }
+
+    #[test]
+    fn selection_and_find_matches_stay_aligned_across_streaming_and_clear_on_eviction() {
+        // Test both unsaturated (scrollback_limit = 500) and saturated (scrollback_limit = 100) buffers.
+        for (scrollback_limit, prefill_lines) in [(500usize, 10usize), (100usize, 120usize)] {
+            let mut pane = TerminalPaneState::new(5, 40, false, Some(scrollback_limit));
+            for i in 0..prefill_lines {
+                pane.feed(format!("prefill-{i:03}\r\n").as_bytes());
+            }
+            pane.feed(b"ALPHA_TARGET_ROW\r\n");
+            for i in 0..6 {
+                pane.feed(format!("after-target-{i}\r\n").as_bytes());
+            }
+
+            // Locate ALPHA_TARGET_ROW on screen and select it + search for it.
+            let target_rel_line = (-(pane.history_size() as i32)..pane.rows() as i32)
+                .find(|&line| {
+                    let text = pane.extract_selection(SelectionRange::ordered(
+                        GridPoint { line, col: 0 },
+                        GridPoint { line, col: 15 },
+                    ));
+                    text == "ALPHA_TARGET_ROW"
+                })
+                .expect("target row must be present");
+
+            pane.set_selection(Some(SelectionRange::ordered(
+                GridPoint {
+                    line: target_rel_line,
+                    col: 0,
+                },
+                GridPoint {
+                    line: target_rel_line,
+                    col: 15,
+                },
+            )));
+            assert_eq!(pane.selected_text().as_deref(), Some("ALPHA_TARGET_ROW"));
+
+            pane.find_bar.open();
+            pane.find_bar.set_query("ALPHA_TARGET");
+            assert_eq!(pane.run_search(), 1);
+
+            // Scroll so target row is visible, then stream 50 new lines.
+            pane.scroll_to_active_match();
+            let anchored_top = pane.visible_lines()[0].clone();
+            for i in 0..50 {
+                pane.feed(format!("stream-{i:03}\r\n").as_bytes());
+            }
+
+            // Viewport stayed pinned, selected_text() still extracts ALPHA_TARGET_ROW,
+            // and both Selection and ActiveSearchMatch highlights remain on the exact row.
+            assert_eq!(pane.visible_lines()[0], anchored_top);
+            assert_eq!(pane.selected_text().as_deref(), Some("ALPHA_TARGET_ROW"));
+
+            let snap = pane.styled_viewport_snapshot();
+            let visible_rows = pane.visible_lines();
+            let target_vis_row = visible_rows
+                .iter()
+                .position(|r| r == "ALPHA_TARGET_ROW")
+                .expect("ALPHA_TARGET_ROW should remain visible");
+            assert!(snap.highlights.contains(&HighlightRect {
+                row: target_vis_row,
+                start_col: 0,
+                end_col: 16,
+                kind: HighlightKind::Selection,
+            }));
+            assert!(snap.highlights.contains(&HighlightRect {
+                row: target_vis_row,
+                start_col: 0,
+                end_col: 12,
+                kind: HighlightKind::ActiveSearchMatch,
+            }));
+
+            // Scrolling back to bottom and calling scroll_to_active_match returns to ALPHA_TARGET_ROW.
+            pane.scroll_to_bottom();
+            pane.scroll_to_active_match();
+            assert!(pane.visible_lines().iter().any(|r| r == "ALPHA_TARGET_ROW"));
+
+            // Stream past scrollback_limit to evict ALPHA_TARGET_ROW completely.
+            for i in 0..(scrollback_limit + 20) {
+                pane.feed(format!("evict-{i:04}\r\n").as_bytes());
+            }
+            assert!(pane.selection().is_none());
+            assert!(pane.selected_text().is_none());
+            let snap_after = pane.styled_viewport_snapshot();
+            assert!(snap_after.highlights.is_empty());
+            assert_eq!(pane.a11y_snapshot().find_match_count, 0);
+            assert!(pane.find_next_match().is_none());
+        }
+    }
+
+    #[test]
+    fn resize_ed3_and_ris_clear_stale_selection_and_find_matches() {
+        let setup = || {
+            let mut pane = TerminalPaneState::new(5, 40, false, Some(100));
+            for i in 0..15 {
+                pane.feed(format!("line-{i:02} needle\r\n").as_bytes());
+            }
+            pane.set_selection(Some(SelectionRange::ordered(
+                GridPoint { line: -2, col: 0 },
+                GridPoint { line: -2, col: 6 },
+            )));
+            pane.find_bar.open();
+            pane.find_bar.set_query("needle");
+            assert!(pane.run_search() > 0);
+            assert!(pane.selection().is_some());
+            pane
+        };
+
+        // 1. No-op resize keeps selection and search matches; real resize clears both.
+        let mut p1 = setup();
+        p1.resize(5, 40);
+        assert!(p1.selection().is_some());
+        assert!(!p1.find_bar.matches.is_empty());
+        p1.resize(6, 50);
+        assert!(p1.selection().is_none());
+        assert!(p1.find_bar.matches.is_empty());
+
+        // 2. ED 3 (ClearMode::Saved) clears scrollback, selection, and search matches.
+        let mut p2 = setup();
+        p2.feed(b"\x1b[3J");
+        assert!(p2.selection().is_none());
+        assert!(p2.find_bar.matches.is_empty());
+        assert_eq!(p2.display_offset(), 0);
+
+        // 3. RIS (reset_state) clears scrollback, selection, and search matches.
+        let mut p3 = setup();
+        p3.feed(b"\x1bc");
+        assert!(p3.selection().is_none());
+        assert!(p3.find_bar.matches.is_empty());
+        assert_eq!(p3.display_offset(), 0);
+    }
+
+    #[test]
+    fn dirty_row_tracking_reuses_unchanged_rows_and_tracks_feed_scroll_resize_and_alt_screen() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+        for i in 0..6 {
+            pane.feed(format!("\x1b[{};1Hrow-{i:02} static", i + 1).as_bytes());
+        }
+
+        // First cached snapshot marks all 6 rows dirty.
+        let snap1 = pane.cached_viewport_snapshot();
+        assert_eq!(snap1.dirty_row_count, 6);
+        assert_eq!(snap1.rows.len(), 6);
+
+        // Consecutive snapshot without terminal mutations is a zero-dirty fast path
+        // reusing identical Arc<StyledRow> buffers.
+        let snap2 = pane.cached_viewport_snapshot();
+        assert_eq!(snap2.dirty_row_count, 0);
+        for r in 0..6 {
+            assert!(!snap2.dirty_rows[r]);
+            assert_eq!(snap2.row_revisions[r], snap1.row_revisions[r]);
+            assert!(Arc::ptr_eq(&snap2.rows[r], &snap1.rows[r]));
+        }
+
+        // Selection and search highlight updates do not dirty any row buffers.
+        pane.set_selection(Some(SelectionRange::ordered(
+            GridPoint { line: 0, col: 0 },
+            GridPoint { line: 0, col: 5 },
+        )));
+        pane.find_bar.open();
+        pane.find_bar.set_query("row-00");
+        assert!(pane.run_search() >= 1);
+        let snap_hl = pane.cached_viewport_snapshot();
+        assert_eq!(snap_hl.dirty_row_count, 0);
+        assert!(!snap_hl.highlights.is_empty());
+        assert!(Arc::ptr_eq(&snap_hl.rows[0], &snap1.rows[0]));
+
+        // Updating only row 5 marks only row 5 dirty; rows 0..5 reuse Arc<StyledRow>.
+        pane.feed(b"\x1b[6;1Hrow-05 UPDATED");
+        let snap3 = pane.cached_viewport_snapshot();
+        assert_eq!(snap3.dirty_row_count, 1);
+        for r in 0..5 {
+            assert!(!snap3.dirty_rows[r]);
+            assert_eq!(snap3.row_revisions[r], snap1.row_revisions[r]);
+            assert!(Arc::ptr_eq(&snap3.rows[r], &snap1.rows[r]));
+        }
+        assert!(snap3.dirty_rows[5]);
+        assert_ne!(snap3.row_revisions[5], snap1.row_revisions[5]);
+        assert!(!Arc::ptr_eq(&snap3.rows[5], &snap1.rows[5]));
+        assert_ne!(snap3.rows[5].content_hash, snap1.rows[5].content_hash);
+
+        // Push scrollback history and verify scroll_lines / scroll_to_bottom dirty visible rows.
+        for i in 0..10 {
+            pane.feed(format!("\x1b[6;1H\r\nhist-{i:02}").as_bytes());
+        }
+        let _ = pane.cached_viewport_snapshot();
+        pane.scroll_lines(3);
+        let snap_scrolled = pane.cached_viewport_snapshot();
+        assert!(snap_scrolled.dirty_row_count > 0);
+        pane.scroll_to_bottom();
+        let snap_bottom = pane.cached_viewport_snapshot();
+        assert!(snap_bottom.dirty_row_count > 0);
+
+        // Alternate screen swap marks changed rows dirty.
+        pane.feed(b"\x1b[?1049h\x1b[1;1Halt-screen-line");
+        let snap_alt = pane.cached_viewport_snapshot();
+        assert!(snap_alt.dirty_row_count > 0);
+        pane.feed(b"\x1b[?1049l");
+        let snap_primary = pane.cached_viewport_snapshot();
+        assert!(snap_primary.dirty_row_count > 0);
+
+        // Resize invalidates all rows for the new geometry.
+        pane.resize(8, 50);
+        let snap_resized = pane.cached_viewport_snapshot();
+        assert_eq!(snap_resized.screen_rows, 8);
+        assert_eq!(snap_resized.screen_cols, 50);
+        assert_eq!(snap_resized.dirty_row_count, 8);
+    }
+
+    #[test]
+    fn dirty_rows_follow_absolute_lines_through_saturated_scrollback_and_sync_flush() {
+        // Saturated scrollback: a pinned viewport keeps its rows while output streams.
+        let mut pane = TerminalPaneState::new(5, 40, false, Some(100));
+        for i in 0..150 {
+            pane.feed(format!("row-{i:03}\r\n").as_bytes());
+        }
+        pane.scroll_lines(20);
+        let pinned = pane.cached_viewport_snapshot();
+        for i in 150..160 {
+            pane.feed(format!("row-{i:03}\r\n").as_bytes());
+        }
+        let still_pinned = pane.cached_viewport_snapshot();
+        assert_eq!(still_pinned.dirty_row_count, 0);
+        for (before, after) in pinned.rows.iter().zip(&still_pinned.rows) {
+            assert!(Arc::ptr_eq(before, after));
+        }
+
+        // Scrolled to the oldest row, history size and offset stop changing, yet eviction
+        // moves every visible row and all of them must be rebuilt.
+        pane.scroll_lines(1_000);
+        let oldest = pane.cached_viewport_snapshot();
+        pane.feed(b"evict-one\r\n");
+        let shifted = pane.cached_viewport_snapshot();
+        assert_eq!(shifted.display_offset, oldest.display_offset);
+        assert_eq!(shifted.dirty_row_count, 5);
+
+        // Rows held inside a synchronized update become dirty only when it is flushed.
+        for expire in [false, true] {
+            let mut held = TerminalPaneState::new(4, 40, false, Some(100));
+            held.feed(b"first");
+            let _ = held.cached_viewport_snapshot();
+            held.feed(b"\x1b[?2026h\x1b[2;1Hheld");
+            assert_eq!(held.cached_viewport_snapshot().dirty_row_count, 0);
+            let deadline = held.sync_deadline().expect("open update has a deadline");
+            assert!(if expire {
+                held.expire_sync(deadline)
+            } else {
+                held.stop_sync()
+            });
+            let flushed = held.cached_viewport_snapshot();
+            assert_eq!(flushed.dirty_row_count, 1);
+            assert!(flushed.dirty_rows[1]);
+        }
+    }
+
+    #[test]
+    fn post_paint_reply_queue_preserves_fifo_order_and_enforces_bound() {
+        let mut pane = TerminalPaneState::new(24, 80, true, None);
+        let replies = pane.feed(b"\x1b[2;3H\x1b[6n\x1b[4;5H\x1b[6n");
+        assert_eq!(replies, vec![b"\x1b[2;3R".to_vec(), b"\x1b[4;5R".to_vec()]);
+        pane.enqueue_post_paint_replies(replies);
+        assert_eq!(pane.pending_post_paint_reply_count(), 2);
+
+        let drained = pane.drain_post_paint_replies();
+        assert_eq!(drained, vec![b"\x1b[2;3R".to_vec(), b"\x1b[4;5R".to_vec()]);
+        assert_eq!(pane.pending_post_paint_reply_count(), 0);
+
+        // Exceeding MAX_PENDING_POST_PAINT_REPLIES drops the oldest replies.
+        for idx in 0..(MAX_PENDING_POST_PAINT_REPLIES + 3) {
+            pane.enqueue_post_paint_replies([format!("r{idx}").into_bytes()]);
+        }
+        assert_eq!(
+            pane.pending_post_paint_reply_count(),
+            MAX_PENDING_POST_PAINT_REPLIES
+        );
+        let bounded = pane.drain_post_paint_replies();
+        assert_eq!(bounded.first().map(Vec::as_slice), Some(b"r3".as_slice()));
+        assert_eq!(
+            bounded.last().map(Vec::as_slice),
+            Some(format!("r{}", MAX_PENDING_POST_PAINT_REPLIES + 2).as_bytes())
         );
     }
 }

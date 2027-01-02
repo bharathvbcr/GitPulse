@@ -127,13 +127,29 @@ export function createFrameProbe(deps: {
 /** Rounds for the reply: milliseconds to 0.01, fractions to 1e-4. */
 const round = (value: number, places: number) => Number(value.toFixed(places));
 
+/** Mounted terminal engine identifier matching `data-engine` on TerminalSession. */
+export type FrameProbeEngine = "rust" | "xterm";
+
+export interface FrameProbeCommandOptions {
+  /** Mounted terminal engine (`"rust"` or `"xterm"`) reported to benchmark probes. */
+  engine?: FrameProbeEngine;
+}
+
 /**
  * One OSC 7700 payload (what follows `7700;`), applied to `probe`. Returns
  * the reply to write to the PTY, or null when the payload asks for none.
  * Unknown payloads are ignored rather than echoed.
  */
-export function handleFrameProbeCommand(probe: FrameProbe, payload: string): string | null {
+export function handleFrameProbeCommand(
+  probe: FrameProbe,
+  payload: string,
+  options?: FrameProbeCommandOptions,
+): string | null {
   const [command, ...fields] = payload.split(";");
+  const engine = options?.engine;
+  if (command === "engine") {
+    return engine ? `\u001b]${FRAME_PROBE_OSC};engine;engine=${engine}\u0007` : null;
+  }
   if (command === "frames-start") {
     const given = fields.find((field) => field.startsWith("period="));
     const period = given ? Number(given.slice("period=".length)) : undefined;
@@ -142,7 +158,7 @@ export function handleFrameProbeCommand(probe: FrameProbe, payload: string): str
   }
   if (command !== "frames-stop") return null;
   const stats = probe.stop();
-  const body = stats
+  const parts = stats
     ? [
       `n=${stats.intervals}`,
       `dropped=${stats.dropped}`,
@@ -151,7 +167,8 @@ export function handleFrameProbeCommand(probe: FrameProbe, payload: string): str
       `p50=${round(stats.p50Ms, 2)}`,
       `p95=${round(stats.p95Ms, 2)}`,
       `ms=${round(stats.recordedMs, 0)}`,
-    ].join(";")
-    : "n=0";
-  return `\u001b]${FRAME_PROBE_OSC};frames;${body}\u0007`;
+    ]
+    : ["n=0"];
+  if (engine) parts.push(`engine=${engine}`);
+  return `\u001b]${FRAME_PROBE_OSC};frames;${parts.join(";")}\u0007`;
 }
