@@ -91,13 +91,15 @@
   let sessionAttribution = $derived(
     resolveCommitSession(selectedCommitSession, $terminalSessions, $currentRepoPath),
   );
-  /** What the session chip says, or null when this commit goes unattributed by default or by choice. */
+  /** What the session chip says, or null when there is no session to attribute the commit to. */
   let sessionChip = $derived(
     sessionAttribution.ambiguous
       ? "Pick agent session"
       : sessionAttribution.selectedSession
         ? sessionDisplayLabel(sessionAttribution.selectedSession)
-        : null,
+        : selectedCommitSession === "unattributed" && sessionAttribution.candidates.length > 0
+          ? "Unattributed"
+          : null,
   );
   let includeUnstaged = $state(false);
   let skipHooks = $state(false);
@@ -110,6 +112,10 @@
   let coAuthorsOpen = $state(false);
   let optionsOpen = $state(false);
   let optionsTrigger = $state<HTMLButtonElement | null>(null);
+  let sessionTrigger = $state<HTMLButtonElement | null>(null);
+  /** Two buttons open the options; the panel hangs from, and Escape returns to, the one pressed. */
+  let openedFromSession = $state(false);
+  let optionsAnchor = $derived((openedFromSession ? sessionTrigger : null) ?? optionsTrigger);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
   let aiError = $state<string | null>(null);
@@ -418,6 +424,11 @@
     }
   }
 
+  function toggleOptions(fromSession: boolean) {
+    if (!optionsOpen) openedFromSession = fromSession;
+    optionsOpen = !optionsOpen;
+  }
+
   /** The identity form unmounts under the focused control; the message box is where the next move is. */
   async function focusMessage() {
     await tick();
@@ -459,8 +470,6 @@
         $previewSummary.unreliableFiles > 0 ||
         $previewSummary.unavailableFiles > 0 ||
         $previewSummary.brokenCallerTotal > 0}
-      <!-- Green only when every file earned it: a capped or canceled preview is neither. -->
-      {@const clean = !caution && $previewSummary.claimCleanCount === $previewSummary.fileCount && !$previewSummary.outcomeReason}
       <!-- One line, like the blast radius under it: the finding and its
            caution stay on the row, the files behind it open on request. -->
       <details
@@ -472,7 +481,7 @@
           title={$previewSummary.headline}
           class="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-meta transition-colors hover:bg-surfaceHover/60"
         >
-          <span class="size-1.5 shrink-0 rounded-full {caution ? 'bg-warn' : clean ? 'bg-ok' : 'bg-accent/70'}" aria-hidden="true"></span>
+          <span class="size-1.5 shrink-0 rounded-full {caution ? 'bg-warn' : $previewSummary.claimClean ? 'bg-ok' : 'bg-accent/70'}" aria-hidden="true"></span>
           <span class="min-w-0 flex-1 truncate {caution ? 'text-warn' : 'text-textPrimary'}">{$previewSummary.headline}</span>
           {#if $previewStore.loading}
             <span class="shrink-0 text-micro text-textMuted" role="status">Checking…</span>
@@ -676,7 +685,7 @@
       <button
         bind:this={optionsTrigger}
         type="button"
-        onclick={() => { optionsOpen = !optionsOpen; }}
+        onclick={() => toggleOptions(false)}
         aria-expanded={optionsOpen}
         aria-haspopup="dialog"
         aria-controls={optionsOpen ? optionsId : undefined}
@@ -684,7 +693,7 @@
         title="Commit options: hooks, sign-off, signature and agent session"
         class="gp-icon-btn {optionsOpen ? 'text-accent' : ''}"
         data-size="sm"
-        data-commit-options-trigger
+        data-commit-options-trigger={optionsId}
         data-testid="commit-options-toggle"
       >
         <SlidersHorizontal size={13} />
@@ -694,7 +703,7 @@
   {#if optionsOpen}
     <CommitOptionsPopover
       id={optionsId}
-      anchor={optionsTrigger}
+      anchor={optionsAnchor}
       {skipHooks}
       {signOff}
       {signing}
@@ -860,16 +869,22 @@
       {/if}
       {#if sessionChip}
         <button
+          bind:this={sessionTrigger}
           type="button"
+          aria-expanded={optionsOpen}
+          aria-haspopup="dialog"
+          aria-controls={optionsOpen ? optionsId : undefined}
           class="gp-chip min-w-0 cursor-pointer"
           data-kind="label"
           data-tone={sessionAttribution.ambiguous ? "warn" : "neutral"}
           title={sessionAttribution.ambiguous
             ? "Multiple agent sessions are running in this checkout — pick one or leave unattributed"
-            : `Commits will be attributed to ${sessionChip}`}
-          data-commit-options-trigger
+            : sessionAttribution.selectedSession
+              ? `Commits will be attributed to ${sessionChip}`
+              : "Commits will be recorded without agent session attribution"}
+          data-commit-options-trigger={optionsId}
           data-testid="commit-session-chip"
-          onclick={() => { optionsOpen = !optionsOpen; }}
+          onclick={() => toggleOptions(true)}
         >
           <Bot size={11} class="shrink-0" aria-hidden="true" />
           <span class="min-w-0 truncate">{sessionChip}</span>
