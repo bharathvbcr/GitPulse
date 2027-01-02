@@ -11,8 +11,10 @@
 //! 3. Runs bounded pairwise quarantined `git merge-tree --write-tree` checks
 //!    reusing [`ObjectQuarantine::open_stream`] and [`MAX_MERGE_PAIRS`] with a
 //!    hard wall-clock budget.
-//! 4. Overlays local DevMap dependency edges (`code_graph.json` file imports,
-//!    with `repo_map.json` subsystem fallback) onto each PR's changed files to
+//! 4. Queries the live DevMap SQLite store and CSR sidecar read-only via
+//!    [`devmap_query::plan_merge_queue`] (falling back to static
+//!    `code_graph.json` file imports and non-cyclic `repo_map.json` subsystem
+//!    advisories when the live store or CSR sidecar is absent or unverified) to
 //!    produce a deterministic topological merge order, reporting dependency
 //!    cycles and unindexed files honestly as warnings.
 
@@ -20,7 +22,7 @@ use super::pr_coordinator::PrCoordinator;
 use super::{
     find_named_github_remote, gh_unavailable_reason, probe_gh_cli, run_gh, sanitize_gh_title,
 };
-use crate::devmap::repo_map::{load_repo_map, RepoMapDocument};
+use crate::devmap::repo_map::{load_repo_map, repo_map_path, RepoMapDocument};
 use crate::devmap::viz::code_graph_path;
 use crate::engine::git_cli::{git_captured, git_text, git_text_network};
 use crate::engine::git_writer::is_full_oid;
@@ -130,7 +132,7 @@ pub struct PrConflictPair {
 pub struct PrDependencyEdge {
     pub upstream_pr: u64,
     pub downstream_pr: u64,
-    /// `file_import` | `subsystem_neighbor`.
+    /// `symbol_call` | `file_import` | `subsystem_neighbor`.
     pub basis: String,
     /// Sample file-level or subsystem-level dependency descriptions.
     pub evidence: Vec<String>,
@@ -235,6 +237,7 @@ pub(crate) struct OrderCandidate {
     pub head_ref: String,
     pub base_ref: String,
     pub head_oid: String,
+    pub base_oid: Option<String>,
     pub url: String,
     pub is_draft: bool,
     pub changed_files: Vec<String>,
@@ -469,17 +472,27 @@ pub(crate) fn load_devmap_dep_graph(repo: &Path) -> DevmapDepGraph {
     }
 }
 
-/// Extracts directed PR dependency edges from DevMap.
+/// Extracts directed PR dependency edges from static DevMap JSON artifacts.
 ///
 /// If PR B modifies a file `f_b` that imports/depends on file `f_a` modified by
 /// PR A (and `f_a != f_b`), then PR A is upstream of PR B (`A -> B`), meaning
 /// PR A should land first.
+///
+/// When falling back to `repo_map.json`, symmetric `subsystem_neighbors` pairs
+/// are emitted as non-cyclic advisory warnings instead of bidirectional edges
+/// so cross-subsystem PR pairs do not trigger false cycles.
 pub(crate) fn extract_devmap_pr_edges(
     candidates: &[OrderCandidate],
     graph: &DevmapDepGraph,
-) -> (Vec<PrDependencyEdge>, HashMap<u64, usize>, Vec<String>) {
+) -> (
+    Vec<PrDependencyEdge>,
+    HashMap<u64, usize>,
+    Vec<String>,
+    Vec<String>,
+) {
     let mut unindexed_per_pr: HashMap<u64, usize> = HashMap::new();
     let mut all_unindexed: BTreeSet<String> = BTreeSet::new();
+    let mut advisory_warnings: Vec<String> = Vec::new();
     if !graph.available {
         for c in candidates {
             unindexed_per_pr.insert(c.number, c.changed_files.len());
@@ -491,6 +504,7 @@ pub(crate) fn extract_devmap_pr_edges(
             Vec::new(),
             unindexed_per_pr,
             all_unindexed.into_iter().collect(),
+            advisory_warnings,
         );
     }
 
@@ -554,18 +568,37 @@ pub(crate) fn extract_devmap_pr_edges(
                 area_to_prs.entry(area).or_default().push(c.number);
             }
         }
+        let mut symmetric_advisories: BTreeMap<(u64, u64), BTreeSet<(String, String)>> =
+            BTreeMap::new();
         for (area, downstream_prs) in &area_to_prs {
             if let Some(neighbors) = graph.subsystem_neighbors.get(area) {
                 for neighbor in neighbors {
+                    let is_symmetric = graph
+                        .subsystem_neighbors
+                        .get(neighbor)
+                        .is_some_and(|rev| rev.contains(area));
                     if let Some(upstream_prs) = area_to_prs.get(neighbor) {
                         for &up_pr in upstream_prs {
                             for &down_pr in downstream_prs {
                                 if up_pr != down_pr {
-                                    let entry = edge_map
-                                        .entry((up_pr, down_pr))
-                                        .or_insert(("subsystem_neighbor", BTreeSet::new()));
-                                    if entry.1.len() < 8 {
-                                        entry.1.insert(format!("{area} -> {neighbor}"));
+                                    if is_symmetric {
+                                        let pr_pair = (up_pr.min(down_pr), up_pr.max(down_pr));
+                                        let area_pair = if area <= neighbor {
+                                            (area.clone(), neighbor.clone())
+                                        } else {
+                                            (neighbor.clone(), area.clone())
+                                        };
+                                        symmetric_advisories
+                                            .entry(pr_pair)
+                                            .or_default()
+                                            .insert(area_pair);
+                                    } else {
+                                        let entry = edge_map
+                                            .entry((up_pr, down_pr))
+                                            .or_insert(("subsystem_neighbor", BTreeSet::new()));
+                                        if entry.1.len() < 8 {
+                                            entry.1.insert(format!("{area} -> {neighbor}"));
+                                        }
                                     }
                                 }
                             }
@@ -573,6 +606,17 @@ pub(crate) fn extract_devmap_pr_edges(
                     }
                 }
             }
+        }
+        for ((pr_a, pr_b), pairs) in symmetric_advisories {
+            let desc: Vec<String> = pairs
+                .into_iter()
+                .take(4)
+                .map(|(a, b)| format!("{a} <-> {b}"))
+                .collect();
+            advisory_warnings.push(format!(
+                "Advisory: PR #{pr_a} and PR #{pr_b} touch symmetric repo_map.json neighbor subsystems ({}); omitting bidirectional edge to avoid false cycles",
+                desc.join(", ")
+            ));
         }
     }
 
@@ -588,7 +632,380 @@ pub(crate) fn extract_devmap_pr_edges(
         )
         .collect();
 
-    (edges, unindexed_per_pr, all_unindexed.into_iter().collect())
+    (
+        edges,
+        unindexed_per_pr,
+        all_unindexed.into_iter().collect(),
+        advisory_warnings,
+    )
+}
+
+struct LiveDevmapExtraction {
+    dependencies: Vec<PrDependencyEdge>,
+    unindexed_per_pr: HashMap<u64, usize>,
+    unindexed_files: Vec<String>,
+    warnings: Vec<String>,
+}
+
+enum LiveDevmapOutcome {
+    Used(LiveDevmapExtraction),
+    Absent,
+    Degraded(String),
+}
+
+/// Returns `true` when `plan_merge_queue` verified the base commit and queried
+/// the live CSR sidecar for at least one target.
+///
+/// Waylode links `devmap-query` without the `parse` feature, so
+/// `plan_merge_queue` marks `verified = false` with an explicit `"without
+/// `parse` feature"` reason even after verifying the CSR graph and base SHA
+/// and computing symbol-level `conflict_matrix` / `advisory_links`. Any real
+/// verification failure (missing CSR, stale base SHA, dirty-node error) sets
+/// `csr_graph_available = false` or `targets_analyzed = 0`.
+fn is_live_merge_queue_plan_usable(report: &devmap_query::MergeQueuePlanReport) -> bool {
+    report.csr_graph_available
+        && report.targets_analyzed > 0
+        && report.index_state == devmap_query::model::IndexState::Ready
+        && (report.verified
+            || report
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("without `parse` feature")))
+}
+
+fn format_symbol_link_evidence(link: &devmap_query::SemanticSymbolLink) -> String {
+    format!(
+        "{} ({}) -> {} ({})",
+        link.caller_symbol, link.caller_file, link.callee_symbol, link.callee_file
+    )
+}
+
+fn collect_merge_queue_edges(
+    report: &devmap_query::MergeQueuePlanReport,
+    oid_to_prs: &HashMap<String, Vec<u64>>,
+    oid_to_files: &HashMap<String, HashSet<String>>,
+    edge_map: &mut BTreeMap<(u64, u64), (&'static str, BTreeSet<String>)>,
+) {
+    let mut insert_directed = |upstream_prs: &[u64],
+                               downstream_prs: &[u64],
+                               evidence_items: &[String],
+                               fallback: &str| {
+        for &up_pr in upstream_prs {
+            for &down_pr in downstream_prs {
+                if up_pr == down_pr {
+                    continue;
+                }
+                let entry = edge_map
+                    .entry((up_pr, down_pr))
+                    .or_insert(("symbol_call", BTreeSet::new()));
+                if evidence_items.is_empty() {
+                    if entry.1.len() < 8 {
+                        entry.1.insert(fallback.to_string());
+                    }
+                } else {
+                    for ev in evidence_items {
+                        if entry.1.len() >= 8 {
+                            break;
+                        }
+                        entry.1.insert(ev.clone());
+                    }
+                }
+            }
+        }
+    };
+
+    for edge in report
+        .conflict_matrix
+        .iter()
+        .chain(report.advisory_links.iter())
+    {
+        let Some(prs_a) = oid_to_prs.get(&edge.target_a) else {
+            continue;
+        };
+        let Some(prs_b) = oid_to_prs.get(&edge.target_b) else {
+            continue;
+        };
+        let all_evidence: Vec<String> = edge
+            .caller_callee_edges
+            .iter()
+            .map(format_symbol_link_evidence)
+            .collect();
+
+        match edge.dependency_direction.as_deref() {
+            Some("a_calls_b") => {
+                // target_a calls target_b => callee (b) lands before caller (a).
+                let fallback =
+                    format!("{} -> {} ({})", edge.target_a, edge.target_b, edge.relation);
+                insert_directed(prs_b, prs_a, &all_evidence, &fallback);
+            }
+            Some("b_calls_a") => {
+                // target_b calls target_a => callee (a) lands before caller (b).
+                let fallback =
+                    format!("{} -> {} ({})", edge.target_b, edge.target_a, edge.relation);
+                insert_directed(prs_a, prs_b, &all_evidence, &fallback);
+            }
+            Some("bidirectional") => {
+                let files_a = oid_to_files.get(&edge.target_a);
+                let files_b = oid_to_files.get(&edge.target_b);
+                let a_to_b: Vec<String> = edge
+                    .caller_callee_edges
+                    .iter()
+                    .filter(|link| {
+                        files_a
+                            .is_some_and(|fa| fa.contains(&normalize_graph_path(&link.caller_file)))
+                            && files_b.is_some_and(|fb| {
+                                fb.contains(&normalize_graph_path(&link.callee_file))
+                            })
+                    })
+                    .map(format_symbol_link_evidence)
+                    .collect();
+                let b_to_a: Vec<String> = edge
+                    .caller_callee_edges
+                    .iter()
+                    .filter(|link| {
+                        files_b
+                            .is_some_and(|fb| fb.contains(&normalize_graph_path(&link.caller_file)))
+                            && files_a.is_some_and(|fa| {
+                                fa.contains(&normalize_graph_path(&link.callee_file))
+                            })
+                    })
+                    .map(format_symbol_link_evidence)
+                    .collect();
+                let ev_ab = if a_to_b.is_empty() {
+                    &all_evidence
+                } else {
+                    &a_to_b
+                };
+                let ev_ba = if b_to_a.is_empty() {
+                    &all_evidence
+                } else {
+                    &b_to_a
+                };
+                let fb_ab = format!("{} -> {} ({})", edge.target_a, edge.target_b, edge.relation);
+                let fb_ba = format!("{} -> {} ({})", edge.target_b, edge.target_a, edge.relation);
+                insert_directed(prs_b, prs_a, ev_ab, &fb_ab);
+                insert_directed(prs_a, prs_b, ev_ba, &fb_ba);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Queries the live DevMap SQLite store and CSR sidecar read-only via
+/// `devmap_query::plan_merge_queue`, grouping resolved PR candidates by
+/// `base_oid` and dropping the store immediately before returning.
+fn try_extract_live_devmap_pr_edges(
+    repo: &Path,
+    candidates: &[OrderCandidate],
+    pr_cap: usize,
+    deadline: Instant,
+) -> LiveDevmapOutcome {
+    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
+    if !db_path.is_file() {
+        return LiveDevmapOutcome::Absent;
+    }
+
+    let csr_path = devmap_store::Store::csr_sidecar_path(&db_path);
+    if !csr_path.is_file() {
+        return LiveDevmapOutcome::Degraded(
+            "Live DevMap CSR sidecar not found; falling back to static DevMap artifacts".into(),
+        );
+    }
+
+    let store = match devmap_store::Store::open_read_only(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return LiveDevmapOutcome::Degraded(format!(
+                "Could not open live DevMap store read-only ({err}); falling back to static DevMap artifacts"
+            ));
+        }
+    };
+
+    match store.open_latest_csr_sidecar() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            drop(store);
+            return LiveDevmapOutcome::Degraded(
+                "Live DevMap CSR sidecar is unavailable or unverified; falling back to static DevMap artifacts"
+                    .into(),
+            );
+        }
+        Err(err) => {
+            drop(store);
+            return LiveDevmapOutcome::Degraded(format!(
+                "Live DevMap CSR sidecar could not be opened ({err}); falling back to static DevMap artifacts"
+            ));
+        }
+    }
+
+    // Group resolved candidates by base_oid deterministically.
+    let mut base_ref_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut groups: BTreeMap<String, Vec<&OrderCandidate>> = BTreeMap::new();
+    for c in candidates {
+        if !is_full_oid(&c.head_oid) {
+            continue;
+        }
+        let resolved_base = if let Some(ref oid) = c.base_oid {
+            if is_full_oid(oid) {
+                Some(oid.clone())
+            } else {
+                None
+            }
+        } else {
+            base_ref_cache
+                .entry(c.base_ref.clone())
+                .or_insert_with(|| resolve_base_oid_for_order(repo, &c.base_ref, "origin"))
+                .clone()
+        };
+        if let Some(base_oid) = resolved_base {
+            groups.entry(base_oid).or_default().push(c);
+        }
+    }
+
+    let mut edge_map: BTreeMap<(u64, u64), (&'static str, BTreeSet<String>)> = BTreeMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut any_verified_group = groups.is_empty();
+    let mut first_degraded_reason: Option<String> = None;
+
+    for (base_oid, mut group) in groups {
+        group.sort_by_key(|c| c.number);
+        let mut targets: Vec<String> = Vec::new();
+        let mut oid_to_prs: HashMap<String, Vec<u64>> = HashMap::new();
+        let mut oid_to_files: HashMap<String, HashSet<String>> = HashMap::new();
+
+        for c in &group {
+            let entry = oid_to_prs.entry(c.head_oid.clone()).or_default();
+            if entry.is_empty() {
+                targets.push(c.head_oid.clone());
+            }
+            entry.push(c.number);
+            let files_entry = oid_to_files.entry(c.head_oid.clone()).or_default();
+            for f in &c.changed_files {
+                files_entry.insert(normalize_graph_path(f));
+            }
+        }
+
+        if targets.len() < 2 {
+            let store_head = store.latest_generation_head_sha().ok().flatten();
+            if store_head.as_deref() == Some(base_oid.as_str()) {
+                any_verified_group = true;
+            } else if first_degraded_reason.is_none() {
+                first_degraded_reason = Some(format!(
+                    "Live DevMap store HEAD ({}) does not match PR base commit ({}); falling back to static DevMap artifacts",
+                    store_head.as_deref().unwrap_or("none"),
+                    &base_oid[..base_oid.len().min(12)]
+                ));
+            }
+            continue;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if first_degraded_reason.is_none() {
+                first_degraded_reason = Some(
+                    "Live DevMap merge-queue planning wall-clock budget exceeded; falling back to static DevMap artifacts"
+                        .into(),
+                );
+            }
+            break;
+        }
+        let budget_ms = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS);
+
+        let opts = devmap_query::MergeQueuePlanOptions {
+            base_ref: Some(base_oid.clone()),
+            max_targets: pr_cap.max(1),
+            budget_ms,
+            include_merge_tree: false,
+            ..Default::default()
+        };
+
+        match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
+            Ok(report) if is_live_merge_queue_plan_usable(&report) => {
+                any_verified_group = true;
+                if report.truncated {
+                    warnings.push(format!(
+                        "Live DevMap merge-queue plan truncated ({} of {} targets analyzed for base {})",
+                        report.targets_analyzed,
+                        report.targets_requested,
+                        &base_oid[..base_oid.len().min(12)]
+                    ));
+                }
+                collect_merge_queue_edges(&report, &oid_to_prs, &oid_to_files, &mut edge_map);
+            }
+            Ok(report) => {
+                let reason = report
+                    .degraded_reason
+                    .unwrap_or_else(|| "Live DevMap merge-queue plan could not be verified".into());
+                if first_degraded_reason.is_none() {
+                    first_degraded_reason = Some(format!(
+                        "Live DevMap merge-queue plan degraded ({reason}); falling back to static DevMap artifacts"
+                    ));
+                }
+            }
+            Err(err) => {
+                if first_degraded_reason.is_none() {
+                    first_degraded_reason = Some(format!(
+                        "Live DevMap merge-queue plan failed ({err}); falling back to static DevMap artifacts"
+                    ));
+                }
+            }
+        }
+    }
+
+    if !any_verified_group {
+        drop(store);
+        return LiveDevmapOutcome::Degraded(first_degraded_reason.unwrap_or_else(|| {
+            "Live DevMap store could not verify PR base commits; falling back to static DevMap artifacts"
+                .into()
+        }));
+    }
+
+    if let Some(reason) = first_degraded_reason {
+        warnings.push(reason);
+    }
+
+    // Check changed-file indexing coverage against the live store before dropping it.
+    let mut indexed_cache: HashMap<String, bool> = HashMap::new();
+    let mut unindexed_per_pr: HashMap<u64, usize> = HashMap::new();
+    let mut all_unindexed: BTreeSet<String> = BTreeSet::new();
+    for c in candidates {
+        let mut unindexed = 0usize;
+        for f in &c.changed_files {
+            let norm = normalize_graph_path(f);
+            let is_indexed = *indexed_cache
+                .entry(norm.clone())
+                .or_insert_with(|| store.latest_path_is_indexed(&norm).unwrap_or(false));
+            if !is_indexed {
+                unindexed += 1;
+                all_unindexed.insert(norm);
+            }
+        }
+        unindexed_per_pr.insert(c.number, unindexed);
+    }
+
+    // Drop the read-only store immediately after querying.
+    drop(store);
+
+    let dependencies = edge_map
+        .into_iter()
+        .map(
+            |((upstream_pr, downstream_pr), (basis, evidence))| PrDependencyEdge {
+                upstream_pr,
+                downstream_pr,
+                basis: basis.to_string(),
+                evidence: evidence.into_iter().collect(),
+            },
+        )
+        .collect();
+
+    LiveDevmapOutcome::Used(LiveDevmapExtraction {
+        dependencies,
+        unindexed_per_pr,
+        unindexed_files: all_unindexed.into_iter().collect(),
+        warnings,
+    })
 }
 
 /// Deterministic topological ordering via Kahn's algorithm with min-heap
@@ -908,13 +1325,96 @@ fn file_artifact_fingerprint(path: &Path) -> String {
     format!("{mtime}:{len}")
 }
 
-/// Computes a deterministic fingerprint of the repository's DevMap artifacts
-/// (`code_graph.json` and `repo_map.json`) so `PrCoordinator` invalidates
+fn file_metadata_fingerprint(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return "missing".to_string();
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{mtime}:{}", meta.len())
+}
+
+fn live_devmap_generation_fingerprint(db_path: &Path) -> String {
+    if !db_path.is_file() {
+        return "missing".to_string();
+    }
+    match devmap_store::Store::open_read_only_probe(db_path, devmap_store::ReaderMemory::CURRENT) {
+        Ok(store) => {
+            let gen_part = match store.latest_generation_identity() {
+                Ok(Some((id, created_at))) => format!("{id}:{created_at:.6}"),
+                Ok(None) => "empty".to_string(),
+                Err(_) => "err".to_string(),
+            };
+            let head_part = store
+                .latest_generation_head_sha()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            drop(store);
+            format!("{gen_part}:{head_part}")
+        }
+        Err(_) => "unreadable".to_string(),
+    }
+}
+
+/// Fingerprints a SQLite `-wal` sidecar by its uncheckpointed frame payload.
+///
+/// Opening a WAL-mode database read-only may materialize an empty (0-byte)
+/// `-wal` sidecar without any new writes; treating absent and 0-byte `-wal`
+/// files identically as `"empty"` prevents read-only queries from perturbing
+/// the cache key while still invalidating immediately on any non-empty WAL
+/// write.
+fn wal_artifact_fingerprint(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return "empty".to_string();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return "empty".to_string();
+    }
+    if len <= MAX_DEVMAP_FINGERPRINT_HASH_BYTES {
+        if let Ok(bytes) = std::fs::read(path) {
+            let digest = Sha256::digest(&bytes);
+            return format!("{len}:{digest:x}");
+        }
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{mtime}:{len}")
+}
+
+/// Computes a deterministic fingerprint of the repository's DevMap state — live
+/// SQLite database generation, WAL state, CSR sidecar, and legacy JSON exports
+/// (`code_graph.json` and `repo_map.json`) — so `PrCoordinator` invalidates
 /// cached order snapshots immediately whenever DevMap changes.
 pub(crate) fn devmap_artifact_fingerprint(repo: &Path) -> String {
+    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
+    let db_sig = file_metadata_fingerprint(&db_path);
+    let gen_sig = live_devmap_generation_fingerprint(&db_path);
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_sig = wal_artifact_fingerprint(Path::new(&wal_os));
+    let csr_sig = file_artifact_fingerprint(&devmap_store::Store::csr_sidecar_path(&db_path));
     let cg_sig = file_artifact_fingerprint(&code_graph_path(repo));
-    let rm_sig = file_artifact_fingerprint(&repo.join(".devcouncil/repo_map.json"));
-    format!("cg={cg_sig}|rm={rm_sig}")
+    let resolved_rm = repo_map_path(repo);
+    let rm_sig = file_artifact_fingerprint(&resolved_rm);
+    let legacy_rm = repo.join(".devcouncil/repo_map.json");
+    let legacy_rm_sig = if legacy_rm != resolved_rm {
+        file_artifact_fingerprint(&legacy_rm)
+    } else {
+        String::new()
+    };
+    format!(
+        "db={db_sig}|gen={gen_sig}|wal={wal_sig}|csr={csr_sig}|cg={cg_sig}|rm={rm_sig}|lrm={legacy_rm_sig}"
+    )
 }
 
 /// Builds a deterministic cache key for a repo-level [`PrOrderReport`] snapshot
@@ -1034,6 +1534,9 @@ pub(crate) fn compute_pr_order_report_with_coordinator(
         ));
     }
 
+    let started = Instant::now();
+    let overall_deadline = started.checked_add(budget).unwrap_or(started);
+
     let (conflicts, pairs_total, pairs_checked, pairs_truncated, budget_exceeded, merge_warning) =
         run_pairwise_pr_merges_cached(repo, &candidates, max_pairs, budget, coordinator);
     if let Some(w) = merge_warning {
@@ -1045,14 +1548,32 @@ pub(crate) fn compute_pr_order_report_with_coordinator(
         ));
     }
 
-    let devmap_graph = load_devmap_dep_graph(repo);
-    let devmap_available = devmap_graph.available;
-    if let Some(ref w) = devmap_graph.warning {
-        warnings.push(w.clone());
-    }
-
-    let (dependencies, unindexed_per_pr, unindexed_files) =
-        extract_devmap_pr_edges(&candidates, &devmap_graph);
+    let (devmap_available, dependencies, unindexed_per_pr, unindexed_files) =
+        match try_extract_live_devmap_pr_edges(repo, &candidates, pr_cap, overall_deadline) {
+            LiveDevmapOutcome::Used(live) => {
+                warnings.extend(live.warnings);
+                (
+                    true,
+                    live.dependencies,
+                    live.unindexed_per_pr,
+                    live.unindexed_files,
+                )
+            }
+            outcome @ (LiveDevmapOutcome::Absent | LiveDevmapOutcome::Degraded(_)) => {
+                if let LiveDevmapOutcome::Degraded(reason) = outcome {
+                    warnings.push(reason);
+                }
+                let devmap_graph = load_devmap_dep_graph(repo);
+                let available = devmap_graph.available;
+                if let Some(ref w) = devmap_graph.warning {
+                    warnings.push(w.clone());
+                }
+                let (deps, unindexed_map, unindexed_list, advisory_warnings) =
+                    extract_devmap_pr_edges(&candidates, &devmap_graph);
+                warnings.extend(advisory_warnings);
+                (available, deps, unindexed_map, unindexed_list)
+            }
+        };
     if devmap_available && !unindexed_files.is_empty() {
         warnings.push(format!(
             "{} changed file(s) are not indexed in DevMap; dependency edges may be incomplete",
@@ -1243,6 +1764,7 @@ where
             head_ref: pr.head_ref,
             base_ref: pr.base_ref,
             head_oid,
+            base_oid: base_oid.map(str::to_string),
             url: pr.url,
             is_draft: pr.is_draft,
             changed_files,
@@ -1585,6 +2107,7 @@ mod tests {
                 head_ref: "pr-10".into(),
                 base_ref: base_branch.clone(),
                 head_oid: oid_10,
+                base_oid: None,
                 url: String::new(),
                 is_draft: false,
                 changed_files: vec!["src/app.rs".into()],
@@ -1596,6 +2119,7 @@ mod tests {
                 head_ref: "pr-20".into(),
                 base_ref: base_branch.clone(),
                 head_oid: oid_20,
+                base_oid: None,
                 url: String::new(),
                 is_draft: false,
                 changed_files: vec!["src/core.rs".into()],
@@ -1607,6 +2131,7 @@ mod tests {
                 head_ref: "pr-30".into(),
                 base_ref: base_branch.clone(),
                 head_oid: oid_30,
+                base_oid: None,
                 url: String::new(),
                 is_draft: false,
                 changed_files: vec!["src/app.rs".into(), "src/unindexed.rs".into()],
@@ -1697,6 +2222,7 @@ mod tests {
                 head_ref: format!("pr-{n}"),
                 base_ref: base_branch.clone(),
                 head_oid: oid,
+                base_oid: None,
                 url: String::new(),
                 is_draft: false,
                 changed_files: vec![format!("f{n}.txt")],
@@ -2007,6 +2533,486 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("exceeded cap (2)") && w.contains("truncated")),
             "expected explicit truncation warning naming cap (2), got: {:?}",
+            report.warnings
+        );
+    }
+
+    /// Seeds a minimal live DevMap SQLite store + CSR sidecar (without any
+    /// `code_graph.json` or `repo_map.json`) where `src/caller.rs::call_core`
+    /// calls `src/callee.rs::core_helper`.
+    fn seed_live_devmap_store_and_csr(root: &Path) -> String {
+        let canon = root.canonicalize().unwrap();
+        let head_sha = git_text(&canon, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let scanned = devmap_extract::scan_tree(&canon).unwrap();
+        let hashes: BTreeMap<String, u64> = scanned
+            .file_hashes()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        let db = crate::codeintel::devmap_db_path(&canon.to_string_lossy());
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db).unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        drop(store);
+
+        let root_str = canon.to_string_lossy().into_owned();
+        let caller_len = fs::read_to_string(canon.join("src/caller.rs"))
+            .unwrap()
+            .len() as i64;
+        let callee_len = fs::read_to_string(canon.join("src/callee.rs"))
+            .unwrap()
+            .len() as i64;
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 1.0, ?1, ?2, ?3)",
+            (
+                &head_sha,
+                r#"{"total_files":2,"total_symbols":2,"total_edges":1,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                &root_str,
+            ),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+
+        let entries = [
+            ("src/caller.rs", "call_core", caller_len),
+            ("src/callee.rs", "core_helper", callee_len),
+        ];
+        for (idx, (path, sym, span_end)) in entries.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            let raw_hash = *hashes.get(*path).expect("scanned hash");
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
+                .unwrap();
+            let extraction_json = json!({
+                "file_path": *path,
+                "language": "rust",
+                "content_hash": raw_hash,
+                "parse_outcome": "Clean",
+                "symbols": [{
+                    "name": *sym,
+                    "qualified_name": format!("{path}::{sym}"),
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": *span_end as usize },
+                    "is_exported": true
+                }],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+                (
+                    id,
+                    raw_hash as i64,
+                    &engine_json,
+                    &extraction_json,
+                    &grammar_ver,
+                    &analyzer_ver,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            let qname = format!("{path}::{sym}");
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, *sym, &qname, *span_end),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (id << 24, *sym, &qname, *path),
+            )
+            .unwrap();
+        }
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id,
+                source_symbol, target_symbol, edge_kind, confidence,
+                valid_from, valid_to)
+             VALUES
+               (0, 1, 2, 'call_core', 'core_helper', 'Calls', 0.95, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = devmap_store::Store::open(&db).unwrap();
+        let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+        let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+        edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+        drop(store);
+        head_sha
+    }
+
+    #[test]
+    fn live_devmap_store_orders_callee_before_caller_without_json_artifacts() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(
+            root,
+            "src/callee.rs",
+            "pub fn core_helper() -> i32 { 1 }\n",
+            "base callee",
+        );
+        make_commit(
+            root,
+            "src/caller.rs",
+            "pub fn call_core() -> i32 { crate::callee::core_helper() }\n",
+            "base caller",
+        );
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let _base_sha = seed_live_devmap_store_and_csr(root);
+
+        assert!(!code_graph_path(root).exists());
+        assert!(!crate::devmap::repo_map_path(root).exists());
+
+        // PR #10 modifies caller (downstream).
+        git_in(root, &["checkout", "-b", "pr-10", &base_branch]);
+        let oid_10 = make_commit(
+            root,
+            "src/caller.rs",
+            "pub fn call_core() -> i32 { crate::callee::core_helper() + 10 }\n",
+            "pr10 caller",
+        );
+
+        // PR #20 modifies callee (upstream).
+        git_in(root, &["checkout", "-b", "pr-20", &base_branch]);
+        let oid_20 = make_commit(
+            root,
+            "src/callee.rs",
+            "pub fn core_helper() -> i64 { 42 }\n",
+            "pr20 callee",
+        );
+        git_in(root, &["checkout", &base_branch]);
+
+        let candidates = vec![
+            OrderCandidate {
+                number: 10,
+                title: "Caller PR".into(),
+                head_ref: "pr-10".into(),
+                base_ref: base_branch.clone(),
+                head_oid: oid_10,
+                base_oid: None,
+                url: String::new(),
+                is_draft: false,
+                changed_files: vec!["src/caller.rs".into()],
+                fetch_error: None,
+            },
+            OrderCandidate {
+                number: 20,
+                title: "Callee PR".into(),
+                head_ref: "pr-20".into(),
+                base_ref: base_branch,
+                head_oid: oid_20,
+                base_oid: None,
+                url: String::new(),
+                is_draft: false,
+                changed_files: vec!["src/callee.rs".into()],
+                fetch_error: None,
+            },
+        ];
+
+        let report = compute_pr_order_report(
+            root,
+            candidates,
+            2,
+            false,
+            MAX_MERGE_PAIRS,
+            ORDER_TOTAL_BUDGET,
+        );
+
+        assert!(report.ok, "report should succeed: {:?}", report.warnings);
+        assert!(
+            report.devmap_available,
+            "live DevMap store + CSR should be detected without JSON exports; warnings={:?}",
+            report.warnings
+        );
+        assert!(
+            report.cycles.is_empty(),
+            "unexpected cycles: {:?}",
+            report.cycles
+        );
+
+        let ordered_nums: Vec<u64> = report.order.iter().map(|e| e.number).collect();
+        assert_eq!(
+            ordered_nums,
+            vec![20, 10],
+            "callee PR #20 must rank before caller PR #10 via live DevMap CSR; deps={:?}",
+            report.dependencies
+        );
+        assert!(
+            report.dependencies.iter().any(|e| {
+                e.upstream_pr == 20
+                    && e.downstream_pr == 10
+                    && e.basis == "symbol_call"
+                    && !e.evidence.is_empty()
+            }),
+            "expected symbol_call edge 20 -> 10 with symbol evidence, got: {:?}",
+            report.dependencies
+        );
+    }
+
+    #[test]
+    fn order_cache_invalidates_when_live_devmap_store_generation_advances() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(
+            root,
+            "src/callee.rs",
+            "pub fn core_helper() -> i32 { 1 }\n",
+            "base callee",
+        );
+        make_commit(
+            root,
+            "src/caller.rs",
+            "pub fn call_core() -> i32 { crate::callee::core_helper() }\n",
+            "base caller",
+        );
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let base_sha = seed_live_devmap_store_and_csr(root);
+
+        git_in(root, &["checkout", "-b", "feat/caller", &base_branch]);
+        let oid_10 = make_commit(
+            root,
+            "src/caller.rs",
+            "pub fn call_core() -> i32 { crate::callee::core_helper() + 1 }\n",
+            "pr10",
+        );
+        git_in(root, &["checkout", "-b", "feat/callee", &base_branch]);
+        let oid_20 = make_commit(
+            root,
+            "src/callee.rs",
+            "pub fn core_helper() -> i32 { 2 }\n",
+            "pr20",
+        );
+        git_in(root, &["checkout", &base_branch]);
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let coord = PrCoordinator::with_cache_dir(
+            root.to_path_buf(),
+            cache_dir.path().to_path_buf(),
+            10 * 1024 * 1024,
+        );
+
+        let prs = vec![
+            GhOrderPr {
+                number: 10,
+                title: "Caller".into(),
+                head_ref_name: "feat/caller".into(),
+                base_ref_name: base_branch.clone(),
+                head_ref_oid: oid_10,
+                is_draft: false,
+                url: "https://github.com/o/r/pull/10".into(),
+            },
+            GhOrderPr {
+                number: 20,
+                title: "Callee".into(),
+                head_ref_name: "feat/callee".into(),
+                base_ref_name: base_branch,
+                head_ref_oid: oid_20,
+                is_draft: false,
+                url: "https://github.com/o/r/pull/20".into(),
+            },
+        ];
+
+        let r1 = order_prs_with_coordinator(
+            root,
+            "origin",
+            prs.clone(),
+            2,
+            false,
+            &coord,
+            |_staging, _rname, _num| Err("unexpected network fetch".into()),
+        );
+        assert!(!r1.from_cache);
+
+        let r2 = order_prs_with_coordinator(
+            root,
+            "origin",
+            prs.clone(),
+            2,
+            false,
+            &coord,
+            |_staging, _rname, _num| Err("unexpected network fetch".into()),
+        );
+        assert!(r2.from_cache, "second call must serve from cache");
+
+        // Advance the live DevMap store to generation 2 without touching any JSON exports.
+        let canon = root.canonicalize().unwrap();
+        let db = crate::codeintel::devmap_db_path(&canon.to_string_lossy());
+        let root_str = canon.to_string_lossy().into_owned();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (2, 2.0, ?1, ?2, ?3)",
+            (
+                &base_sha,
+                r#"{"total_files":2,"total_symbols":2,"total_edges":1,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                &root_str,
+            ),
+        )
+        .unwrap();
+        drop(conn);
+        let store = devmap_store::Store::open(&db).unwrap();
+        let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+        let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+        edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+        drop(store);
+
+        let r3 = order_prs_with_coordinator(
+            root,
+            "origin",
+            prs,
+            2,
+            false,
+            &coord,
+            |_staging, _rname, _num| Err("unexpected network fetch".into()),
+        );
+        assert!(
+            !r3.from_cache,
+            "advancing live DevMap store generation must invalidate cached PrOrderReport"
+        );
+    }
+
+    #[test]
+    fn repo_map_symmetric_subsystem_neighbors_produce_advisory_warning_without_cycles() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "api/handler.rs", "pub fn handle() {}\n", "base api");
+        make_commit(root, "core/engine.rs", "pub fn run() {}\n", "base core");
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        git_in(root, &["checkout", "-b", "pr-10", &base_branch]);
+        let oid_10 = make_commit(
+            root,
+            "api/handler.rs",
+            "pub fn handle() { /* 10 */ }\n",
+            "pr10",
+        );
+
+        git_in(root, &["checkout", "-b", "pr-20", &base_branch]);
+        let oid_20 = make_commit(
+            root,
+            "core/engine.rs",
+            "pub fn run() { /* 20 */ }\n",
+            "pr20",
+        );
+        git_in(root, &["checkout", &base_branch]);
+
+        // Write ONLY repo_map.json with symmetric neighbors (api <-> core).
+        let rm_path = crate::devmap::repo_map_path(root);
+        fs::create_dir_all(rm_path.parent().unwrap()).unwrap();
+        fs::write(
+            &rm_path,
+            serde_json::to_string(&json!({
+                "subsystems": [
+                    {
+                        "area": "api",
+                        "entry_points": ["api/handler.rs"],
+                        "neighbors": ["core"]
+                    },
+                    {
+                        "area": "core",
+                        "entry_points": ["core/engine.rs"],
+                        "neighbors": ["api"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let candidates = vec![
+            OrderCandidate {
+                number: 10,
+                title: "API change".into(),
+                head_ref: "pr-10".into(),
+                base_ref: base_branch.clone(),
+                head_oid: oid_10,
+                base_oid: None,
+                url: String::new(),
+                is_draft: false,
+                changed_files: vec!["api/handler.rs".into()],
+                fetch_error: None,
+            },
+            OrderCandidate {
+                number: 20,
+                title: "Core change".into(),
+                head_ref: "pr-20".into(),
+                base_ref: base_branch,
+                head_oid: oid_20,
+                base_oid: None,
+                url: String::new(),
+                is_draft: false,
+                changed_files: vec!["core/engine.rs".into()],
+                fetch_error: None,
+            },
+        ];
+
+        let report = compute_pr_order_report(
+            root,
+            candidates,
+            2,
+            false,
+            MAX_MERGE_PAIRS,
+            ORDER_TOTAL_BUDGET,
+        );
+
+        assert!(report.ok);
+        assert!(report.devmap_available);
+        assert!(
+            report.cycles.is_empty(),
+            "symmetric repo_map.json neighbors must not produce false dependency cycles: {:?}",
+            report.cycles
+        );
+        let ordered_nums: Vec<u64> = report.order.iter().map(|e| e.number).collect();
+        assert_eq!(ordered_nums, vec![10, 20]);
+        assert!(
+            report.order.iter().all(|e| !e.in_cycle),
+            "no PR should be marked in_cycle for symmetric repo_map.json neighbors"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("symmetric") && w.contains("repo_map")),
+            "expected advisory warning about symmetric repo_map neighbors, got: {:?}",
             report.warnings
         );
     }
