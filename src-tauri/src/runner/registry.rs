@@ -22,7 +22,7 @@
 use super::bundle::is_hex_oid;
 use super::provision::BudgetCapConfig;
 pub use super::provision::RunnerTransport;
-use super::ssh::{is_recorded_path, is_remote_text};
+use super::ssh::{is_local_ssh_path, is_remote_text};
 use super::types::RunnerProbe;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -462,7 +462,7 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
                     &runner.ssh.known_hosts_file,
                 ) {
                     (None, Some(config), Some(known))
-                        if is_recorded_path(config) && is_recorded_path(known) => {}
+                        if is_local_ssh_path(config) && is_local_ssh_path(known) => {}
                     _ => {
                         return Err(unusable(
                             "a remote container runner has no GitPulse-owned ssh pin",
@@ -550,9 +550,9 @@ fn validate_session(session: &Session) -> Result<(), Unusable> {
 fn validate_ssh(ssh: &SshRef) -> Result<(), Unusable> {
     match (&ssh.config, &ssh.config_file, &ssh.known_hosts_file) {
         (Some(config), None, None) if config == "user" => Ok(()),
-        (Some(config), None, Some(known)) if config == "user" && is_recorded_path(known) => Ok(()),
+        (Some(config), None, Some(known)) if config == "user" && is_local_ssh_path(known) => Ok(()),
         (None, Some(config), Some(known))
-            if is_recorded_path(config) && is_recorded_path(known) =>
+            if is_local_ssh_path(config) && is_local_ssh_path(known) =>
         {
             Ok(())
         }

@@ -618,6 +618,7 @@ mod tests {
             serde_json::json!({"kind": "reply", "id": 1, "ok": {"protocol": 9, "build": "b", "pid": 4, "sessions": 2}})
         );
         // The app matches a retiring host's refusal by value (client.rs), so the text is wire.
+        #[cfg(unix)]
         assert_eq!(
             crate::terminal::host::server::RETIRING,
             "This terminal host is retiring."
@@ -673,6 +674,7 @@ mod tests {
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
         assert_eq!(PROTOCOL, 6);
+        #[cfg(unix)]
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)

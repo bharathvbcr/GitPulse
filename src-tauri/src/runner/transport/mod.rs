@@ -214,6 +214,49 @@ pub fn is_recorded_path(text: &str) -> bool {
         })
 }
 
+/// Whether `text` is a validated local SSH path (e.g., `known_hosts`,
+/// `ssh_config`, or identity file) safe to pass to the local OpenSSH client
+/// across Unix and Windows.
+///
+/// Accepts every [`is_recorded_path`] (POSIX paths and forward-slash Windows
+/// paths such as `C:/Users/...`) plus validated Windows drive-letter local
+/// paths (`C:\Users\...`), while rejecting UNC shares (`\\server\share`),
+/// verbatim/device prefixes (`\\?\...`, `\\.\...`), double backslashes (`\\`),
+/// trailing backslashes (which could escape a closing quote), quotes, control
+/// characters, and paths over 4096 bytes.
+pub fn is_local_ssh_path(text: &str) -> bool {
+    if is_recorded_path(text) {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 || bytes.len() > 4096 {
+        return false;
+    }
+    // Backslashes are only accepted in an explicit Windows drive-letter local
+    // path (`<drive>:\<rest>`), never in UNC, verbatim, device, or Unix paths.
+    if !(bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\') {
+        return false;
+    }
+    if text.ends_with('\\') || text.contains(r"\\") {
+        return false;
+    }
+    bytes.iter().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b' ' | b'.' | b'_' | b'/' | b'\\' | b'@' | b'+' | b':' | b'=' | b',' | b'-'
+            )
+    })
+}
+
+/// Normalizes a validated local SSH path for OpenSSH options and Git's
+/// `core.sshCommand` by replacing Windows backslash separators with `/`.
+/// Both Win32-OpenSSH (`ssh.exe`) and Git for Windows' POSIX `sh` accept
+/// forward-slash drive paths (`C:/Users/...`) without backslash-escape hazards.
+pub fn normalize_ssh_path(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
 /// Whether `text` can be one word on one remote command line: not empty, at
 /// most 4096 bytes, and no NUL, LF or CR. Everything else (spaces, quotes,
 /// `$`, backticks, parentheses, non-ASCII) is data that [`sh_quote_posix`]
@@ -307,14 +350,15 @@ pub fn format_known_hosts_option(known_hosts: &Path) -> Result<String, RunnerRef
         || path_str
             .chars()
             .any(|c| matches!(c, '"' | '\'' | '\n' | '\r' | '\0') || c.is_control())
-        || !is_recorded_path(path_str)
+        || !is_local_ssh_path(path_str)
     {
         return Err(RunnerRefusal::new(
             Code::InvalidConfig,
             "Pinned known_hosts path contains characters Waylode will not pass to ssh.",
         ));
     }
-    Ok(format!("UserKnownHostsFile=\"{path_str}\""))
+    let normalized = normalize_ssh_path(path_str);
+    Ok(format!("UserKnownHostsFile=\"{normalized}\""))
 }
 
 /// Builds the common hardened OpenSSH option prefix shared across runner and
@@ -923,5 +967,39 @@ mod tests {
             assert!(!is_recorded_path(bad), "{bad:?}");
             assert!(!crate::runner::ssh::is_recorded_path(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn windows_local_ssh_paths_are_validated_and_normalized() {
+        for good in [
+            r"C:\Users\a\AppData\Roaming\waylode\runner-known-hosts\r-1.known_hosts",
+            r"C:\Users\Alice Smith\.ssh\known_hosts",
+            "C:/Users/a/known_hosts",
+            "/home/a/.config/waylode/runner-known-hosts/r-1.known_hosts",
+        ] {
+            assert!(is_local_ssh_path(good), "expected valid: {good:?}");
+        }
+        for bad in [
+            "",
+            r"\\?\C:\Users\a\AppData\Roaming\waylode\runners.json",
+            r"\\.\pipe\openssh-ssh-agent",
+            r"\\server\share\known_hosts",
+            r"C:\Users\a\",
+            r"C:\Users\\a\known_hosts",
+            r"/tmp/mixed\separator",
+            "\\",
+            "C:\\Users\\a\\bad\"quote",
+            "C:\\Users\\a\\bad\nline",
+        ] {
+            assert!(!is_local_ssh_path(bad), "expected invalid: {bad:?}");
+        }
+        assert_eq!(
+            format_known_hosts_option(Path::new(
+                r"C:\Users\Alice Smith\AppData\Roaming\waylode\r-1.known_hosts"
+            ))
+            .unwrap(),
+            r#"UserKnownHostsFile="C:/Users/Alice Smith/AppData/Roaming/waylode/r-1.known_hosts""#
+        );
+        assert!(format_known_hosts_option(Path::new(r"\\server\share\known_hosts")).is_err());
     }
 }

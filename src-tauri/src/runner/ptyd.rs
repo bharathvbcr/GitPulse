@@ -62,8 +62,7 @@ pub fn select_transport(tools: &Tools) -> Result<SessionTransport<'_>, RunnerRef
     ))
 }
 
-#[cfg(unix)]
-mod unix_client {
+mod client {
     use super::super::ssh;
     use super::*;
     use crate::terminal::host::proto::{
@@ -77,6 +76,7 @@ mod unix_client {
     use serde::de::DeserializeOwned;
     use std::collections::HashMap;
     use std::io::{BufReader, Read, Write};
+    use std::net::{Shutdown, SocketAddr, TcpStream};
     use std::process::ChildStdin;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -229,15 +229,31 @@ mod unix_client {
         /// Set by [`Inner::close`]: this side ended the stream.
         closed_here: AtomicBool,
         child: Mutex<Option<ssh::StreamChild>>,
+        /// Optional loopback TCP socket handle shut down on [`Inner::close`] so
+        /// blocked reader threads wake immediately on both Windows and Unix.
+        shutdown_socket: Mutex<Option<TcpStream>>,
     }
 
     impl Inner {
-        /// Closes the stream, then stops and reaps the process that carried it.
+        /// Closes the stream, shuts down any loopback TCP bridge socket, then
+        /// stops and reaps the process that carried it.
         fn close(&self) {
             self.closed_here.store(true, Ordering::SeqCst);
             self.alive.store(false, Ordering::SeqCst);
-            // The process first: a call blocked on a full pipe holds the writer,
-            // and only the end of the process releases it.
+            // Shut down any loopback TCP socket first so a blocked reader
+            // thread wakes immediately on Windows and Unix.
+            let socket = self
+                .shutdown_socket
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(socket) = socket {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            // The process next: a call blocked on a full pipe holds the writer,
+            // and stopping/reaping the child (via procguard job/tree kill on
+            // Windows and Unix) closes its stdout/stderr write handles so
+            // reader threads unblock without leaking orphan ssh.exe children.
             let child = self
                 .child
                 .lock()
@@ -372,6 +388,88 @@ mod unix_client {
             Self::from_child(child, alias, waylode_ptyd, HELLO_TIMEOUT)
         }
 
+        /// Optional `ssh -W <remote_target>` stdio-forward fallback for
+        /// environments where Windows pipe buffering or proxy wrappers disrupt
+        /// raw binary `PROTOCOL = 6` framing over `ssh -T`.
+        pub fn connect_stdio_forward(
+            env: &SshEnv,
+            alias: &str,
+            remote_target: &str,
+            waylode_ptyd: &str,
+        ) -> Result<Self, RunnerRefusal> {
+            check_not_taken_over(alias, waylode_ptyd)?;
+            let argv = ssh::stdio_forward_argv(env, alias, remote_target)?;
+            let child = ssh::spawn_stream(env, &argv)?;
+            Self::from_child(child, alias, waylode_ptyd, HELLO_TIMEOUT)
+        }
+
+        /// Optional loopback TCP bridge fallback (`127.0.0.1` / `[::1]` only)
+        /// for connecting `RemotePtydClient` over a local TCP forward without
+        /// Windows pipe buffering. Rejects non-loopback addresses fail-closed.
+        pub fn connect_loopback_tcp(
+            addr: SocketAddr,
+            alias: &str,
+            waylode_ptyd: &str,
+        ) -> Result<Self, RunnerRefusal> {
+            if !addr.ip().is_loopback() {
+                return Err(RunnerRefusal::new(
+                    Code::InvalidConfig,
+                    "Loopback TCP bridge only permits loopback addresses (127.0.0.1 or [::1]).",
+                ));
+            }
+            check_not_taken_over(alias, waylode_ptyd)?;
+            let stream = TcpStream::connect_timeout(&addr, HELLO_TIMEOUT).map_err(|err| {
+                RunnerRefusal::new(
+                    Code::RunnerUnreachable,
+                    format!("Could not connect to loopback TCP bridge {addr}: {err}"),
+                )
+            })?;
+            Self::from_tcp_stream(stream, None, alias, waylode_ptyd, HELLO_TIMEOUT)
+        }
+
+        /// Binds `RemotePtydClient` to an already-connected loopback `TcpStream`
+        /// (optionally owned alongside a supervising `ssh` child process) and
+        /// completes the `PROTOCOL = 6` `Request::Hello` handshake.
+        pub(crate) fn from_tcp_stream(
+            stream: TcpStream,
+            child: Option<ssh::StreamChild>,
+            alias: &str,
+            waylode_ptyd: &str,
+            hello_timeout: Duration,
+        ) -> Result<Self, RunnerRefusal> {
+            let _ = stream.set_nodelay(true);
+            let reader = stream.try_clone().map_err(|err| {
+                RunnerRefusal::new(
+                    Code::RunnerUnreachable,
+                    format!("Could not clone loopback TCP reader: {err}"),
+                )
+            })?;
+            let shutdown_handle = stream.try_clone().map_err(|err| {
+                RunnerRefusal::new(
+                    Code::RunnerUnreachable,
+                    format!("Could not clone loopback TCP shutdown handle: {err}"),
+                )
+            })?;
+            let inner = Arc::new(Inner {
+                alias: alias.to_string(),
+                waylode_ptyd: waylode_ptyd.to_string(),
+                writer: Mutex::new(Some(Box::new(stream))),
+                next_id: AtomicU64::new(1),
+                pending: Mutex::new(HashMap::new()),
+                views: Mutex::new(HashMap::new()),
+                view_change: Mutex::new(()),
+                stderr_buf: Mutex::new(Vec::new()),
+                stderr_ended: (Mutex::new(false), Condvar::new()),
+                alive: AtomicBool::new(true),
+                frames: AtomicU64::new(0),
+                closed_here: AtomicBool::new(false),
+                child: Mutex::new(child),
+                shutdown_socket: Mutex::new(Some(shutdown_handle)),
+            });
+            inner.note_stderr_ended();
+            Self::start(inner, reader, hello_timeout)
+        }
+
         fn from_child(
             (mut child, registration): ssh::StreamChild,
             alias: &str,
@@ -406,6 +504,7 @@ mod unix_client {
                 frames: AtomicU64::new(0),
                 closed_here: AtomicBool::new(false),
                 child: Mutex::new(Some((child, registration))),
+                shutdown_socket: Mutex::new(None),
             });
 
             if let Some(mut stderr_pipe) = stderr {
@@ -488,6 +587,7 @@ mod unix_client {
                 frames: AtomicU64::new(0),
                 closed_here: AtomicBool::new(false),
                 child: Mutex::new(None),
+                shutdown_socket: Mutex::new(None),
             });
             inner.note_stderr_ended();
             Self::start(inner, reader, HELLO_TIMEOUT)
@@ -1116,7 +1216,7 @@ mod unix_client {
 
     /// What happens to a runner tab when its stream, its session or its view goes
     /// away, against a scripted host.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     mod tests {
         use super::*;
         use crate::terminal::{Place, TerminalLossPayload};
@@ -1677,70 +1777,457 @@ mod unix_client {
     }
 }
 
-#[cfg(unix)]
-pub use unix_client::{
+pub use client::{
     forget_old_take_over, forget_taken_over, CallError, RemotePtydClient, ViewBinding,
 };
 
-#[cfg(not(unix))]
-mod non_unix_client {
+#[cfg(test)]
+mod cross_platform_tests {
     use super::*;
+    use crate::terminal::host::proto::{
+        self, Envelope, Hello, HostFrame, Request, SpawnReply, MAX_HEADER_BYTES, MAX_PAYLOAD_BYTES,
+        PROTOCOL,
+    };
+    use crate::terminal::{
+        OutputSink, Place, SessionEnded, SessionEvents, SpawnRequest, TerminalExitPayload,
+        TerminalListing, TerminalLossPayload, TerminalSpawned,
+    };
+    use std::io::Cursor;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
-    #[derive(Debug, Clone)]
-    pub struct RemotePtydClient;
+    #[derive(Default)]
+    struct CaptureTab {
+        output: Mutex<Vec<u8>>,
+        ended: (Mutex<bool>, Condvar),
+        exits: Mutex<Vec<SessionEnded>>,
+    }
 
-    impl RemotePtydClient {
-        pub fn connect(
-            _env: &SshEnv,
-            _alias: &str,
-            _waylode_ptyd: &str,
-            _take_over: bool,
-        ) -> Result<Self, RunnerRefusal> {
-            Err(RunnerRefusal::new(
-                Code::PlatformUnsupported,
-                "waylode-ptyd remote transport is only supported on Unix.",
-            ))
-        }
-
-        pub fn connect_shared(
-            env: &SshEnv,
-            alias: &str,
-            waylode_ptyd: &str,
-            take_over: bool,
-        ) -> Result<Self, RunnerRefusal> {
-            Self::connect(env, alias, waylode_ptyd, take_over)
-        }
-
-        pub fn connect_transport(
-            _spec: &transport::via::TransportCommandSpec,
-            _alias: &str,
-            _waylode_ptyd: &str,
-        ) -> Result<Self, RunnerRefusal> {
-            Err(RunnerRefusal::new(
-                Code::PlatformUnsupported,
-                "waylode-ptyd remote transport is only supported on Unix.",
-            ))
-        }
-
-        pub fn is_alive(&self) -> bool {
-            false
-        }
-
-        pub fn answers(&self) -> bool {
-            false
-        }
-
-        pub fn matches(&self, _alias: &str, _waylode_ptyd: &str) -> bool {
-            false
-        }
-
-        pub fn close(&self) {}
-
-        pub fn ptr_eq(&self, _other: &Self) -> bool {
-            true
+    impl SessionEvents for CaptureTab {
+        fn loss(&self, _: TerminalLossPayload) {}
+        fn notice(&self, _: crate::alerts::Notice) {}
+        fn scan_drops(&self, _: u64) {}
+        fn exit(&self, ended: SessionEnded) {
+            self.exits.lock().unwrap().push(ended);
+            *self.ended.0.lock().unwrap() = true;
+            self.ended.1.notify_all();
         }
     }
-}
 
-#[cfg(not(unix))]
-pub use non_unix_client::RemotePtydClient;
+    impl CaptureTab {
+        fn bind(self: &Arc<Self>, local_id: &str) -> ViewBinding {
+            let out = Arc::clone(self);
+            let sink = OutputSink::from_fn(move |_, bytes| {
+                if let Some(bytes) = bytes {
+                    out.output.lock().unwrap().extend_from_slice(bytes);
+                }
+                Ok(())
+            });
+            ViewBinding {
+                local_id: local_id.to_string(),
+                sink,
+                events: Some(Arc::clone(self) as Arc<dyn SessionEvents>),
+                on_exit: None,
+            }
+        }
+
+        fn wait_for_exit(&self, timeout: Duration) -> bool {
+            let guard = self.ended.0.lock().unwrap();
+            let (guard, _) = self
+                .ended
+                .1
+                .wait_timeout_while(guard, timeout, |done| !*done)
+                .unwrap();
+            *guard
+        }
+    }
+
+    fn test_hello(build: &str, sessions: usize) -> Hello {
+        Hello {
+            protocol: PROTOCOL,
+            build: build.into(),
+            pid: 4242,
+            sessions,
+            encrypts_saved_output: false,
+            reports_prompts: false,
+            withholds_env: false,
+        }
+    }
+
+    fn spawn_mock_ptyd_tcp_server() -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_nodelay(true);
+            let mut active: Vec<String> = Vec::new();
+            while let Ok(Some((header, payload))) = proto::read_frame(&mut stream) {
+                let env: Envelope = match proto::decode(&header) {
+                    Ok(env) => env,
+                    Err(_) => break,
+                };
+                match env.request {
+                    Request::Hello { .. } => {
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(
+                                serde_json::to_value(test_hello("test-ptyd", active.len()))
+                                    .unwrap(),
+                            ),
+                            error: None,
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                    }
+                    Request::List => {
+                        let list: Vec<TerminalListing> = active
+                            .iter()
+                            .map(|id| TerminalListing {
+                                id: id.clone(),
+                                shell: "/bin/sh".into(),
+                                cwd: "/srv/repo".into(),
+                                repo: "/srv/repo".into(),
+                                launcher: None,
+                                run_id: None,
+                                detached: false,
+                                ending: false,
+                                parent_session_id: None,
+                                title: None,
+                                name: None,
+                                quiet_ms: None,
+                                protected: false,
+                                isolation: None,
+                            })
+                            .collect();
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::to_value(list).unwrap()),
+                            error: None,
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                    }
+                    Request::Spawn { request } => {
+                        let sid = request.session_id.clone();
+                        if !active.contains(&sid) {
+                            active.push(sid.clone());
+                        }
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(
+                                serde_json::to_value(SpawnReply {
+                                    spawned: TerminalSpawned {
+                                        id: sid.clone(),
+                                        shell: "/bin/sh".into(),
+                                        cwd: "/srv/repo".into(),
+                                        isolation: None,
+                                    },
+                                    process: None,
+                                    process_error: None,
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                        // Emit raw binary output including CRLF and NUL bytes.
+                        let _ = proto::write_frame(
+                            &mut stream,
+                            &HostFrame::Output { session: sid },
+                            b"hello\r\n\x00\xffworld\n",
+                        );
+                    }
+                    Request::Attach { session, .. } => {
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(
+                                serde_json::to_value(TerminalSpawned {
+                                    id: session,
+                                    shell: "/bin/sh".into(),
+                                    cwd: "/srv/repo".into(),
+                                    isolation: None,
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                    }
+                    Request::Write { session } => {
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::Value::Null),
+                            error: None,
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                        // Echo written binary bytes back as Output.
+                        let _ = proto::write_frame(
+                            &mut stream,
+                            &HostFrame::Output { session },
+                            &payload,
+                        );
+                    }
+                    Request::Resize { .. } | Request::Ack { .. } => {
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::Value::Null),
+                            error: None,
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                    }
+                    Request::Detach { .. } => {
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::Value::Bool(true)),
+                            error: None,
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                    }
+                    Request::Kill { session } => {
+                        active.retain(|s| s != &session);
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::Value::Null),
+                            error: None,
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                        let _ = proto::write_frame(
+                            &mut stream,
+                            &HostFrame::End {
+                                session: session.clone(),
+                            },
+                            b"",
+                        );
+                        let _ = proto::write_frame(
+                            &mut stream,
+                            &HostFrame::Exit {
+                                ended: proto::WireEnded {
+                                    payload: TerminalExitPayload {
+                                        id: session,
+                                        exit_code: Some(0),
+                                        signal: String::new(),
+                                        error: None,
+                                        reaped: true,
+                                        ended_by_gitpulse: true,
+                                    },
+                                    ended_by_gitpulse: true,
+                                    program: "/bin/sh".into(),
+                                    cwd: "/srv/repo".into(),
+                                    run_id: None,
+                                },
+                            },
+                            b"",
+                        );
+                    }
+                    _ => {
+                        let reply = HostFrame::Reply {
+                            id: env.id,
+                            ok: None,
+                            error: Some("unsupported op in mock".into()),
+                        };
+                        let _ = proto::write_frame(&mut stream, &reply, b"");
+                    }
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn protocol_6_binary_frames_preserve_crlf_and_nul_bytes_without_translation() {
+        let mut wire = Vec::new();
+        let payload: Vec<u8> = (0u8..=255u8)
+            .chain(b"\r\n\n\r\0\x1b[31mhi\x1b[0m\r\n".iter().copied())
+            .collect();
+        let env = Envelope {
+            id: 42,
+            request: Request::Write {
+                session: "wl-0123456789abcdef".into(),
+            },
+        };
+        proto::write_frame(&mut wire, &env, &payload).unwrap();
+        let mut cursor = Cursor::new(wire);
+        let (header, got_payload) = proto::read_frame(&mut cursor).unwrap().unwrap();
+        let decoded: Envelope = proto::decode(&header).unwrap();
+        assert_eq!(decoded, env);
+        assert_eq!(got_payload, payload);
+        const {
+            assert!(MAX_HEADER_BYTES > 0 && MAX_PAYLOAD_BYTES >= 64 * 1024);
+        }
+    }
+
+    #[test]
+    fn remote_ptyd_client_round_trip_lifecycle_over_loopback_tcp_and_from_streams() {
+        let remote_sid = "wl-0123456789abcdef";
+
+        // 1. Test `connect_loopback_tcp` (Windows loopback TCP bridge fallback).
+        let (addr, server) = spawn_mock_ptyd_tcp_server();
+        let t0 = Instant::now();
+        let client = RemotePtydClient::connect_loopback_tcp(addr, "win-tcp", "/opt/waylode-ptyd")
+            .expect("loopback TCP handshake succeeds");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(client.is_alive());
+        assert!(client.list().unwrap().is_empty());
+
+        let tab = Arc::new(CaptureTab::default());
+        let spawned = client
+            .spawn(
+                SpawnRequest {
+                    session_id: remote_sid.into(),
+                    place: Place::Repo {
+                        repo_path: "/srv/repo".into(),
+                        start_dir: None,
+                    },
+                    rows: 24,
+                    cols: 80,
+                    program: Some("/bin/sh".into()),
+                    args: None,
+                    env: None,
+                    run_id: None,
+                    parent_session_id: None,
+                    child_launcher: None,
+                    child_title: None,
+                    token_hash_hex: None,
+                    isolation: None,
+                },
+                tab.bind("tab-1"),
+            )
+            .unwrap();
+        assert_eq!(spawned.id, "tab-1");
+        assert_eq!(client.list().unwrap().len(), 1);
+
+        client.write(remote_sid, b"echo\r\n\x00ok").unwrap();
+        client.resize(remote_sid, 40, 120).unwrap();
+        client.ack(remote_sid, 16).unwrap();
+
+        // Re-attach to a second view (detaches tab-1 cleanly).
+        let tab2 = Arc::new(CaptureTab::default());
+        let attached = client
+            .attach(remote_sid, 40, 120, tab2.bind("tab-2"))
+            .unwrap();
+        assert_eq!(attached.id, "tab-2");
+        assert!(tab.wait_for_exit(Duration::from_secs(2)));
+
+        client.kill(remote_sid).unwrap();
+        assert!(tab2.wait_for_exit(Duration::from_secs(2)));
+        assert!(client.list().unwrap().is_empty());
+
+        client.close();
+        assert!(!client.is_alive());
+        server.join().unwrap();
+
+        // 2. Test `from_streams` over raw TcpStream reader/writer pair.
+        let (addr2, server2) = spawn_mock_ptyd_tcp_server();
+        let stream = TcpStream::connect(addr2).unwrap();
+        let reader = stream.try_clone().unwrap();
+        let client2 =
+            RemotePtydClient::from_streams("win-streams", "/opt/waylode-ptyd", reader, stream)
+                .unwrap();
+        assert!(client2.list().unwrap().is_empty());
+        client2.close();
+        server2.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_tcp_bridge_rejects_non_loopback_addresses() {
+        let non_loopback: SocketAddr = "192.0.2.1:2222".parse().unwrap();
+        let err =
+            RemotePtydClient::connect_loopback_tcp(non_loopback, "remote-tcp", "/opt/waylode-ptyd")
+                .unwrap_err();
+        assert_eq!(err.code, Code::InvalidConfig);
+    }
+
+    #[test]
+    fn closing_loopback_tcp_bridge_unblocks_silent_reader_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (header, _) = proto::read_frame(&mut stream).unwrap().unwrap();
+            let env: Envelope = proto::decode(&header).unwrap();
+            let reply = HostFrame::Reply {
+                id: env.id,
+                ok: Some(serde_json::to_value(test_hello("silent", 0)).unwrap()),
+                error: None,
+            };
+            proto::write_frame(&mut stream, &reply, b"").unwrap();
+            // Answer Detach + Attach so the client binds a live view, then go silent.
+            let (header, _) = proto::read_frame(&mut stream).unwrap().unwrap();
+            let env: Envelope = proto::decode(&header).unwrap();
+            let reply = HostFrame::Reply {
+                id: env.id,
+                ok: Some(serde_json::Value::Bool(false)),
+                error: None,
+            };
+            proto::write_frame(&mut stream, &reply, b"").unwrap();
+            let (header, _) = proto::read_frame(&mut stream).unwrap().unwrap();
+            let env: Envelope = proto::decode(&header).unwrap();
+            let reply = HostFrame::Reply {
+                id: env.id,
+                ok: Some(
+                    serde_json::to_value(TerminalSpawned {
+                        id: "wl-0123456789abcdef".into(),
+                        shell: "/bin/sh".into(),
+                        cwd: "/srv/repo".into(),
+                        isolation: None,
+                    })
+                    .unwrap(),
+                ),
+                error: None,
+            };
+            proto::write_frame(&mut stream, &reply, b"").unwrap();
+            // Keep the server socket open until the test confirms client.close()
+            // unblocked the reader thread on its own.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let client =
+            RemotePtydClient::connect_loopback_tcp(addr, "silent-tcp", "/opt/waylode-ptyd")
+                .unwrap();
+        let tab = Arc::new(CaptureTab::default());
+        client
+            .attach("wl-0123456789abcdef", 24, 80, tab.bind("tab-silent"))
+            .unwrap();
+
+        let close_start = Instant::now();
+        client.close();
+        assert!(
+            tab.wait_for_exit(Duration::from_secs(2)),
+            "reader thread did not unblock after loopback socket shutdown"
+        );
+        assert!(close_start.elapsed() < Duration::from_secs(2));
+        let _ = release_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn select_transport_prefers_waylode_ptyd_and_falls_back_to_tmux() {
+        let with_ptyd = Tools {
+            git: "/usr/bin/git".into(),
+            git_receive_pack: "/usr/bin/git-receive-pack".into(),
+            git_upload_pack: "/usr/bin/git-upload-pack".into(),
+            tmux: "/usr/bin/tmux".into(),
+            waylode_ptyd: Some("/usr/local/bin/waylode-ptyd".into()),
+            claude: None,
+            codex: None,
+            login_path: "/usr/local/bin:/usr/bin:/bin".into(),
+            claude_version: None,
+            claude_signed_in: None,
+        };
+        assert_eq!(
+            select_transport(&with_ptyd).unwrap(),
+            SessionTransport::WaylodePtyd("/usr/local/bin/waylode-ptyd")
+        );
+
+        let tmux_only = Tools {
+            waylode_ptyd: None,
+            ..with_ptyd
+        };
+        assert_eq!(
+            select_transport(&tmux_only).unwrap(),
+            SessionTransport::Tmux("/usr/bin/tmux")
+        );
+    }
+}

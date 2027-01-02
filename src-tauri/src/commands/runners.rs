@@ -34,10 +34,12 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
             .ok_or_else(|| CommandError::plain("A runner tab opens once per call."))?;
         let hints = crate::terminal::session_ledger::SpawnHints {
             mode: tab.mode.clone(),
-            // The tab's program is `env … ssh …` (or `/bin/sh` over waylode-ptyd);
-            // the session is the agent the runner runs, and it runs on the host the tab names.
+            // The tab's program is `env … ssh …` (Unix), `ssh.exe …` (Windows),
+            // or `/bin/sh` over waylode-ptyd; the session is the agent the
+            // runner runs, and it runs on the host the tab names.
             launcher: crate::terminal::session_identity::Launcher::from_name(&tab.launcher),
             placement: Some(tab.placement.clone()),
+            scrub_env: tab.env_remove.clone(),
             ..Default::default()
         };
         match &tab.transport {
@@ -62,40 +64,20 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
                 remote_worktree,
                 remote_start_script,
                 create,
-            } => {
-                #[cfg(unix)]
-                {
-                    crate::terminal::attach_remote_ptyd_session(
-                        &self.app,
-                        &self.state,
-                        &tab.repo_path,
-                        client,
-                        remote_session_id,
-                        remote_worktree.as_deref(),
-                        remote_start_script.as_deref(),
-                        *create,
-                        self.rows,
-                        self.cols,
-                        output,
-                        hints,
-                    )
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = (
-                        client,
-                        remote_session_id,
-                        remote_worktree,
-                        remote_start_script,
-                        create,
-                        output,
-                        hints,
-                    );
-                    Err(CommandError::plain(
-                        "waylode-ptyd remote transport is only supported on Unix.",
-                    ))
-                }
-            }
+            } => crate::terminal::attach_remote_ptyd_session(
+                &self.app,
+                &self.state,
+                &tab.repo_path,
+                client,
+                remote_session_id,
+                remote_worktree.as_deref(),
+                remote_start_script.as_deref(),
+                *create,
+                self.rows,
+                self.cols,
+                output,
+                hints,
+            ),
         }
     }
 }
@@ -609,17 +591,15 @@ mod runner_command_tests {
         serde_json::to_value(&status).unwrap()["platform_supported"].clone()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn on_unix_the_runner_status_command_reports_the_platform_supported() {
+    fn on_supported_platforms_the_runner_status_command_reports_the_platform_supported() {
         assert_eq!(status_wire_platform_supported(), serde_json::json!(true));
     }
 
-    // What the panel's "SSH transport unsupported on this OS" chip reads on a
-    // Windows CI run, where the 110 `#[cfg(unix)]` runner tests do not run.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
-    fn off_unix_the_runner_status_command_reports_the_platform_unsupported() {
+    fn off_supported_platforms_the_runner_status_command_reports_the_platform_unsupported() {
         assert_eq!(status_wire_platform_supported(), serde_json::json!(false));
     }
 

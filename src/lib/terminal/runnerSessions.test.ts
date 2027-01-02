@@ -105,11 +105,17 @@ describe("a reload while a runner is still starting", () => {
   }
 
   it("knows the terminal the host lists for it as a runner's", async () => {
-    const reloaded = await reloadAndAdopt([listed({})]);
+    const reloaded = await reloadAndAdopt([
+      listed({}),
+      listed({ id: "term-runner-win", shell: "C:\\Windows\\System32\\OpenSSH\\ssh.exe" }),
+    ]);
     expect(reloaded.isRunnerSession("term-runner")).toBe(true);
-    // What makes the host's row enough: this is what a runner's tab is started as.
+    expect(reloaded.isRunnerSession("term-runner-win")).toBe(true);
+    // What makes the host's row enough: this is what a runner's tab is started as
+    // on Unix (`/usr/bin/env`) and Windows (`env.ssh`).
     const service = readFileSync(new URL("../../../src-tauri/src/runner/service.rs", import.meta.url), "utf8");
-    expect(service).toContain('program: "/usr/bin/env".into(),');
+    expect(service).toContain('("/usr/bin/env".into(), args, scrubbed)');
+    expect(service).toContain("(env.ssh.to_string_lossy().into_owned(), ssh_args, scrubbed)");
   });
 
   it("takes no local session for one", async () => {

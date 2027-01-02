@@ -24,10 +24,18 @@ const OWNERS_KEY = "gitpulse.terminal.runnerSessionOwners";
 const MAX_REMEMBERED = 256;
 
 /**
- * The program a runner's terminal is started as, `env … ssh …`
- * (`runner/service.rs`). A local tab runs the user's shell or an agent CLI.
+ * The program a runner's terminal is started as on Unix (`env … ssh …`,
+ * `build_ssh_tab_command` in `runner/service.rs`). On Windows, `/usr/bin/env`
+ * does not exist and `ssh.exe` is started directly. A local tab runs the user's
+ * shell or an agent CLI.
  */
 const RUNNER_TAB_PROGRAM = "/usr/bin/env";
+
+function isRunnerTabProgram(shell: string): boolean {
+  if (shell === RUNNER_TAB_PROGRAM) return true;
+  const base = shell.replace(/\\/g, "/").split("/").pop()?.toLowerCase();
+  return base === "ssh.exe";
+}
 
 /** Kept for this page even when storage cannot be read or written. */
 const known = new Set<string>();
@@ -92,6 +100,6 @@ export function rememberListedRunnerSessions(
   rows: readonly { id: string; shell: string; run_id: string | null; parent_session_id?: string }[],
 ): void {
   for (const row of rows) {
-    if (row.shell === RUNNER_TAB_PROGRAM && !row.run_id && !row.parent_session_id) rememberRunnerSession(row.id);
+    if (isRunnerTabProgram(row.shell) && !row.run_id && !row.parent_session_id) rememberRunnerSession(row.id);
   }
 }
