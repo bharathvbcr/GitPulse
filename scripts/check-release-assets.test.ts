@@ -540,7 +540,7 @@ describe("headless suite archives", () => {
             "type=raw,value=latest,enable={{is_default_branch}}",
           )
           .replace("wl doctor --json", "wl --version")
-          .replace("run: node scripts/release-state.mjs ready", "run: 'true'")
+          .replace("run: bun scripts/release-state.mjs ready", "run: 'true'")
           .concat("  suite:\n    permissions:\n      contents: write\n    env:\n      ASSET: waylode-suite-1.2.3.tar.gz\n"),
         "utf8",
       );

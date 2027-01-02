@@ -1283,7 +1283,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     // No image comes from a commit CI has not passed.
     expect(releaseWf).toContain("git ls-remote --exit-code origin");
     const preflight = releaseWf.slice(releaseWf.indexOf("  preflight:\n"), releaseWf.indexOf("  oci-image:\n"));
-    expect(preflight).toContain("run: node scripts/release-state.mjs ready\n");
+    expect(preflight).toContain("run: bun scripts/release-state.mjs ready\n");
     expect(preflight).toContain("    permissions:\n      contents: read\n      actions: read\n    outputs:\n");
     const image = releaseWf.slice(releaseWf.indexOf("  oci-image:\n"));
     expect(image).toContain("    needs: [preflight]\n");

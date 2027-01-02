@@ -574,7 +574,7 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   if (/contents:\s*write|releases\/|gh release|GPG_PRIVATE_KEY|environment:/.test(headlessWf)) {
     violations.push(".github/workflows/headless-release.yml must not write a GitHub release or sign one");
   }
-  if (!headlessWf.includes("run: node scripts/release-state.mjs ready") || !/\n  oci-image:\n(?:    .*\n)*?    needs: \[preflight\]\n/.test(headlessWf)) {
+  if (!headlessWf.includes("run: bun scripts/release-state.mjs ready") || !/\n  oci-image:\n(?:    .*\n)*?    needs: \[preflight\]\n/.test(headlessWf)) {
     violations.push(".github/workflows/headless-release.yml must require green CI (release-state.mjs ready) before it publishes an image");
   }
   if (!headlessWf.includes("git ls-remote --exit-code origin")) {
