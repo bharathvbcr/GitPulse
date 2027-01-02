@@ -315,33 +315,30 @@ pub fn verify_labs_entitlement_token_with_key(
     verify_labs_entitlement_token(token, &[("", *verifying_key)], now_unix)
 }
 
-fn home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
+/// Resolves the Labs entitlement token file path under [`crate::path_layout::config_dir`].
+pub(crate) fn default_token_file_path() -> Option<PathBuf> {
+    crate::path_layout::config_dir().map(|dir| dir.join(LABS_ENTITLEMENT_TOKEN_FILE))
 }
 
-fn default_token_file_path() -> Option<PathBuf> {
-    let base = if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            PathBuf::from(trimmed)
-        } else {
-            home_dir()?.join(".config")
+/// Legacy read-only token file path (`~/.config/waylode/labs-entitlement.token`)
+/// consulted only when no Waylode path override is active so un-relocated macOS
+/// and Windows users keep entitlement access across upgrades.
+fn legacy_token_file_path() -> Option<PathBuf> {
+    let home = {
+        #[cfg(windows)]
+        {
+            crate::env_compat::absolute_base(std::env::var_os("USERPROFILE"))
         }
-    } else {
-        home_dir()?.join(".config")
-    };
-    Some(base.join("waylode").join(LABS_ENTITLEMENT_TOKEN_FILE))
+        #[cfg(not(windows))]
+        {
+            crate::env_compat::absolute_base(std::env::var_os("HOME"))
+        }
+    }?;
+    Some(
+        home.join(".config")
+            .join("waylode")
+            .join(LABS_ENTITLEMENT_TOKEN_FILE),
+    )
 }
 
 /// Reads a Labs entitlement token from a private (`0600` on Unix) non-symlink
@@ -384,8 +381,32 @@ pub fn read_token_file(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Loads a stored Labs entitlement token from [`default_token_file_path`],
+/// falling back read-only to `~/.config/waylode/labs-entitlement.token` only
+/// when [`crate::path_layout::any_override_active`] is false.
+fn load_token_from_disk() -> Result<Option<String>, String> {
+    let primary = default_token_file_path();
+    if let Some(path) = primary.as_deref() {
+        if let Some(token) = read_token_file(path)? {
+            return Ok(Some(token));
+        }
+    }
+
+    if !crate::path_layout::any_override_active() {
+        if let Some(legacy) = legacy_token_file_path() {
+            if primary.as_deref() != Some(legacy.as_path()) {
+                return read_token_file(&legacy);
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 /// Loads a stored Labs entitlement token non-interactively from the OS keychain
-/// first, falling back to the private `0600` token file under `~/.config/waylode/`.
+/// first, falling back to the private `0600` token file under
+/// [`crate::path_layout::config_dir`] (and, when un-relocated, the legacy
+/// `~/.config/waylode/` path).
 fn load_stored_entitlement_token() -> Result<Option<String>, String> {
     if let Some(secret) = crate::github::forge::keychain::load_non_interactive(
         LABS_ENTITLEMENT_KEYCHAIN_SERVICE,
@@ -397,11 +418,7 @@ fn load_stored_entitlement_token() -> Result<Option<String>, String> {
         }
     }
 
-    if let Some(path) = default_token_file_path() {
-        return read_token_file(&path);
-    }
-
-    Ok(None)
+    load_token_from_disk()
 }
 
 /// Resolves the current open-source Waylode build's Labs entitlement state by
@@ -563,5 +580,76 @@ mod tests {
         let link = dir.path().join("link.token");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(read_token_file(&link).is_err());
+    }
+
+    #[test]
+    fn default_token_file_path_routes_through_path_layout_and_gates_legacy_fallback() {
+        use crate::test_support::env::{bind_env, env_serial};
+
+        let serial = env_serial();
+        let root = tempfile::TempDir::new().unwrap();
+        let wl_home = root.path().join("wl-home");
+        let wl_cfg = root.path().join("wl-cfg");
+        let host = root.path().join("host");
+        let legacy_path = host
+            .join(".config")
+            .join("waylode")
+            .join(LABS_ENTITLEMENT_TOKEN_FILE);
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_path, "legacy.token.value\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&legacy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Un-relocated profile (no WAYLODE_* overrides) falls back read-only to
+        // ~/.config/waylode/labs-entitlement.token when primary path has no token.
+        {
+            let _env = bind_env(&serial)
+                .remove(crate::path_layout::WAYLODE_HOME_ENV)
+                .remove(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+                .remove(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+                .remove(crate::path_layout::WAYLODE_RUNTIME_DIR_ENV)
+                .remove(crate::path_layout::WAYLODE_CACHE_DIR_ENV)
+                .remove(crate::path_layout::WAYLODE_LOG_DIR_ENV)
+                .remove(crate::path_layout::LEGACY_LOG_DIR_ENV)
+                .set("HOME", &host)
+                .set("USERPROFILE", &host)
+                .set("APPDATA", host.join("AppData/Roaming"))
+                .set("XDG_CONFIG_HOME", host.join("xdg-config"));
+            assert_eq!(
+                load_token_from_disk().unwrap().as_deref(),
+                Some("legacy.token.value")
+            );
+        }
+
+        // WAYLODE_HOME routes primary path under <WAYLODE_HOME>/config and
+        // suppresses the host legacy fallback.
+        {
+            let _env = bind_env(&serial)
+                .set(crate::path_layout::WAYLODE_HOME_ENV, &wl_home)
+                .remove(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+                .set("HOME", &host)
+                .set("USERPROFILE", &host)
+                .set("APPDATA", host.join("AppData/Roaming"))
+                .set("XDG_CONFIG_HOME", host.join("xdg-config"));
+            assert_eq!(
+                default_token_file_path(),
+                Some(wl_home.join("config").join(LABS_ENTITLEMENT_TOKEN_FILE))
+            );
+            assert_eq!(load_token_from_disk().unwrap(), None);
+        }
+
+        // WAYLODE_CONFIG_DIR wins over WAYLODE_HOME.
+        {
+            let _env = bind_env(&serial)
+                .set(crate::path_layout::WAYLODE_HOME_ENV, &wl_home)
+                .set(crate::path_layout::WAYLODE_CONFIG_DIR_ENV, &wl_cfg);
+            assert_eq!(
+                default_token_file_path(),
+                Some(wl_cfg.join(LABS_ENTITLEMENT_TOKEN_FILE))
+            );
+        }
     }
 }

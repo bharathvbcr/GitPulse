@@ -44,7 +44,17 @@ pub(crate) enum StandIn {
 /// absence says, as long as [`check_layout`] agrees. An empty one is an error to git.
 fn stand_in(path: &Path, is_folder: bool, is_git_path: bool) -> Option<StandIn> {
     if is_folder {
-        return Some(StandIn::Folder);
+        // The records store and its companions are files. An empty one is a database with
+        // nothing in it; a folder would keep Waylode from ever making the store there.
+        let is_store = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(crate::repo_records_store::REPO_RECORDS_DB_FILE));
+        return Some(if is_store {
+            StandIn::File("")
+        } else {
+            StandIn::Folder
+        });
     }
     if !is_git_path {
         return Some(StandIn::None);
@@ -308,8 +318,8 @@ pub(crate) fn named_by_settings(checkout: &Path, writable: &[PathBuf]) -> Result
 
 /// Plans the protection of `protected` against a session that may write inside `writable`.
 /// `git_paths` are the ones Waylode derived from the repository, and `folders` those that an
-/// empty folder can stand in for: what `core.hooksPath` names and Waylode's own records. Any
-/// other is the person's own setting.
+/// empty folder, or for the records store an empty file, can stand in for: what
+/// `core.hooksPath` names and Waylode's own records. Any other is the person's own setting.
 pub(crate) fn plan(
     protected: &[PathBuf],
     git_paths: &[PathBuf],
@@ -803,6 +813,19 @@ mod tests {
         let error = guard.place_stand_ins().unwrap_err();
         assert!(error.contains("not-yet"), "{error}");
         assert!(!own.exists());
+    }
+
+    /// The records store is a file: a folder in its place could never be opened again.
+    #[test]
+    fn an_absent_records_store_is_held_by_an_empty_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().canonicalize().unwrap();
+        let store = state.join(crate::repo_records_store::REPO_RECORDS_DB_FILE);
+        let records = [store.clone(), state.join("campaigns")];
+        let mut guard = plan(&records, &[], &records, std::slice::from_ref(&state));
+        guard.place_stand_ins().unwrap();
+        assert!(store.is_file() && state.join("campaigns").is_dir());
+        crate::repo_records_store::open_db(&store).unwrap();
     }
 
     /// Git once wrote `HEAD` as a link to the branch, and the branch need not exist.

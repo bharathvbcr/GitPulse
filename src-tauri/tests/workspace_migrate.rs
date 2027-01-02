@@ -624,6 +624,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
         old_root: canon_a.clone(),
         new_root: canon_b.clone(),
         config_dir: vm_b_cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect("rebind should succeed");
     assert!(rebind_rep.ok);
@@ -852,6 +853,7 @@ fn same_path_vm_rebuild_refreshes_stack_lease_stamps_and_asks_again() {
         old_root: canon.clone(),
         new_root: canon.clone(),
         config_dir: cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect("same-path rebind must succeed");
     assert!(rep.ok);
@@ -936,6 +938,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect_err("corrupt ledger.sqlite must abort rebind");
     assert!(
@@ -959,6 +962,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect_err("future ledger writer version must fail closed");
     assert!(
@@ -980,6 +984,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
+        old_common_git_dir: None,
     })
     .expect_err("future workbench.sqlite schema version must fail closed");
     assert!(
@@ -1100,6 +1105,7 @@ fn import_and_rebind_leave_every_approval_exactly_as_it_was() {
             old_root: old_root.clone(),
             new_root: new_root.clone(),
             config_dir: cfg.clone(),
+            old_common_git_dir: None,
         })
         .unwrap();
         assert!(report.ok);
@@ -1202,6 +1208,7 @@ fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
         old_root: canon.clone(),
         new_root: canon.clone(),
         config_dir: cfg,
+        old_common_git_dir: None,
     })
     .expect_err("base.sqlite sha256 mismatch must abort rebind");
     assert!(err.contains("sha256 mismatch"), "{err}");
@@ -1246,6 +1253,7 @@ fn legacy_format2_lane_still_exports_imports_and_rebinds() {
         old_root: canon_a,
         new_root: canon_b.clone(),
         config_dir: cfg_b,
+        old_common_git_dir: None,
     })
     .expect("a format-2 lane must still rebind");
 
@@ -1297,6 +1305,7 @@ fn a_linked_format2_base_stops_a_rebind_before_it_starts() {
         old_root,
         new_root: moved,
         config_dir: cfg,
+        old_common_git_dir: None,
     })
     .expect_err("a link in the way");
     assert!(err.contains("symbolic link"), "{err}");
@@ -1670,6 +1679,7 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
             old_root: exported.canon_a.clone(),
             new_root: canon_b.clone(),
             config_dir: cfg_b.clone(),
+            old_common_git_dir: None,
         })
         .expect_err("a bad format-3 stack lease must refuse the rebind");
         assert!(
@@ -1687,6 +1697,7 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
             old_root: exported.canon_a.clone(),
             new_root: canon_b.clone(),
             config_dir: cfg_b,
+            old_common_git_dir: None,
         })
         .expect("the unbroken destination rebinds");
         assert!(rep.stack_lease_rebound);
@@ -1815,6 +1826,7 @@ fn sqlite_session_ledger_export_import_and_rebind_round_trip() {
         old_root: canon_a,
         new_root: canon_b.clone(),
         config_dir: cfg_b.clone(),
+        old_common_git_dir: None,
     })
     .unwrap();
     assert_eq!(rebind_rep.terminal_rows_updated, 1);
@@ -1897,4 +1909,1484 @@ fn an_export_can_leave_out_the_index() {
     with_index.retain(|store| store != "devmap.sqlite");
     assert_eq!(export(false), with_index);
     assert!(with_index.contains(&"workbench.sqlite".to_string()));
+}
+
+fn create_linked_worktree(common_git_dir: &Path, worktree_dir: &Path, name: &str) {
+    let admin_dir = common_git_dir.join("worktrees").join(name);
+    fs::create_dir_all(&admin_dir).unwrap();
+    fs::write(admin_dir.join("HEAD"), "ref: refs/heads/lane\n").unwrap();
+    fs::write(admin_dir.join("commondir"), "../..\n").unwrap();
+    fs::create_dir_all(worktree_dir).unwrap();
+    let canon_admin = admin_dir.canonicalize().unwrap();
+    fs::write(
+        worktree_dir.join(".git"),
+        format!("gitdir: {}\n", canon_admin.display()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn linked_worktree_export_includes_primary_ledger_and_rebinds_workbench_and_ledger() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let primary_a = tmp.path().join("vm-a/primary");
+    let cfg_a = tmp.path().join("vm-a/config");
+    fs::create_dir_all(&primary_a).unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    create_minimal_git_repo(&primary_a);
+    let canon_primary_a = primary_a.canonicalize().unwrap();
+    let canon_common_a = canon_primary_a.join(".git").canonicalize().unwrap();
+
+    // Linked worktree nested inside the primary checkout (Waylode's default layout).
+    let lane_a = canon_primary_a.join(".gitpulse/worktrees/lane-1");
+    create_linked_worktree(&canon_common_a, &lane_a, "lane-1");
+    let canon_lane_a = lane_a.canonicalize().unwrap();
+
+    // Workbench registers repositories under `local:<common_git_dir>`.
+    seed_workbench_db(&cfg_a, &canon_primary_a);
+    // Family ledger lives only in the primary checkout, with rows for both primary and lane-1.
+    let (_primary_str, _lane_str) = seed_ledger_db(&canon_primary_a);
+    assert!(!canon_lane_a.join(".devcouncil/ledger.sqlite").exists());
+
+    // Export from the linked worktree.
+    let archive = tmp.path().join("linked-worktree.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: canon_lane_a.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .expect("export from linked worktree should succeed");
+    assert!(
+        export_rep
+            .included_stores
+            .contains(&"ledger.sqlite".to_string()),
+        "linked worktree export must include primary checkout's family ledger: {:?}",
+        export_rep.included_stores
+    );
+
+    // Verify ArchiveManifest records source_common_git_dir.
+    let entries = read_archive(&archive);
+    let (_, manifest_bytes) = entries
+        .iter()
+        .find(|(name, _)| name == "manifest.json")
+        .expect("manifest.json must exist in archive");
+    let manifest: ArchiveManifest = serde_json::from_slice(manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.source_common_git_dir.as_deref(),
+        Some(canon_common_a.to_str().unwrap())
+    );
+
+    // Import into a standalone checkout on VM B and rebind with --old-common-git-dir.
+    let repo_b = tmp.path().join("vm-b/restored");
+    let cfg_b = tmp.path().join("vm-b/config");
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    let canon_b_git = canon_b.join(".git").canonicalize().unwrap();
+
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .expect("import should succeed");
+    assert!(import_rep
+        .restored_stores
+        .contains(&"ledger.sqlite".to_string()));
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: canon_lane_a.clone(),
+        new_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: Some(canon_common_a.clone()),
+    })
+    .expect("rebind with old_common_git_dir should succeed");
+    assert_eq!(rebind_rep.workbench_rows_updated, 1);
+    assert!(rebind_rep.ledger_event_rows_updated >= 1);
+    assert!(rebind_rep.ledger_snapshot_rows_updated >= 1);
+    assert!(rebind_rep.ledger_worktree_keys_updated >= 1);
+
+    // Workbench identity_key must point to VM B's common .git dir.
+    let wb_conn = Connection::open(board_in(&cfg_b)).unwrap();
+    let identity_key: String = wb_conn
+        .query_row(
+            "SELECT json_extract(body, '$.identity_key') FROM work_repositories WHERE id = 'repo-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(identity_key, format!("local:{}", canon_b_git.display()));
+
+    // Ledger events, snapshots, and cursor/watermark keys must all be rebound to VM B.
+    let ledger_conn = Connection::open(canon_b.join(".devcouncil/ledger.sqlite")).unwrap();
+    let canon_b_str = canon_b.to_string_lossy().into_owned();
+    let mut stmt = ledger_conn
+        .prepare("SELECT repo_path, worktree_path FROM events ORDER BY id")
+        .unwrap();
+    let events: Vec<(String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(!events.is_empty());
+    for (repo_p, wt_p) in &events {
+        assert_eq!(repo_p, &canon_b_str);
+        if let Some(wt) = wt_p {
+            assert_eq!(wt, &canon_b_str);
+        }
+    }
+
+    let snap_repo: String = ledger_conn
+        .query_row("SELECT repo_path FROM pulse_snapshots LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(snap_repo, canon_b_str);
+
+    let expected_key = worktree_key_hex(&canon_b);
+    for table in [
+        "transcript_cursors",
+        "reflog_watermarks",
+        "catch_up_state",
+        "transcript_baselines",
+    ] {
+        let keys: Vec<String> = ledger_conn
+            .prepare(&format!("SELECT DISTINCT worktree_key FROM {table}"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(keys, vec![expected_key.clone()], "table {table}");
+    }
+}
+
+#[test]
+fn bare_repo_linked_worktree_rebinds_workbench_without_primary_root() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let bare_a = tmp.path().join("vm-a/bare-repo.git");
+    let wt_a = tmp.path().join("vm-a/wt-1");
+    let cfg_a = tmp.path().join("vm-a/config");
+    fs::create_dir_all(bare_a.join("objects")).unwrap();
+    fs::create_dir_all(bare_a.join("refs/heads")).unwrap();
+    fs::write(bare_a.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    let canon_bare_a = bare_a.canonicalize().unwrap();
+    create_linked_worktree(&canon_bare_a, &wt_a, "wt-1");
+    let canon_wt_a = wt_a.canonicalize().unwrap();
+
+    // Seed workbench with `local:<bare-repo.git>` (does not end in `.git`).
+    let db_path = board_in(&cfg_a);
+    let store = dc_store::Store::open(&db_path).unwrap();
+    let put_repo = serde_json::json!({
+        "id": "repo-bare",
+        "request_id": "req-repo-bare",
+        "expected_revision": 0,
+        "name": "bare-demo",
+        "identity_key": format!("local:{}", canon_bare_a.display()),
+    });
+    store
+        .workbench_request("repositories.put", &put_repo.to_string())
+        .unwrap();
+    drop(store);
+
+    // Seed a local ledger in the linked worktree itself (fallback path).
+    let _ = seed_ledger_db(&canon_wt_a);
+
+    let archive = tmp.path().join("bare-wt.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: canon_wt_a.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .expect("export from bare-repo worktree should succeed");
+    assert!(export_rep
+        .included_stores
+        .contains(&"ledger.sqlite".to_string()));
+
+    let repo_b = tmp.path().join("vm-b/restored");
+    let cfg_b = tmp.path().join("vm-b/config");
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    let canon_b_git = canon_b.join(".git").canonicalize().unwrap();
+
+    import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .expect("import should succeed");
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: canon_wt_a,
+        new_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: Some(canon_bare_a),
+    })
+    .expect("rebind from bare-repo worktree should succeed");
+    assert_eq!(rebind_rep.workbench_rows_updated, 1);
+
+    let wb_conn = Connection::open(board_in(&cfg_b)).unwrap();
+    let identity_key: String = wb_conn
+        .query_row(
+            "SELECT json_extract(body, '$.identity_key') FROM work_repositories WHERE id = 'repo-bare'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(identity_key, format!("local:{}", canon_b_git.display()));
+}
+
+#[test]
+fn rebind_rejects_invalid_old_common_git_dir() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_b = tmp.path().join("vm-b/repo");
+    let cfg_b = tmp.path().join("vm-b/config");
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+
+    let rel_err = rebind_workspace(&RebindOptions {
+        old_root: PathBuf::from("/vm-a/wt"),
+        new_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: Some(PathBuf::from("relative/.git")),
+    })
+    .expect_err("relative --old-common-git-dir must be rejected");
+    assert!(rel_err.contains("--old-common-git-dir"), "{rel_err}");
+
+    let nl_err = rebind_workspace(&RebindOptions {
+        old_root: PathBuf::from("/vm-a/wt"),
+        new_root: canon_b,
+        config_dir: cfg_b,
+        old_common_git_dir: Some(PathBuf::from("/vm-a/repo\n/.git")),
+    })
+    .expect_err("--old-common-git-dir with line break must be rejected");
+    assert!(nl_err.contains("line breaks"), "{nl_err}");
+}
+
+#[test]
+fn linked_worktree_export_includes_family_ledger_and_rebinds_workbench_and_ledger() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let primary = tmp.path().join("host-a/primary");
+    create_minimal_git_repo(&primary);
+    let canon_primary = primary.canonicalize().unwrap();
+    let canon_common_git = canon_primary.join(".git").canonicalize().unwrap();
+
+    let worktree = tmp.path().join("host-a/linked-wt");
+    create_linked_worktree(&canon_common_git, &worktree, "linked-wt");
+    let canon_worktree = worktree.canonicalize().unwrap();
+
+    let cfg_a = tmp.path().join("host-a/profile");
+    fs::create_dir_all(&cfg_a).unwrap();
+    seed_workbench_db(&cfg_a, &canon_primary);
+    let (primary_str, _) = seed_ledger_db(&canon_primary);
+
+    // Also record an event anchored to the linked worktree itself and a colliding
+    // watermark for both primary and linked worktree to verify deduplication.
+    {
+        let ledger_path = canon_primary.join(".devcouncil/ledger.sqlite");
+        let conn = Connection::open(&ledger_path).unwrap();
+        let wt_str = canon_worktree.to_string_lossy().into_owned();
+        let wt_key = worktree_key_hex(&canon_worktree);
+        conn.execute(
+            "INSERT INTO events (ulid, ts_utc, schema_version, repo_path, worktree_path, actor_kind, action, outcome)
+             VALUES ('01TEST00000000000000000002', '2026-12-02T00:00:00Z', 1, ?1, ?2, 'agent', 'git.commit', 'ok')",
+            rusqlite::params![primary_str, wt_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reflog_watermarks (worktree_key, ref_name, last_entry_unix, last_entry_oid)
+             VALUES (?1, 'HEAD', 1700000999, 'cafebabe')",
+            rusqlite::params![wt_key],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transcript_cursors (worktree_key, file_key, byte_offset, fingerprint)
+             VALUES (?1, 'file-wt', 1024, 'fp-wt')",
+            rusqlite::params![wt_key],
+        )
+        .unwrap();
+    }
+
+    let archive = tmp.path().join("linked.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: canon_worktree.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .expect("export from linked worktree should succeed");
+    assert!(
+        export_rep
+            .included_stores
+            .contains(&"ledger.sqlite".to_string()),
+        "export from linked worktree must include primary checkout's family ledger: {:?}",
+        export_rep.included_stores
+    );
+
+    // Verify manifest carries source_common_git_dir pointing to the primary .git dir.
+    let entries = read_archive(&archive);
+    let (_, manifest_bytes) = entries
+        .iter()
+        .find(|(name, _)| name == "manifest.json")
+        .expect("archive must contain manifest.json");
+    let manifest: ArchiveManifest = serde_json::from_slice(manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.source_common_git_dir.as_deref(),
+        Some(canon_common_git.to_string_lossy().as_ref())
+    );
+
+    // Import and rebind on destination host.
+    let repo_b = tmp.path().join("host-b/dest");
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    let cfg_b = tmp.path().join("host-b/profile");
+    fs::create_dir_all(&cfg_b).unwrap();
+
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: false,
+    })
+    .expect("import should succeed");
+    assert!(import_rep
+        .restored_stores
+        .contains(&"ledger.sqlite".to_string()));
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: canon_worktree.clone(),
+        new_root: canon_b.clone(),
+        old_common_git_dir: Some(canon_common_git.clone()),
+        config_dir: cfg_b.clone(),
+    })
+    .expect("rebind with old_common_git_dir should succeed");
+    assert_eq!(rebind_rep.workbench_rows_updated, 1);
+    assert_eq!(rebind_rep.ledger_event_rows_updated, 2);
+    assert_eq!(rebind_rep.ledger_snapshot_rows_updated, 1);
+    assert!(rebind_rep.ledger_worktree_keys_updated >= 4);
+
+    // Verify workbench.sqlite identity_key rebound from local:<primary>/.git -> local:<dest>/.git.
+    let expected_ident = format!(
+        "local:{}",
+        canon_b.join(".git").canonicalize().unwrap().display()
+    );
+    let wb_conn = Connection::open(board_in(&cfg_b)).unwrap();
+    let body: String = wb_conn
+        .query_row(
+            "SELECT body FROM work_repositories WHERE id = 'repo-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let body_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body_json["identity_key"].as_str(),
+        Some(expected_ident.as_str())
+    );
+
+    // Verify ledger.sqlite events, pulse_snapshots, and worktree_keys rebound cleanly.
+    let ledger_b = Connection::open(canon_b.join(".devcouncil/ledger.sqlite")).unwrap();
+    let canon_b_str = canon_b.to_string_lossy().into_owned();
+    let events: Vec<(String, Option<String>)> = {
+        let mut stmt = ledger_b
+            .prepare("SELECT repo_path, worktree_path FROM events ORDER BY ulid")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].0, canon_b_str);
+    assert_eq!(events[1].0, canon_b_str);
+    assert_eq!(events[1].1.as_deref(), Some(canon_b_str.as_str()));
+
+    let snap_repo: String = ledger_b
+        .query_row("SELECT repo_path FROM pulse_snapshots LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(snap_repo, canon_b_str);
+
+    let new_key = worktree_key_hex(&canon_b);
+    // Linked worktree's own HEAD watermark ('cafebabe') must win over primary's ('deadbeef').
+    let wm_oid: String = ledger_b
+        .query_row(
+            "SELECT last_entry_oid FROM reflog_watermarks WHERE worktree_key = ?1 AND ref_name = 'HEAD'",
+            rusqlite::params![new_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wm_oid, "cafebabe");
+
+    let wt_cursor: i64 = ledger_b
+        .query_row(
+            "SELECT byte_offset FROM transcript_cursors WHERE worktree_key = ?1 AND file_key = 'file-wt'",
+            rusqlite::params![new_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wt_cursor, 1024);
+
+    let primary_cursor: i64 = ledger_b
+        .query_row(
+            "SELECT byte_offset FROM transcript_cursors WHERE worktree_key = ?1 AND file_key = 'file-a'",
+            rusqlite::params![new_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(primary_cursor, 4096);
+}
+
+#[test]
+fn bare_repo_linked_worktree_rebinds_workbench_without_deriving_primary_root() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let bare = tmp.path().join("host-a/project.git");
+    fs::create_dir_all(bare.join("objects")).unwrap();
+    fs::create_dir_all(bare.join("refs/heads")).unwrap();
+    fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let canon_bare = bare.canonicalize().unwrap();
+
+    let worktree = tmp.path().join("host-a/bare-wt");
+    create_linked_worktree(&canon_bare, &worktree, "bare-wt");
+    let canon_worktree = worktree.canonicalize().unwrap();
+
+    let cfg_a = tmp.path().join("host-a/profile");
+    fs::create_dir_all(&cfg_a).unwrap();
+    // Register workbench repo under local:<bare.git>
+    {
+        let db_path = board_in(&cfg_a);
+        let store = dc_store::Store::open(&db_path).unwrap();
+        let put_repo = serde_json::json!({
+            "id": "repo-bare",
+            "request_id": "req-bare-1",
+            "expected_revision": 0,
+            "name": "bare-demo",
+            "identity_key": format!("local:{}", canon_bare.display()),
+        });
+        store
+            .workbench_request("repositories.put", &put_repo.to_string())
+            .unwrap();
+    }
+    // Ledger lives in the linked worktree itself (bare repo has no primary checkout)
+    seed_ledger_db(&canon_worktree);
+
+    let archive = tmp.path().join("bare-wt.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: canon_worktree.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .expect("export from bare repo worktree should succeed");
+    assert!(export_rep
+        .included_stores
+        .contains(&"ledger.sqlite".to_string()));
+
+    let repo_b = tmp.path().join("host-b/dest");
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    let cfg_b = tmp.path().join("host-b/profile");
+    fs::create_dir_all(&cfg_b).unwrap();
+
+    import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: false,
+    })
+    .unwrap();
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: canon_worktree,
+        new_root: canon_b.clone(),
+        old_common_git_dir: Some(canon_bare),
+        config_dir: cfg_b.clone(),
+    })
+    .expect("rebind from bare repo worktree should succeed");
+    assert_eq!(rebind_rep.workbench_rows_updated, 1);
+    assert_eq!(rebind_rep.ledger_event_rows_updated, 1);
+
+    let expected_ident = format!(
+        "local:{}",
+        canon_b.join(".git").canonicalize().unwrap().display()
+    );
+    let wb_conn = Connection::open(board_in(&cfg_b)).unwrap();
+    let body: String = wb_conn
+        .query_row(
+            "SELECT body FROM work_repositories WHERE id = 'repo-bare'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let body_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body_json["identity_key"].as_str(),
+        Some(expected_ident.as_str())
+    );
+}
+
+#[test]
+fn rebind_rejects_relative_and_multiline_old_common_git_dir() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    create_minimal_git_repo(&repo);
+    let canon = repo.canonicalize().unwrap();
+    let cfg = tmp.path().join("cfg");
+    fs::create_dir_all(&cfg).unwrap();
+
+    let rel_err = rebind_workspace(&RebindOptions {
+        old_root: canon.clone(),
+        new_root: canon.clone(),
+        old_common_git_dir: Some(PathBuf::from("relative/.git")),
+        config_dir: cfg.clone(),
+    })
+    .expect_err("relative --old-common-git-dir must be rejected");
+    assert!(rel_err.contains("--old-common-git-dir"), "{rel_err}");
+
+    let nl_err = rebind_workspace(&RebindOptions {
+        old_root: canon.clone(),
+        new_root: canon,
+        old_common_git_dir: Some(PathBuf::from("/tmp/bad\n/.git")),
+        config_dir: cfg,
+    })
+    .expect_err("multiline --old-common-git-dir must be rejected");
+    assert!(nl_err.contains("line break"), "{nl_err}");
+}
+
+fn seed_campaign_supervisor(
+    state_dir: &Path,
+    repo_root: &Path,
+    dag_id: &str,
+    in_repo_wt: &Path,
+    external_wt: &Path,
+) -> PathBuf {
+    use waylode_lib::campaigns::{CampaignDag, CampaignDagSupervisor, CampaignNode, NodeRole};
+    let mut node_in_repo =
+        CampaignNode::new("node-1", "task-1", vec![], "claude", NodeRole::Author);
+    node_in_repo.worktree_path = Some(in_repo_wt.to_string_lossy().into_owned());
+    let mut node_external = CampaignNode::new(
+        "node-2",
+        "task-2",
+        vec!["node-1".into()],
+        "codex",
+        NodeRole::Verifier,
+    );
+    node_external.worktree_path = Some(external_wt.to_string_lossy().into_owned());
+    let dag = CampaignDag {
+        id: dag_id.to_string(),
+        title: "Portable Campaign".to_string(),
+        repo_path: repo_root.to_string_lossy().into_owned(),
+        base_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        max_concurrency: 2,
+        nodes: vec![node_in_repo, node_external],
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_001_000,
+    };
+    let supervisor = CampaignDagSupervisor::new(dag).unwrap();
+    let common_git = repo_root.join(".git").canonicalize().unwrap();
+    let dir = waylode_lib::path_layout::repo_records_dir_in(
+        state_dir,
+        waylode_lib::path_layout::CAMPAIGN_RECORDS,
+        &common_git,
+    )
+    .unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{dag_id}.json"));
+    fs::write(&file, serde_json::to_vec_pretty(&supervisor).unwrap()).unwrap();
+    file
+}
+
+fn seed_restack_record(state_dir: &Path, repo_root: &Path, record_id: &str) -> PathBuf {
+    let common_git = repo_root.join(".git").canonicalize().unwrap();
+    let dir = waylode_lib::path_layout::repo_records_dir_in(
+        state_dir,
+        waylode_lib::path_layout::RESTACK_RECORDS,
+        &common_git,
+    )
+    .unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let payload = serde_json::json!({
+        "record": {
+            "id": record_id,
+            "created_at_ms": 1_700_000_000_000u64,
+            "target_branch": "main",
+            "snapshot_ref": "refs/gitpulse/ops/1",
+            "finished": true,
+            "undone": false,
+            "by_hand": false,
+            "undo_held": false,
+            "undo_left": [],
+            "interrupted": false,
+            "steps": [
+                {
+                    "branch": "feat-a",
+                    "onto": "main",
+                    "fork_point": "1111111111111111111111111111111111111111",
+                    "old_tip": "2222222222222222222222222222222222222222",
+                    "new_tip": "3333333333333333333333333333333333333333",
+                    "status": "restacked",
+                    "note": null,
+                    "settled": []
+                }
+            ]
+        },
+        "stack_before": [],
+        "pid": 12345u32,
+        "pid_start_ns": null,
+        "pid_identity": null
+    });
+    let file = dir.join(format!("{record_id}.json"));
+    fs::write(&file, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    file
+}
+
+#[test]
+fn export_import_rebind_round_trips_campaign_and_restack_records() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("host-a/project");
+    let cfg_a = tmp.path().join("state-a");
+    create_minimal_git_repo(&repo_a);
+    fs::create_dir_all(&cfg_a).unwrap();
+    let repo_a = repo_a.canonicalize().unwrap();
+
+    let in_repo_wt_a = repo_a.join(".worktrees/wt-1");
+    let external_wt = tmp.path().join("external-worktrees/keep-me");
+    seed_campaign_supervisor(&cfg_a, &repo_a, "camp-alpha", &in_repo_wt_a, &external_wt);
+    seed_restack_record(&cfg_a, &repo_a, "1700000000-1");
+
+    let archive = tmp.path().join("state.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: repo_a.clone(),
+        config_dir: cfg_a.clone(),
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .unwrap();
+    assert!(export_rep.ok);
+    assert_eq!(export_rep.campaigns_exported, 1);
+    assert_eq!(export_rep.restacks_exported, 1);
+    assert!(export_rep
+        .included_stores
+        .contains(&"campaigns".to_string()));
+    assert!(export_rep.included_stores.contains(&"restacks".to_string()));
+
+    let repo_b = tmp.path().join("host-b/rebuilt/project");
+    let cfg_b = tmp.path().join("state-b");
+    create_minimal_git_repo(&repo_b);
+    fs::create_dir_all(&cfg_b).unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive.clone(),
+        repo_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .unwrap();
+    assert!(import_rep.ok);
+    assert_eq!(import_rep.campaigns_imported, 1);
+    assert_eq!(import_rep.restacks_imported, 1);
+    assert!(import_rep
+        .restored_stores
+        .contains(&"campaigns".to_string()));
+    assert!(import_rep.restored_stores.contains(&"restacks".to_string()));
+
+    // Running import again with no_replace: true must refuse to overwrite existing
+    // campaign or restack records at the destination key.
+    let err = import_workspace(&ImportOptions {
+        archive_path: archive.clone(),
+        repo_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("--no-replace"),
+        "expected --no-replace refusal, got: {err}"
+    );
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: repo_a.clone(),
+        new_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: None,
+    })
+    .unwrap();
+    assert!(rebind_rep.ok);
+    assert_eq!(rebind_rep.campaigns_rebound, 1);
+    assert_eq!(rebind_rep.restacks_rebound, 0);
+
+    let git_b = repo_b.join(".git").canonicalize().unwrap();
+    let camp_file = waylode_lib::path_layout::repo_records_dir_in(
+        &cfg_b,
+        waylode_lib::path_layout::CAMPAIGN_RECORDS,
+        &git_b,
+    )
+    .unwrap()
+    .join("camp-alpha.json");
+    let restack_file = waylode_lib::path_layout::repo_records_dir_in(
+        &cfg_b,
+        waylode_lib::path_layout::RESTACK_RECORDS,
+        &git_b,
+    )
+    .unwrap()
+    .join("1700000000-1.json");
+    assert!(camp_file.is_file());
+    assert!(restack_file.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&camp_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&restack_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let sup: waylode_lib::campaigns::CampaignDagSupervisor =
+        serde_json::from_slice(&fs::read(&camp_file).unwrap()).unwrap();
+    assert_eq!(sup.dag.repo_path, repo_b.to_string_lossy());
+    assert_eq!(
+        sup.dag.nodes[0].worktree_path.as_deref(),
+        Some(repo_b.join(".worktrees/wt-1").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        sup.dag.nodes[1].worktree_path.as_deref(),
+        Some(external_wt.to_string_lossy().as_ref()),
+        "external worktree_path outside old_root must remain unchanged"
+    );
+}
+
+#[test]
+fn rebind_workspace_moves_campaign_and_restack_records_when_old_root_is_gone() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_old = tmp.path().join("old-location/repo");
+    let repo_new = tmp.path().join("new-location/repo");
+    let cfg = tmp.path().join("state");
+    create_minimal_git_repo(&repo_old);
+    fs::create_dir_all(&cfg).unwrap();
+    let repo_old_canon = repo_old.canonicalize().unwrap();
+    let old_git = repo_old_canon.join(".git").canonicalize().unwrap();
+
+    let in_repo_wt = repo_old_canon.join(".worktrees/lane-1");
+    let external_wt = tmp.path().join("outside/lane-ext");
+    let old_camp_file = seed_campaign_supervisor(
+        &cfg,
+        &repo_old_canon,
+        "camp-move",
+        &in_repo_wt,
+        &external_wt,
+    );
+    let old_restack_file = seed_restack_record(&cfg, &repo_old_canon, "1700000001-2");
+    let old_camp_dir = old_camp_file.parent().unwrap().to_path_buf();
+    let old_restack_dir = old_restack_file.parent().unwrap().to_path_buf();
+
+    // Move the repository on disk so old_root no longer exists.
+    fs::create_dir_all(repo_new.parent().unwrap()).unwrap();
+    fs::rename(&repo_old_canon, &repo_new).unwrap();
+    assert!(!repo_old_canon.exists());
+    let repo_new_canon = repo_new.canonicalize().unwrap();
+    let new_git = repo_new_canon.join(".git").canonicalize().unwrap();
+    assert_ne!(old_git, new_git);
+
+    let rep = rebind_workspace(&RebindOptions {
+        old_root: repo_old_canon.clone(),
+        new_root: repo_new_canon.clone(),
+        config_dir: cfg.clone(),
+        old_common_git_dir: None,
+    })
+    .unwrap();
+    assert!(rep.ok);
+    assert_eq!(rep.campaigns_rebound, 1);
+    assert_eq!(rep.restacks_rebound, 1);
+
+    // Old files and empty old hash directories must be gone (zero orphaned records).
+    assert!(
+        !old_camp_file.exists(),
+        "old campaign record must be removed"
+    );
+    assert!(
+        !old_restack_file.exists(),
+        "old restack record must be removed"
+    );
+    assert!(
+        !old_camp_dir.exists(),
+        "empty old campaign hash dir must be removed"
+    );
+    assert!(
+        !old_restack_dir.exists(),
+        "empty old restack hash dir must be removed"
+    );
+
+    // New files must exist under the new hash key with rewritten paths.
+    let new_camp_file = waylode_lib::path_layout::repo_records_dir_in(
+        &cfg,
+        waylode_lib::path_layout::CAMPAIGN_RECORDS,
+        &new_git,
+    )
+    .unwrap()
+    .join("camp-move.json");
+    let new_restack_file = waylode_lib::path_layout::repo_records_dir_in(
+        &cfg,
+        waylode_lib::path_layout::RESTACK_RECORDS,
+        &new_git,
+    )
+    .unwrap()
+    .join("1700000001-2.json");
+    assert!(new_camp_file.is_file());
+    assert!(new_restack_file.is_file());
+
+    let sup: waylode_lib::campaigns::CampaignDagSupervisor =
+        serde_json::from_slice(&fs::read(&new_camp_file).unwrap()).unwrap();
+    assert_eq!(sup.dag.repo_path, repo_new_canon.to_string_lossy());
+    assert_eq!(
+        sup.dag.nodes[0].worktree_path.as_deref(),
+        Some(
+            repo_new_canon
+                .join(".worktrees/lane-1")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(
+        sup.dag.nodes[1].worktree_path.as_deref(),
+        Some(external_wt.to_string_lossy().as_ref())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn export_rejects_symlinked_campaign_record() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let cfg = tmp.path().join("state");
+    create_minimal_git_repo(&repo);
+    fs::create_dir_all(&cfg).unwrap();
+    let repo = repo.canonicalize().unwrap();
+    let git_dir = repo.join(".git").canonicalize().unwrap();
+
+    let camp_dir = waylode_lib::path_layout::repo_records_dir_in(
+        &cfg,
+        waylode_lib::path_layout::CAMPAIGN_RECORDS,
+        &git_dir,
+    )
+    .unwrap();
+    fs::create_dir_all(&camp_dir).unwrap();
+    let outside = tmp.path().join("secret.json");
+    fs::write(&outside, "{}").unwrap();
+    std::os::unix::fs::symlink(&outside, camp_dir.join("evil.json")).unwrap();
+
+    let err = export_workspace(&ExportOptions {
+        repo_root: repo,
+        config_dir: cfg,
+        output_archive: tmp.path().join("out.tar"),
+        include_index: false,
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("symbolic link"),
+        "expected symlink refusal, got: {err}"
+    );
+}
+
+#[test]
+fn pack_and_unpack_round_trip_campaign_and_restack_records() {
+    use waylode_lib::workspace_pack::{
+        pack_workspace, unpack_workspace, PackOptions, UnpackOptions,
+    };
+
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("pack-a/repo");
+    let profile_a = tmp.path().join("profile-a");
+    create_minimal_git_repo(&repo_a);
+    fs::create_dir_all(&profile_a).unwrap();
+    let repo_a = repo_a.canonicalize().unwrap();
+
+    let in_repo_wt_a = repo_a.join(".worktrees/wt-pack");
+    let external_wt = tmp.path().join("external-wt/untouched");
+    seed_campaign_supervisor(
+        &profile_a,
+        &repo_a,
+        "camp-pack",
+        &in_repo_wt_a,
+        &external_wt,
+    );
+    seed_restack_record(&profile_a, &repo_a, "1700000002-9");
+
+    let archive = tmp.path().join("workspace.wpack");
+    let pack_rep = pack_workspace(&PackOptions {
+        repo_path: repo_a.clone(),
+        out_path: archive.clone(),
+        profile_dir: profile_a.clone(),
+        include_refs: false,
+    })
+    .unwrap();
+    assert_eq!(pack_rep.campaigns_packed, 1);
+    assert_eq!(pack_rep.restacks_packed, 1);
+    assert!(pack_rep
+        .entries
+        .contains(&"campaigns/camp-pack.json".to_string()));
+    assert!(pack_rep
+        .entries
+        .contains(&"restacks/1700000002-9.json".to_string()));
+
+    let repo_b = tmp.path().join("pack-b/moved/repo");
+    let profile_b = tmp.path().join("profile-b");
+    create_minimal_git_repo(&repo_b);
+    fs::create_dir_all(&profile_b).unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+
+    let unpack_rep = unpack_workspace(&UnpackOptions {
+        archive_path: archive.clone(),
+        dest_repo_path: repo_b.clone(),
+        profile_dir: profile_b.clone(),
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(unpack_rep.campaigns_unpacked, 1);
+    assert_eq!(unpack_rep.restacks_unpacked, 1);
+    assert_eq!(unpack_rep.campaigns_rebound, 1);
+
+    let git_b = repo_b.join(".git").canonicalize().unwrap();
+    let camp_b = waylode_lib::path_layout::repo_records_dir_in(
+        &profile_b,
+        waylode_lib::path_layout::CAMPAIGN_RECORDS,
+        &git_b,
+    )
+    .unwrap()
+    .join("camp-pack.json");
+    let restack_b = waylode_lib::path_layout::repo_records_dir_in(
+        &profile_b,
+        waylode_lib::path_layout::RESTACK_RECORDS,
+        &git_b,
+    )
+    .unwrap()
+    .join("1700000002-9.json");
+    assert!(camp_b.is_file());
+    assert!(restack_b.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&camp_b).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&restack_b).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let sup: waylode_lib::campaigns::CampaignDagSupervisor =
+        serde_json::from_slice(&fs::read(&camp_b).unwrap()).unwrap();
+    assert_eq!(sup.dag.repo_path, repo_b.to_string_lossy());
+    assert_eq!(
+        sup.dag.nodes[0].worktree_path.as_deref(),
+        Some(repo_b.join(".worktrees/wt-pack").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        sup.dag.nodes[1].worktree_path.as_deref(),
+        Some(external_wt.to_string_lossy().as_ref())
+    );
+
+    // Unpacking again with force: false must refuse to overwrite existing campaign/restack records.
+    let err = unpack_workspace(&UnpackOptions {
+        archive_path: archive.clone(),
+        dest_repo_path: repo_b.clone(),
+        profile_dir: profile_b.clone(),
+        force: false,
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("--force"),
+        "expected --force refusal, got: {err}"
+    );
+
+    // Unpacking again with force: true must succeed.
+    let force_rep = unpack_workspace(&UnpackOptions {
+        archive_path: archive,
+        dest_repo_path: repo_b,
+        profile_dir: profile_b,
+        force: true,
+    })
+    .unwrap();
+    assert_eq!(force_rep.campaigns_unpacked, 1);
+    assert_eq!(force_rep.restacks_unpacked, 1);
+}
+
+#[test]
+fn unpack_rejects_corrupt_json_and_path_traversal_for_campaign_and_restack_records() {
+    use std::io::Write as _;
+    use waylode_lib::workspace_pack::{
+        unpack_workspace, PackEntry, PackEntryKind, UnpackOptions, WorkspacePackManifest,
+    };
+
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_b = tmp.path().join("dest-repo");
+    let profile_b = tmp.path().join("dest-profile");
+    create_minimal_git_repo(&repo_b);
+    fs::create_dir_all(&profile_b).unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+
+    let write_pack = |archive: &Path, kind: PackEntryKind, rel_path: &str, payload: &[u8]| {
+        let manifest = WorkspacePackManifest {
+            format_version: 1,
+            repo_id: "repo:11111111-2222-4333-8444-555555555558".to_owned(),
+            repo_name: "dest-repo".to_owned(),
+            source_repo_root: "/old/repo".to_owned(),
+            source_common_git_dir: Some("/old/repo/.git".to_owned()),
+            created_at_unix_secs: 1,
+            includes_refs: false,
+            entries: vec![PackEntry {
+                kind,
+                rel_path: rel_path.to_owned(),
+                size: payload.len() as u64,
+                sha256: sha256_hex(payload),
+            }],
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let mut f = fs::File::create(archive).unwrap();
+        f.write_all(b"WAYLODE_WORKSPACE_PACK_V1\n").unwrap();
+        f.write_all(&(manifest_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        f.write_all(&manifest_bytes).unwrap();
+        f.write_all(payload).unwrap();
+    };
+
+    // 1. Corrupt campaign JSON
+    let corrupt_camp = tmp.path().join("corrupt-camp.wpack");
+    write_pack(
+        &corrupt_camp,
+        PackEntryKind::CampaignRecordJson,
+        "campaigns/camp-bad.json",
+        b"{not valid json",
+    );
+    let err = unpack_workspace(&UnpackOptions {
+        archive_path: corrupt_camp,
+        dest_repo_path: repo_b.clone(),
+        profile_dir: profile_b.clone(),
+        force: false,
+    })
+    .unwrap_err();
+    assert!(err.contains("campaign record"), "got: {err}");
+
+    // 2. Path traversal in restack record rel_path
+    let traversal_restack = tmp.path().join("traversal-restack.wpack");
+    write_pack(
+        &traversal_restack,
+        PackEntryKind::RestackRecordJson,
+        "restacks/../escape.json",
+        b"{}",
+    );
+    let err = unpack_workspace(&UnpackOptions {
+        archive_path: traversal_restack,
+        dest_repo_path: repo_b.clone(),
+        profile_dir: profile_b.clone(),
+        force: false,
+    })
+    .unwrap_err();
+    assert!(err.contains("unsafe"), "got: {err}");
+
+    // Nothing should have been written to destination profile or git dir.
+    assert!(!repo_b.join(".git/waylode-repo-id").exists());
+    assert!(!profile_b.join("campaigns").exists());
+    assert!(!profile_b.join("restacks").exists());
+}
+
+#[test]
+fn export_import_rebind_roundtrips_campaign_and_restack_sqlite_store() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("host-a").join("repo");
+    let repo_b = tmp.path().join("host-b").join("moved-repo");
+    let cfg_a = tmp.path().join("cfg-a");
+    let cfg_b = tmp.path().join("cfg-b");
+    fs::create_dir_all(&cfg_a).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_a);
+    create_minimal_git_repo(&repo_b);
+    let repo_a = repo_a.canonicalize().unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+
+    let repo_id =
+        waylode_lib::portable_repo_id::ensure_for_checkout(&repo_a).expect("portable_repo_id");
+    let db_a = waylode_lib::repo_records_store::db_path_in(&cfg_a);
+    let conn = waylode_lib::repo_records_store::open_db(&db_a).unwrap();
+    let camp_payload = serde_json::json!({
+        "dag": {
+            "id": "camp-migrate",
+            "title": "Migrate",
+            "repo_path": repo_a.to_string_lossy(),
+            "base_oid": "a".repeat(40),
+            "max_concurrency": 2,
+            "nodes": [
+                {
+                    "id": "n1",
+                    "worktree_path": repo_a.join(".worktrees/n1").to_string_lossy()
+                }
+            ],
+            "created_at_ms": 1,
+            "updated_at_ms": 2
+        }
+    })
+    .to_string();
+    waylode_lib::repo_records_store::put_campaign(
+        &conn,
+        &repo_id,
+        "camp-migrate",
+        &camp_payload,
+        2,
+    )
+    .unwrap();
+    waylode_lib::repo_records_store::put_restack(
+        &conn,
+        &repo_id,
+        "1000-1",
+        r#"{"record":{"id":"1000-1","created_at_ms":1000}}"#,
+        1000,
+    )
+    .unwrap();
+    drop(conn);
+
+    let archive = tmp.path().join("records-roundtrip.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: repo_a.clone(),
+        config_dir: cfg_a.clone(),
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .unwrap();
+    assert!(
+        export_rep
+            .included_stores
+            .iter()
+            .any(|s| s == waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE),
+        "expected repo-records.v1.sqlite in {:?}",
+        export_rep.included_stores
+    );
+
+    // `no_replace: true` must refuse to overwrite an existing profile's repo-records DB.
+    let existing_cfg = tmp.path().join("existing-cfg");
+    fs::create_dir_all(&existing_cfg).unwrap();
+    let existing_db = waylode_lib::repo_records_store::db_path_in(&existing_cfg);
+    let _ = waylode_lib::repo_records_store::open_db(&existing_db).unwrap();
+    let err = import_workspace(&ImportOptions {
+        archive_path: archive.clone(),
+        repo_root: repo_b.clone(),
+        config_dir: existing_cfg,
+        no_replace: true,
+    })
+    .unwrap_err();
+    assert!(
+        err.contains(waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE),
+        "{err}"
+    );
+
+    // Clean import into cfg_b restores both DB and portable_repo_id.
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .unwrap();
+    assert!(import_rep
+        .restored_stores
+        .iter()
+        .any(|s| s == waylode_lib::repo_records_store::REPO_RECORDS_DB_FILE));
+    assert_eq!(
+        waylode_lib::portable_repo_id::read_for_checkout(&repo_b).as_deref(),
+        Some(repo_id.as_str())
+    );
+
+    // Rebind updates repo_path and in-repo worktree_path atomically.
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: repo_a,
+        new_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: None,
+    })
+    .unwrap();
+    assert!(rebind_rep.ok);
+    assert_eq!(rebind_rep.campaign_rows_updated, 1);
+
+    let db_b = waylode_lib::repo_records_store::db_path_in(&cfg_b);
+    let conn_b = waylode_lib::repo_records_store::open_db(&db_b).unwrap();
+    let raw = waylode_lib::repo_records_store::get_campaign(&conn_b, &repo_id, "camp-migrate")
+        .unwrap()
+        .expect("campaign must survive roundtrip");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["dag"]["repo_path"].as_str().unwrap(),
+        repo_b.to_string_lossy()
+    );
+    assert_eq!(
+        parsed["dag"]["nodes"][0]["worktree_path"].as_str().unwrap(),
+        repo_b.join(".worktrees/n1").to_string_lossy()
+    );
+    assert!(
+        waylode_lib::repo_records_store::has_restack(&conn_b, &repo_id, "1000-1").unwrap(),
+        "restack record must survive roundtrip"
+    );
+}
+
+/// The records store of `config_dir`, opened as Waylode opens it.
+fn records_store(config_dir: &Path) -> rusqlite::Connection {
+    use waylode_lib::repo_records_store::{db_path_in, open_db};
+    open_db(&db_path_in(config_dir)).unwrap()
+}
+
+/// `dag.repo_path` of a stored campaign.
+fn stored_campaign_root(conn: &rusqlite::Connection, repo_id: &str, id: &str) -> Option<String> {
+    let raw = waylode_lib::repo_records_store::get_campaign(conn, repo_id, id).unwrap()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    Some(value["dag"]["repo_path"].as_str().unwrap().to_owned())
+}
+
+/// A store takes in the files found by the old path, which no later open would look for,
+/// and a campaign of its own with the same ID stops the rebind with nothing changed.
+#[test]
+fn rebind_takes_unimported_records_into_the_store_and_refuses_a_collision() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_old, repo_new) = (tmp.path().join("old/repo"), tmp.path().join("new/repo"));
+    let cfg = tmp.path().join("state");
+    create_minimal_git_repo(&repo_old);
+    fs::create_dir_all(&cfg).unwrap();
+    let repo_old = repo_old.canonicalize().unwrap();
+    let outside = tmp.path().join("outside");
+    let campaign =
+        seed_campaign_supervisor(&cfg, &repo_old, "camp-1", &repo_old.join("wt"), &outside);
+    let restack = seed_restack_record(&cfg, &repo_old, "1700000001-2");
+    let repo_id = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_old).unwrap();
+    let conn = records_store(&cfg);
+    let other = r#"{"dag":{"repo_path":"/elsewhere"}}"#;
+    waylode_lib::repo_records_store::put_campaign(&conn, &repo_id, "camp-1", other, 1).unwrap();
+
+    fs::create_dir_all(repo_new.parent().unwrap()).unwrap();
+    fs::rename(&repo_old, &repo_new).unwrap();
+    let repo_new = repo_new.canonicalize().unwrap();
+    let options = RebindOptions {
+        old_root: repo_old,
+        new_root: repo_new.clone(),
+        config_dir: cfg.clone(),
+        old_common_git_dir: None,
+    };
+    let error = rebind_workspace(&options).unwrap_err();
+    assert!(error.contains("camp-1"), "{error}");
+    assert_eq!(
+        stored_campaign_root(&conn, &repo_id, "camp-1").as_deref(),
+        Some("/elsewhere")
+    );
+    assert!(campaign.is_file() && restack.is_file());
+
+    conn.execute("DELETE FROM campaigns", []).unwrap();
+    drop(conn);
+    let report = rebind_workspace(&options).unwrap();
+    assert_eq!((report.campaigns_rebound, report.restacks_rebound), (1, 1));
+    let conn = records_store(&cfg);
+    assert_eq!(
+        stored_campaign_root(&conn, &repo_id, "camp-1").as_deref(),
+        repo_new.to_str()
+    );
+    let has_restack = waylode_lib::repo_records_store::has_restack;
+    assert!(has_restack(&conn, &repo_id, "1700000001-2").unwrap());
+    assert!(
+        campaign.is_file() && restack.is_file(),
+        "originals are kept"
+    );
+
+    // Taken in once: a record removed since does not come back.
+    conn.execute("DELETE FROM restacks", []).unwrap();
+    drop(conn);
+    let report = rebind_workspace(&options).unwrap();
+    assert_eq!((report.campaigns_rebound, report.restacks_rebound), (0, 0));
+    assert!(!has_restack(&records_store(&cfg), &repo_id, "1700000001-2").unwrap());
+}
+
+/// Records at the old path belong to the repository that is still there.
+#[test]
+fn rebind_leaves_the_records_of_a_repository_still_at_the_old_root() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_old, repo_new) = (tmp.path().join("old/repo"), tmp.path().join("new/repo"));
+    let cfg = tmp.path().join("state");
+    create_minimal_git_repo(&repo_old);
+    create_minimal_git_repo(&repo_new);
+    fs::create_dir_all(&cfg).unwrap();
+    let repo_old = repo_old.canonicalize().unwrap();
+    let restack = seed_restack_record(&cfg, &repo_old, "1700000001-2");
+    let report = rebind_workspace(&RebindOptions {
+        old_root: repo_old,
+        new_root: repo_new,
+        config_dir: cfg,
+        old_common_git_dir: None,
+    })
+    .unwrap();
+    assert_eq!(report.restacks_rebound, 0);
+    assert_eq!(report.records_left_at_old_root, 1);
+    assert!(restack.is_file());
+}
+
+/// An archive carries the files that the store has not imported, and only those: the
+/// originals of imported ones would bring back what was removed since.
+#[test]
+fn export_carries_unimported_records_and_import_puts_them_in_the_store() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_a, repo_b) = (tmp.path().join("a/repo"), tmp.path().join("b/repo"));
+    let (cfg_a, cfg_b) = (tmp.path().join("cfg-a"), tmp.path().join("cfg-b"));
+    for dir in [&repo_a, &repo_b] {
+        create_minimal_git_repo(dir);
+    }
+    for dir in [&cfg_a, &cfg_b] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let repo_a = repo_a.canonicalize().unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+    let id_a = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_a).unwrap();
+    let id_b = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_b).unwrap();
+    assert_ne!(id_a, id_b);
+
+    let imported = seed_restack_record(&cfg_a, &repo_a, "1700000001-1");
+    let key = imported.parent().unwrap().file_name().unwrap();
+    records_store(&cfg_a)
+        .execute(
+            "INSERT INTO legacy_imports (repo_id, kind, legacy_key, imported_at_ms)
+             VALUES (?1, 'restacks', ?2, 1)",
+            [id_a.as_str(), key.to_str().unwrap()],
+        )
+        .unwrap();
+    seed_campaign_supervisor(
+        &cfg_a,
+        &repo_a,
+        "camp-1",
+        &repo_a.join("wt"),
+        &tmp.path().join("outside"),
+    );
+
+    let archive = tmp.path().join("records.tar");
+    let export = export_workspace(&ExportOptions {
+        repo_root: repo_a.clone(),
+        config_dir: cfg_a.clone(),
+        output_archive: archive.clone(),
+        include_index: false,
+    })
+    .unwrap();
+    assert_eq!(
+        (export.campaigns_exported, export.restacks_exported),
+        (1, 0)
+    );
+
+    // The destination keeps the ID it has, and the records are stored under it.
+    let import = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        no_replace: true,
+    })
+    .unwrap();
+    assert_eq!(import.campaigns_imported, 1);
+    assert_eq!(
+        waylode_lib::portable_repo_id::read_for_checkout(&repo_b),
+        Some(id_b.clone())
+    );
+    let conn = records_store(&cfg_b);
+    assert!(stored_campaign_root(&conn, &id_b, "camp-1").is_some());
+    assert!(stored_campaign_root(&conn, &id_a, "camp-1").is_none());
+    drop(conn);
+
+    let report = rebind_workspace(&RebindOptions {
+        old_root: repo_a,
+        new_root: repo_b.clone(),
+        config_dir: cfg_b.clone(),
+        old_common_git_dir: None,
+    })
+    .unwrap();
+    assert_eq!(report.campaign_rows_updated, 1);
+    assert_eq!(
+        stored_campaign_root(&records_store(&cfg_b), &id_b, "camp-1").as_deref(),
+        repo_b.to_str()
+    );
+}
+
+/// A pack of files only, unpacked where a store already is, goes into that store, and the
+/// records the repository had there follow it to the archive's ID.
+#[test]
+fn unpack_adds_records_to_the_store_that_is_there() {
+    use waylode_lib::repo_records_store::{has_restack, put_restack};
+    use waylode_lib::workspace_pack::{
+        pack_workspace, unpack_workspace, PackOptions, UnpackOptions,
+    };
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_a, repo_b) = (tmp.path().join("a/repo"), tmp.path().join("b/repo"));
+    let (cfg_a, cfg_b) = (tmp.path().join("cfg-a"), tmp.path().join("cfg-b"));
+    for dir in [&repo_a, &repo_b] {
+        create_minimal_git_repo(dir);
+    }
+    for dir in [&cfg_a, &cfg_b] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let repo_a = repo_a.canonicalize().unwrap();
+    let repo_b = repo_b.canonicalize().unwrap();
+    let outside = tmp.path().join("outside");
+    seed_campaign_supervisor(&cfg_a, &repo_a, "camp-1", &repo_a.join("wt"), &outside);
+    let id_a = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_a).unwrap();
+    let id_b = waylode_lib::portable_repo_id::ensure_for_checkout(&repo_b).unwrap();
+    let conn = records_store(&cfg_b);
+    put_restack(&conn, &id_b, "1000-1", "{}", 1000).unwrap();
+    drop(conn);
+
+    let archive = tmp.path().join("records.wpack");
+    let pack = pack_workspace(&PackOptions {
+        repo_path: repo_a,
+        out_path: archive.clone(),
+        profile_dir: cfg_a,
+        include_refs: false,
+    })
+    .unwrap();
+    assert_eq!(pack.campaigns_packed, 1);
+    let unpack = unpack_workspace(&UnpackOptions {
+        archive_path: archive,
+        dest_repo_path: repo_b.clone(),
+        profile_dir: cfg_b.clone(),
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(unpack.campaigns_unpacked, 1);
+    let conn = records_store(&cfg_b);
+    assert_eq!(
+        stored_campaign_root(&conn, &id_a, "camp-1").as_deref(),
+        repo_b.to_str()
+    );
+    assert!(has_restack(&conn, &id_a, "1000-1").unwrap());
 }

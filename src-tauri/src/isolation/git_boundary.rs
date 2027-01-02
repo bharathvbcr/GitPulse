@@ -80,14 +80,16 @@ fn sanitize_lane_leaf(lane_id: &str) -> String {
 /// Precedence:
 /// 1. Explicit lane-root override (`WAYLODE_CONTAINER_LANE_ROOT` / `GITPULSE_CONTAINER_LANE_ROOT`) -> `<override>/<leaf>`
 /// 2. `WAYLODE_CONFIG_DIR` / `GITPULSE_CONFIG_DIR` -> `<config_dir>/container-lanes/<leaf>`
-/// 3. `XDG_STATE_HOME` -> `<xdg_state>/waylode/container-lanes/<leaf>`
-/// 4. `XDG_DATA_HOME` -> `<xdg_data>/waylode/container-lanes/<leaf>`
-/// 5. `$HOME` (via `env_compat::xdg_base`) -> `<home>/.waylode/container-lanes/<leaf>`
-/// 6. Fallback -> `/tmp/waylode-container-lanes/<leaf>`
+/// 3. `path_layout::state_dir()` (`WAYLODE_STATE_DIR` / `<WAYLODE_HOME>/state` / platform state dir) -> `<state_dir>/container-lanes/<leaf>`
+/// 4. `XDG_STATE_HOME` -> `<xdg_state>/waylode/container-lanes/<leaf>`
+/// 5. `XDG_DATA_HOME` -> `<xdg_data>/waylode/container-lanes/<leaf>`
+/// 6. `$HOME` (via `env_compat::xdg_base`) -> `<home>/.waylode/container-lanes/<leaf>`
+/// 7. Fallback -> `/tmp/waylode-container-lanes/<leaf>`
 pub(crate) fn resolve_container_lane_root(
     lane_id: &str,
     explicit_override: Option<OsString>,
     waylode_config_dir: Option<OsString>,
+    waylode_state_dir: Option<OsString>,
     xdg_state_home: Option<OsString>,
     xdg_data_home: Option<OsString>,
     home: Option<OsString>,
@@ -99,6 +101,9 @@ pub(crate) fn resolve_container_lane_root(
     }
     if let Some(cfg) = env_compat::absolute_base(waylode_config_dir) {
         return cfg.join("container-lanes").join(leaf);
+    }
+    if let Some(state) = env_compat::absolute_base(waylode_state_dir) {
+        return state.join("container-lanes").join(leaf);
     }
     if let Some(state) = env_compat::absolute_base(xdg_state_home) {
         return state.join("waylode").join("container-lanes").join(leaf);
@@ -147,6 +152,7 @@ pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
             "GITPULSE_CONTAINER_LANE_ROOT",
         ),
         env_compat::var_os_compat("WAYLODE_CONFIG_DIR", "GITPULSE_CONFIG_DIR"),
+        crate::path_layout::state_dir().map(PathBuf::into_os_string),
         std::env::var_os("XDG_STATE_HOME"),
         std::env::var_os("XDG_DATA_HOME"),
         std::env::var_os("HOME"),
@@ -1599,40 +1605,57 @@ mod tests {
                 "lane-1",
                 os("/custom/lanes"),
                 os("/cfg/waylode"),
+                os("/state/waylode"),
                 os("/xdg/state"),
                 os("/xdg/data"),
                 os("/home/u"),
             ),
             PathBuf::from("/custom/lanes/lane-1")
         );
-        // 2. WAYLODE_CONFIG_DIR wins over XDG and HOME.
+        // 2. WAYLODE_CONFIG_DIR wins over state_dir, XDG, and HOME.
         assert_eq!(
             resolve_container_lane_root(
                 "lane-1",
                 os("relative/ignored"),
                 os("/cfg/waylode"),
+                os("/state/waylode"),
                 os("/xdg/state"),
                 os("/xdg/data"),
                 os("/home/u"),
             ),
             PathBuf::from("/cfg/waylode/container-lanes/lane-1")
         );
-        // 3. XDG_STATE_HOME wins over XDG_DATA_HOME and HOME.
+        // 3. path_layout::state_dir() wins over XDG and HOME.
         assert_eq!(
             resolve_container_lane_root(
                 "lane-1",
                 None,
                 os("rel-cfg"),
+                os("/state/waylode"),
+                os("/xdg/state"),
+                os("/xdg/data"),
+                os("/home/u"),
+            ),
+            PathBuf::from("/state/waylode/container-lanes/lane-1")
+        );
+        // 4. XDG_STATE_HOME wins over XDG_DATA_HOME and HOME.
+        assert_eq!(
+            resolve_container_lane_root(
+                "lane-1",
+                None,
+                os("rel-cfg"),
+                os("rel-state"),
                 os("/xdg/state"),
                 os("/xdg/data"),
                 os("/home/u"),
             ),
             PathBuf::from("/xdg/state/waylode/container-lanes/lane-1")
         );
-        // 4. XDG_DATA_HOME wins over HOME.
+        // 5. XDG_DATA_HOME wins over HOME.
         assert_eq!(
             resolve_container_lane_root(
                 "lane-1",
+                None,
                 None,
                 None,
                 os("rel-state"),
@@ -1641,16 +1664,85 @@ mod tests {
             ),
             PathBuf::from("/xdg/data/waylode/container-lanes/lane-1")
         );
-        // 5. HOME fallback.
+        // 6. HOME fallback.
         assert_eq!(
-            resolve_container_lane_root("lane-1", None, None, None, None, os("/home/u")),
+            resolve_container_lane_root("lane-1", None, None, None, None, None, os("/home/u")),
             PathBuf::from("/home/u/.waylode/container-lanes/lane-1")
         );
-        // 6. Relative/empty HOME falls back to /tmp/waylode-container-lanes.
+        // 7. Relative/empty HOME falls back to /tmp/waylode-container-lanes.
         assert_eq!(
-            resolve_container_lane_root("lane-1", None, None, None, None, os("rel-home")),
+            resolve_container_lane_root("lane-1", None, None, None, None, None, os("rel-home")),
             PathBuf::from("/tmp/waylode-container-lanes/lane-1")
         );
+    }
+
+    #[test]
+    fn default_container_lane_root_honors_waylode_home_and_state_dir() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let wl_home = root.path().join("wl-home");
+        let wl_state = root.path().join("wl-state");
+        let wl_cfg = root.path().join("wl-cfg");
+        let wl_lanes = root.path().join("wl-lanes");
+        let host = root.path().join("host-sentinel");
+
+        // WAYLODE_HOME alone routes to <WAYLODE_HOME>/state/container-lanes/<leaf>.
+        {
+            let _env = bind_env(&serial)
+                .set(crate::path_layout::WAYLODE_HOME_ENV, &wl_home)
+                .remove("WAYLODE_CONTAINER_LANE_ROOT")
+                .remove("GITPULSE_CONTAINER_LANE_ROOT")
+                .remove("WAYLODE_CONFIG_DIR")
+                .remove("GITPULSE_CONFIG_DIR")
+                .remove(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+                .set("HOME", &host)
+                .set("XDG_STATE_HOME", host.join("xdg-state"))
+                .set("XDG_DATA_HOME", host.join("xdg-data"));
+            assert_eq!(
+                default_container_lane_root("lane-a"),
+                wl_home.join("state").join("container-lanes").join("lane-a")
+            );
+        }
+
+        // WAYLODE_STATE_DIR overrides WAYLODE_HOME.
+        {
+            let _env = bind_env(&serial)
+                .set(crate::path_layout::WAYLODE_HOME_ENV, &wl_home)
+                .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, &wl_state)
+                .remove("WAYLODE_CONTAINER_LANE_ROOT")
+                .remove("GITPULSE_CONTAINER_LANE_ROOT")
+                .remove("WAYLODE_CONFIG_DIR")
+                .remove("GITPULSE_CONFIG_DIR");
+            assert_eq!(
+                default_container_lane_root("lane-a"),
+                wl_state.join("container-lanes").join("lane-a")
+            );
+        }
+
+        // WAYLODE_CONFIG_DIR wins over WAYLODE_STATE_DIR, and explicit lane root wins over all.
+        {
+            let _env = bind_env(&serial)
+                .set(crate::path_layout::WAYLODE_HOME_ENV, &wl_home)
+                .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, &wl_state)
+                .set("WAYLODE_CONFIG_DIR", &wl_cfg)
+                .remove("WAYLODE_CONTAINER_LANE_ROOT")
+                .remove("GITPULSE_CONTAINER_LANE_ROOT");
+            assert_eq!(
+                default_container_lane_root("lane-a"),
+                wl_cfg.join("container-lanes").join("lane-a")
+            );
+        }
+        {
+            let _env = bind_env(&serial)
+                .set(crate::path_layout::WAYLODE_HOME_ENV, &wl_home)
+                .set("WAYLODE_CONFIG_DIR", &wl_cfg)
+                .set("WAYLODE_CONTAINER_LANE_ROOT", &wl_lanes);
+            assert_eq!(
+                default_container_lane_root("lane-a"),
+                wl_lanes.join("lane-a")
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -18,7 +18,7 @@ use crate::engine::campaign_formal::{
     LeaseMode, LeaseScope, TargetCommitRecord,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo};
-use crate::fs_entry::{ensure_private_dir, read_bounded_nofollow, BoundedRead};
+use crate::fs_entry::{read_bounded_nofollow, BoundedRead};
 use crate::ipc_error::CommandError;
 use crate::path_layout::{repo_records_dir, CAMPAIGN_RECORDS};
 use serde::{Deserialize, Serialize};
@@ -1216,16 +1216,6 @@ pub(crate) fn record_files(dir: &Path) -> Result<Vec<PathBuf>, CampaignDagError>
     Ok(files)
 }
 
-/// The old records of `repo` that `kept`, the current ones, do not replace.
-pub(crate) fn old_record_files(
-    repo: &Path,
-    kept: &[PathBuf],
-) -> Result<Vec<PathBuf>, CampaignDagError> {
-    let mut files = record_files(&old_campaign_dir(repo)?)?;
-    files.retain(|old| !kept.iter().any(|path| path.file_name() == old.file_name()));
-    Ok(files)
-}
-
 fn read_supervisor(path: &Path) -> Result<Option<CampaignDagSupervisor>, CampaignDagError> {
     let bytes = match read_bounded_nofollow(path, MAX_RECORD_BYTES) {
         Ok(bytes) => bytes,
@@ -1235,6 +1225,38 @@ fn read_supervisor(path: &Path) -> Result<Option<CampaignDagSupervisor>, Campaig
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|e| io_error(format!("parse {}: {e}", path.display())))
+}
+
+/// Validates raw JSON bytes of a persisted [`CampaignDagSupervisor`] against its
+/// size bound, expected record ID, DAG structural invariants, and bulletin integrity.
+pub(crate) fn validate_campaign_record_bytes(
+    bytes: &[u8],
+    expected_id: &str,
+) -> Result<CampaignDagSupervisor, String> {
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(format!(
+            "campaign record {expected_id:?} exceeds maximum size ({MAX_RECORD_BYTES} bytes)"
+        ));
+    }
+    if !validate_identifier(expected_id) {
+        return Err(format!("invalid campaign record id {expected_id:?}"));
+    }
+    let sup: CampaignDagSupervisor = serde_json::from_slice(bytes)
+        .map_err(|e| format!("invalid campaign record JSON for {expected_id:?}: {e}"))?;
+    if sup.dag.id != expected_id {
+        return Err(format!(
+            "campaign record id {:?} does not match filename stem {expected_id:?}",
+            sup.dag.id
+        ));
+    }
+    sup.dag
+        .validate()
+        .map_err(|e| format!("invalid campaign DAG {expected_id:?}: {e}"))?;
+    sup.controller
+        .bulletin()
+        .verify_integrity()
+        .map_err(|e| format!("invalid campaign bulletin for {expected_id:?}: {e:?}"))?;
+    Ok(sup)
 }
 
 /// [`read_supervisor`] for a file in [`old_campaign_dir`], whatever the file itself
@@ -1253,7 +1275,8 @@ fn read_old_supervisor(path: &Path) -> Result<Option<CampaignDagSupervisor>, Cam
     Ok(Some(sup))
 }
 
-/// Resolves `<state_dir>/campaigns/<repo-key>/<dag_id>.json` safely.
+/// Resolves the unified SQLite store path (`<state_dir>/repo-records.v1.sqlite`)
+/// after validating `dag_id` and `repo_path`.
 pub fn resolve_campaign_dag_path(
     repo_path: &str,
     dag_id: &str,
@@ -1261,36 +1284,116 @@ pub fn resolve_campaign_dag_path(
     if !validate_identifier(dag_id) {
         return Err(CampaignDagError::InvalidCampaignId(dag_id.to_string()));
     }
-    let repo = validate_repo(repo_path)
+    let _repo = validate_repo(repo_path)
         .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
-    Ok(campaign_store_dir(&repo)?.join(format!("{dag_id}.json")))
+    crate::repo_records_store::db_path().map_err(CampaignDagError::Io)
 }
 
-/// Persists a [`CampaignDagSupervisor`] under `<state_dir>/campaigns/<repo-key>/<dag_id>.json`.
+/// Persists a [`CampaignDagSupervisor`] in the unified SQLite store
+/// (`<state_dir>/repo-records.v1.sqlite`) keyed by `(portable_repo_id, dag_id)`.
 pub fn save_supervisor(supervisor: &CampaignDagSupervisor) -> Result<PathBuf, CampaignDagError> {
-    let path = resolve_campaign_dag_path(&supervisor.dag.repo_path, &supervisor.dag.id)?;
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent).map_err(CampaignDagError::Io)?;
+    if !validate_identifier(&supervisor.dag.id) {
+        return Err(CampaignDagError::InvalidCampaignId(
+            supervisor.dag.id.clone(),
+        ));
+    }
+    let repo = validate_repo(&supervisor.dag.repo_path)
+        .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
+    let common = common_dir(&repo)?;
+    let repo_id = crate::repo_records_store::resolve_repo_id_for_write(&common)
+        .map_err(CampaignDagError::Io)?;
+    let db_path = crate::repo_records_store::db_path().map_err(CampaignDagError::Io)?;
+    let mut conn = crate::repo_records_store::open_db(&db_path).map_err(CampaignDagError::Io)?;
+    match crate::repo_records_store::import_legacy_campaigns(&mut conn, &repo_id, &common) {
+        Ok(outcome) => {
+            for (path, err) in outcome.errors {
+                log::warn!(
+                    target: "campaigns",
+                    "legacy campaign {} could not be imported: {err}",
+                    path.display()
+                );
+            }
+        }
+        Err(err) => log::warn!(target: "campaigns", "legacy campaign import failed: {err}"),
     }
     let json = serde_json::to_string_pretty(supervisor)
         .map_err(|e| io_error(format!("serialize campaign supervisor: {e}")))?;
-    crate::engine::agent_bus::write_durable_atomic_0600(&path, json.as_bytes())
-        .map_err(io_error)?;
-    Ok(path)
+    crate::repo_records_store::put_campaign(
+        &conn,
+        &repo_id,
+        &supervisor.dag.id,
+        &json,
+        supervisor.dag.updated_at_ms,
+    )
+    .map_err(CampaignDagError::Io)?;
+    Ok(db_path)
 }
 
-/// Loads a [`CampaignDagSupervisor`] from `<state_dir>/campaigns/<repo-key>/<dag_id>.json`,
-/// or, when it is not there, from where earlier versions kept it, as an imported one.
+/// Loads a [`CampaignDagSupervisor`] from the unified SQLite store
+/// (`<state_dir>/repo-records.v1.sqlite`), importing any legacy `<state_dir>/campaigns/<repo-key>`
+/// records on first open, or falling back to `.git/gitpulse/campaigns` as an imported record.
 pub fn load_supervisor(
     repo_path: &str,
     dag_id: &str,
 ) -> Result<Option<CampaignDagSupervisor>, CampaignDagError> {
-    let path = resolve_campaign_dag_path(repo_path, dag_id)?;
-    let sup = match read_supervisor(&path)? {
+    if !validate_identifier(dag_id) {
+        return Err(CampaignDagError::InvalidCampaignId(dag_id.to_string()));
+    }
+    let repo = validate_repo(repo_path)
+        .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
+    let common = common_dir(&repo)?;
+
+    let from_store: Option<CampaignDagSupervisor> =
+        match crate::repo_records_store::resolve_repo_id_for_read(&common) {
+            crate::repo_records_store::ReadRepoIdentity::Portable(repo_id) => {
+                let db_path = crate::repo_records_store::db_path().map_err(CampaignDagError::Io)?;
+                let mut conn =
+                    crate::repo_records_store::open_db(&db_path).map_err(CampaignDagError::Io)?;
+                // Kept until it is known whether the store has this campaign: one that is
+                // on disk but could not be imported is an error, not an absent campaign.
+                let mut unreadable = None;
+                match crate::repo_records_store::import_legacy_campaigns(
+                    &mut conn, &repo_id, &common,
+                ) {
+                    Ok(outcome) => {
+                        for (path, err) in outcome.errors {
+                            log::warn!(
+                                target: "campaigns",
+                                "legacy campaign {} could not be imported: {err}",
+                                path.display()
+                            );
+                            if path.file_stem().and_then(|stem| stem.to_str()) == Some(dag_id) {
+                                unreadable = Some(format!("read {}: {err}", path.display()));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(target: "campaigns", "legacy campaign import failed: {err}");
+                        unreadable = Some(format!("import earlier campaigns: {err}"));
+                    }
+                }
+                match crate::repo_records_store::get_campaign(&conn, &repo_id, dag_id)
+                    .map_err(CampaignDagError::Io)?
+                {
+                    Some(raw) => Some(
+                        serde_json::from_str(&raw)
+                            .map_err(|e| io_error(format!("parse campaign {dag_id}: {e}")))?,
+                    ),
+                    None => match unreadable {
+                        Some(why) => return Err(io_error(why)),
+                        None => None,
+                    },
+                }
+            }
+            crate::repo_records_store::ReadRepoIdentity::ReadOnlyFallback => {
+                let legacy_path = campaign_store_dir(&repo)?.join(format!("{dag_id}.json"));
+                read_supervisor(&legacy_path)?
+            }
+        };
+
+    let sup = match from_store {
         Some(sup) => sup,
         None => {
-            let repo = validate_repo(repo_path)
-                .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
             let old = old_campaign_dir(&repo)?.join(format!("{dag_id}.json"));
             match read_old_supervisor(&old)? {
                 Some(sup) => sup,
@@ -1311,11 +1414,65 @@ pub fn list_supervisor_records(
 ) -> Result<Vec<CampaignDagSupervisor>, CampaignDagError> {
     let repo = validate_repo(repo_path)
         .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
-    let kept = record_files(&campaign_store_dir(&repo)?)?;
+    let common = common_dir(&repo)?;
+
+    let mut out = Vec::new();
+    let mut kept_ids = std::collections::HashSet::new();
+
+    match crate::repo_records_store::resolve_repo_id_for_read(&common) {
+        crate::repo_records_store::ReadRepoIdentity::Portable(repo_id) => {
+            let db_path = crate::repo_records_store::db_path().map_err(CampaignDagError::Io)?;
+            let mut conn =
+                crate::repo_records_store::open_db(&db_path).map_err(CampaignDagError::Io)?;
+            match crate::repo_records_store::import_legacy_campaigns(&mut conn, &repo_id, &common) {
+                Ok(outcome) => {
+                    for (path, err) in outcome.errors {
+                        log::warn!(
+                            target: "campaigns",
+                            "legacy campaign {} could not be imported: {err}",
+                            path.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::warn!(target: "campaigns", "legacy campaign import failed: {err}");
+                }
+            }
+            let rows = crate::repo_records_store::list_campaigns(&conn, &repo_id)
+                .map_err(CampaignDagError::Io)?;
+            for (record_id, raw) in rows {
+                kept_ids.insert(record_id.clone());
+                match serde_json::from_str::<CampaignDagSupervisor>(&raw) {
+                    Ok(sup) => out.push(sup),
+                    Err(e) => {
+                        log::warn!(target: "campaigns", "a campaign ({record_id}) is not listed: {e}")
+                    }
+                }
+            }
+        }
+        crate::repo_records_store::ReadRepoIdentity::ReadOnlyFallback => {
+            let kept = record_files(&campaign_store_dir(&repo)?)?;
+            for path in &kept {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    kept_ids.insert(stem.to_owned());
+                }
+                match read_supervisor(path) {
+                    Ok(sup) => out.extend(sup),
+                    Err(e) => log::warn!(target: "campaigns", "a campaign is not listed: {e}"),
+                }
+            }
+        }
+    }
+
     // An agent could make the old folder unreadable; that must not hide the campaigns here.
-    let mut old = old_record_files(&repo, &kept).unwrap_or_else(|e| {
+    let mut old = record_files(&old_campaign_dir(&repo)?).unwrap_or_else(|e| {
         log::warn!(target: "campaigns", "earlier campaigns are not listed: {e}");
         Vec::new()
+    });
+    old.retain(|path| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .is_none_or(|stem| !kept_ids.contains(stem))
     });
     if old.len() > MAX_OLD_RECORDS {
         log::warn!(
@@ -1325,13 +1482,8 @@ pub fn list_supervisor_records(
         );
         old.truncate(MAX_OLD_RECORDS);
     }
-    let read = kept
-        .iter()
-        .map(|path| read_supervisor(path))
-        .chain(old.iter().map(|path| read_old_supervisor(path)));
-    let mut out = Vec::new();
-    for sup in read {
-        match sup {
+    for path in &old {
+        match read_old_supervisor(path) {
             Ok(sup) => out.extend(sup),
             Err(e) => log::warn!(target: "campaigns", "a campaign is not listed: {e}"),
         }

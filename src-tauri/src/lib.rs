@@ -112,6 +112,7 @@ pub mod workspace_pack;
 mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
+pub mod repo_records_store;
 pub mod repository_trust;
 pub(crate) mod rt;
 pub mod runner;

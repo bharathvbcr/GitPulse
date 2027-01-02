@@ -1289,6 +1289,9 @@ pub(crate) fn protected_record_dirs(
             [
                 crate::path_layout::CAMPAIGN_RECORDS,
                 crate::path_layout::RESTACK_RECORDS,
+                crate::repo_records_store::REPO_RECORDS_DB_FILE,
+                crate::repo_records_store::REPO_RECORDS_DB_WAL_FILE,
+                crate::repo_records_store::REPO_RECORDS_DB_SHM_FILE,
             ]
             .map(|kind| state.join(kind)),
         );
@@ -2222,7 +2225,13 @@ mod tests {
         let state = crate::path_layout::state_dir().unwrap();
         let all = [
             shared.clone(),
-            vec![state.join("campaigns"), state.join("restacks")],
+            vec![
+                state.join("campaigns"),
+                state.join("restacks"),
+                state.join(crate::repo_records_store::REPO_RECORDS_DB_FILE),
+                state.join(crate::repo_records_store::REPO_RECORDS_DB_WAL_FILE),
+                state.join(crate::repo_records_store::REPO_RECORDS_DB_SHM_FILE),
+            ],
         ]
         .concat();
         for (checkout, named) in [
@@ -2259,7 +2268,13 @@ mod tests {
             .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, &state);
         assert_eq!(
             protected_record_dirs(None, None),
-            [state.join("campaigns"), state.join("restacks")]
+            [
+                state.join("campaigns"),
+                state.join("restacks"),
+                state.join(crate::repo_records_store::REPO_RECORDS_DB_FILE),
+                state.join(crate::repo_records_store::REPO_RECORDS_DB_WAL_FILE),
+                state.join(crate::repo_records_store::REPO_RECORDS_DB_SHM_FILE),
+            ]
         );
         assert!(!default_protected_home_rel_paths()
             .iter()
