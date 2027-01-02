@@ -468,8 +468,11 @@ fn probe_login_shell_path(shell: &Path, timeout: Duration) -> Vec<PathBuf> {
 ///
 /// Called by the app and by the terminal host, the two long-lived processes
 /// that start agent CLIs. Hooks and command-line tools never run it.
+///
+/// Returns the thread, for work that may wait for the answer; `None` when it
+/// did not start.
 #[cfg(unix)]
-pub(crate) fn start_login_shell_path_probe() {
+pub(crate) fn start_login_shell_path_probe() -> Option<std::thread::JoinHandle<()>> {
     let started =
         crate::supervisor::spawn_once("login-shell-path", "login shell PATH probe", || {
             let Some(shell) = login_probe_shell(std::env::var_os("SHELL").as_deref()) else {
@@ -485,9 +488,11 @@ pub(crate) fn start_login_shell_path_probe() {
             // A tool looked for before this answer may be cached as absent.
             crate::tool_capability::invalidate_all();
         });
-    if let Err(error) = started {
-        log::warn!(target: "process", "login shell PATH probe did not start: {error}");
-    }
+    started
+        .inspect_err(|error| {
+            log::warn!(target: "process", "login shell PATH probe did not start: {error}");
+        })
+        .ok()
 }
 
 #[cfg(all(test, unix))]

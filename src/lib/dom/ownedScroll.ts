@@ -17,7 +17,17 @@
  */
 
 import { isMacOS } from "../platform";
-import { OWNED_SCROLL, scrollsOnAxis, wheelDeltaPixels, type OverflowAxis } from "./overflowHint";
+import {
+  claimWheel,
+  extent,
+  nativeScrollerTakes,
+  OWNED_SCROLL,
+  roomToward,
+  scrollsOnAxis,
+  wheelClaimed,
+  wheelDeltaPixels,
+  type OverflowAxis,
+} from "./overflowHint";
 
 /** Sub-pixel movement not worth claiming an event for. */
 const EPS = 0.5;
@@ -32,21 +42,9 @@ const ARROW_PX = 40;
  */
 let gesture: { el: Element; at: number } | null = null;
 
-/** The same measures on either axis. */
-function extent(el: Element, axis: OverflowAxis) {
-  return axis === "y"
-    ? { at: el.scrollTop, view: el.clientHeight, content: el.scrollHeight }
-    : { at: el.scrollLeft, view: el.clientWidth, content: el.scrollWidth };
-}
-
 function scrollTo(el: Element, axis: OverflowAxis, to: number): void {
   if (axis === "y") el.scrollTop = to;
   else el.scrollLeft = to;
-}
-
-function roomToward(el: Element, axis: OverflowAxis, delta: number): boolean {
-  const { at, view, content } = extent(el, axis);
-  return delta < 0 ? at > EPS : at < content - view - EPS;
 }
 
 /** Whether a box between `from` and `el` would take this scroll itself. */
@@ -216,7 +214,7 @@ export function ownScroll(el: HTMLElement, axis: OverflowAxis, mac = isMacOS()):
   const keyTarget = (event: KeyboardEvent) => (axis === "y" ? keyScrollTarget(event, el) : keyScrollLeft(event, el));
 
   const onWheel = (event: WheelEvent) => {
-    if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+    if (wheelClaimed(event) || event.ctrlKey || event.metaKey) return;
     // The longer way is the way meant. Each axis answers only for itself.
     const [delta, across] = axis === "y" ? [event.deltaY, event.deltaX] : [event.deltaX, event.deltaY];
     if (!Number.isFinite(delta) || Math.abs(delta) <= Math.abs(across)) return;
@@ -224,6 +222,7 @@ export function ownScroll(el: HTMLElement, axis: OverflowAxis, mac = isMacOS()):
     // The panel around this list is mid-gesture: leave the event to it.
     if (live && live.el !== el && live.el.contains(el)) return;
     if (live?.el !== el && innerTakes(event.target, el, axis, delta)) return;
+    if (!event.cancelable && nativeScrollerTakes(el, axis, delta)) return;
     if (roomToward(el, axis, delta)) {
       const { at, view } = extent(el, axis);
       scrollTo(el, axis, at + wheelDeltaPixels(delta, event.deltaMode, view));
@@ -231,7 +230,7 @@ export function ownScroll(el: HTMLElement, axis: OverflowAxis, mac = isMacOS()):
       return;
     }
     gesture = { el, at: event.timeStamp };
-    event.preventDefault();
+    claimWheel(event);
   };
 
   // Decided after every other listener has run: a list that moves its own

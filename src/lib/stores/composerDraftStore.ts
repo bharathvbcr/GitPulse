@@ -3,8 +3,8 @@
 
 /**
  * Canonical in-memory and sessionStorage-backed draft store for all authoring
- * composers (Mavi new thread, PR creation, PR review body/replies, and inline
- * diff review comments).
+ * composers (Mavi new thread, PR creation and edits, PR review body/replies, and
+ * inline diff review comments).
  *
  * Follows the bounded deferred-write and page-hide flush pattern established
  * by `commitDraftStore.ts`:
@@ -19,6 +19,7 @@
  */
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import type { ReviewCommentSide } from "../diff/reviewComments";
+import type { PrEditText } from "../github/prEditDraft";
 import type { MaviModeId } from "../mavi/client";
 import { movedPathKey } from "../repos/pathKey";
 import { isEffortLevel, type EffortLevel } from "../terminal/agentDefaults";
@@ -76,6 +77,12 @@ export interface PullRequestCreateDraft {
   readonly pushIfMissing?: boolean;
 }
 
+/** Unsaved text for an open pull request, and the text it started from. */
+export interface PullRequestEditDraft extends PrEditText {
+  readonly kind: "pr-edit";
+  readonly before: PrEditText;
+}
+
 export interface PullRequestReviewDraft {
   readonly kind: "pr-review";
   readonly body: string;
@@ -94,6 +101,7 @@ export interface DiffCommentDraft {
 export type ComposerDraft =
   | MaviNewThreadDraft
   | PullRequestCreateDraft
+  | PullRequestEditDraft
   | PullRequestReviewDraft
   | PullRequestReplyDraft
   | DiffCommentDraft;
@@ -138,6 +146,14 @@ export function maviNewThreadDraftKey(repoPath: string | null | undefined): stri
 /** Scoped key for the Pull Request creation form, isolated per repo and head branch. */
 export function prCreateDraftKey(repoPath: string, headBranch: string | null | undefined): string {
   return `pr-create:${repoPath}\u0000${headBranch ?? ""}`;
+}
+
+/**
+ * Scoped key for an unsaved Pull Request edit. The GitHub repository is part of
+ * it, since another remote of the same folder has its own #12.
+ */
+export function prEditDraftKey(repoPath: string, repository: string, prNumber: number): string {
+  return `pr-edit:${repoPath}\u0000${repository}\u0000${prNumber}`;
 }
 
 /** Scoped key for the Pull Request review body, isolated per repo and PR number. */
@@ -230,6 +246,13 @@ function parseAttachment(raw: unknown): MaviAttachmentDraft | null {
   };
 }
 
+function parseEditText(raw: unknown): PrEditText | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { title, base, body } = raw as Record<string, unknown>;
+  if (typeof title !== "string" || typeof base !== "string" || typeof body !== "string") return null;
+  return { title, base, body };
+}
+
 function parseDraft(raw: unknown): ComposerDraft | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -294,6 +317,11 @@ function parseDraft(raw: unknown): ComposerDraft | null {
         ...(strList(obj.assignees)?.length ? { assignees: strList(obj.assignees) } : {}),
         ...(typeof obj.pushIfMissing === "boolean" ? { pushIfMissing: obj.pushIfMissing } : {}),
       };
+    }
+    case "pr-edit": {
+      const text = parseEditText(obj);
+      const before = parseEditText(obj.before);
+      return text && before ? { kind: "pr-edit", ...text, before } : null;
     }
     case "pr-review": {
       if (typeof obj.body !== "string" || obj.body === "") return null;

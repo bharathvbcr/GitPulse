@@ -28,6 +28,8 @@
       const PUSHED = "d".repeat(40);
       /** Heads that moved: what the next read of the number answers. */
       const heads = {};
+      /** What someone else changed on GitHub since, by number: fields of the next read. */
+      const changedOnGitHub = {};
       const checkRun = (id, name, bucket) => ({
         name, status: "COMPLETED", conclusion: bucket === "pass" ? "SUCCESS" : "FAILURE", check_run_id: id,
         workflow_run_id: 100, is_actions_job: true,
@@ -44,6 +46,7 @@
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
         created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-02T00:00:00Z",
         checks: number === 7 ? [checkRun(1, "lint", "pass"), checkRun(2, "test", "fail"), checkRun(11, "build", "fail"), checkRun(4, "docs", "pass")] : [],
+        ...changedOnGitHub[number],
       });
       const renderMockMarkdown = (text) => {
         const lines = String(text ?? "").split(/\r?\n/);
@@ -1062,6 +1065,7 @@
               const reply = sent.find(a => a.kind === "reply_thread");
               return reply.number === 7 && reply.thread_id === "PRRT_1" && reply.body === "Bounded now" && card("PRRT_1").textContent.includes("Bounded now");
             });
+            const viewsBeforeResolve = views;
             card("PRRT_1").querySelector('[data-testid="review-thread-resolve"]').click();
             await until(() => !!prompt());
             completePrompt(true);
@@ -1070,6 +1074,8 @@
               sent.at(-1).kind === "resolve_thread" && sent.at(-1).resolved === true &&
               card("PRRT_1").querySelector('[data-testid="review-thread-toggle"]').getAttribute("aria-expanded") === "false" &&
               open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "1 unresolved thread");
+            await until(() => views > viewsBeforeResolve);
+            check("resolving a thread reads again whether the pull request may be merged", () => views === viewsBeforeResolve + 1);
 
             // --- which files were read: kept here offline, on GitHub otherwise ----
             const viewedBox = () => open.querySelector('[data-testid="pr-diff-active-viewed"]');
@@ -1124,6 +1130,133 @@
             await until(() => changedMessages.length > beforeRelease);
             row = await openRow();
             check("a comment posted after its row closed is not offered again", () => commentBox11().value === "");
+            await unmount(row);
+
+            // --- an edit outlives the row it was typed in ---------------------------
+            const editRow = async number => {
+              const shown = mount(Detail, {
+                target: document.querySelector("#app"),
+                props: { repoPath: "/fixture/GitPulse", number, slug: "acme/gitpulse", onChanged: message => changedMessages.push(message) },
+              });
+              await until(() => !!pane(number)?.querySelector('[data-testid="pr-lifecycle"]'));
+              return shown;
+            };
+            const form = () => pane(11).querySelector('[data-testid="pr-edit-form"]');
+            const field = name => form().querySelector(`[aria-label="${name} of #11"]`);
+            const clash = () => form().querySelector('[data-testid="pr-edit-clash"]');
+            row = await editRow(11);
+            button(pane(11), "Edit").click(); await tick();
+            await set(field("Description"), "Typed for minutes");
+            await unmount(row);
+            row = await editRow(11);
+            check("text typed into a closed row is there when it opens again", () =>
+              field("Description").value === "Typed for minutes" && !clash() && !button(form(), "Save changes…").disabled);
+            await unmount(row);
+
+            changedOnGitHub[11] = { title: "Renamed on GitHub", body: "Rewritten on GitHub" };
+            row = await editRow(11);
+            check("a description that changed on GitHub meanwhile is not saved over", () =>
+              field("Description").value === "Typed for minutes" && clash().textContent.includes("The description changed on GitHub") &&
+              button(form(), "Save changes…").disabled);
+            check("a field nobody typed in shows what GitHub has", () => field("Title").value === "Renamed on GitHub");
+
+            button(form(), "Cancel").click();
+            await until(() => !!prompt());
+            completePrompt(false); await wait(); await tick();
+            check("Cancel asks first, and keeps the text when told to", () => field("Description").value === "Typed for minutes");
+
+            button(clash(), "Use my text instead").click(); await tick();
+            check("the text replaces GitHub's only once that is chosen", () => !clash() && !button(form(), "Save changes…").disabled);
+            holdAction = new Promise(resolve => { release = resolve; });
+            button(form(), "Save changes…").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => sent.at(-1).kind === "edit" && sent.at(-1).number === 11);
+            check("and only what was typed is sent, against the text it replaces", () =>
+              JSON.stringify(sent.at(-1)) === '{"kind":"edit","number":11,"body":"Typed for minutes","expected_body":"Rewritten on GitHub"}');
+            await unmount(row);
+            const beforeSaved = changedMessages.length;
+            holdAction = null;
+            changedOnGitHub[11] = { title: "Renamed on GitHub", body: "Typed for minutes" };
+            release();
+            await until(() => changedMessages.length > beforeSaved);
+            row = await editRow(11);
+            check("a saved edit is not offered again, even when its row closed first", () => !form());
+
+            button(pane(11), "Edit").click(); await tick();
+            await set(field("Title"), "Saved first");
+            holdAction = new Promise(resolve => { release = resolve; });
+            const sentBeforeRetype = sent.length;
+            button(form(), "Save changes…").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => sent.length > sentBeforeRetype);
+            await unmount(row);
+            row = await editRow(11);
+            await set(field("Title"), "Typed while it saved");
+            const beforeRetypeSaved = changedMessages.length;
+            holdAction = null;
+            changedOnGitHub[11] = { title: "Saved first", body: "Typed for minutes" };
+            release();
+            await until(() => changedMessages.length > beforeRetypeSaved);
+            await tick();
+            check("text typed on in a row opened again can be saved once the first save is through", () =>
+              field("Title")?.value === "Typed while it saved" && !clash() && !button(form(), "Save changes…").disabled);
+            await unmount(row);
+            row = await editRow(11);
+            check("text typed in a row opened again while its save ran is kept", () =>
+              field("Title")?.value === "Typed while it saved" && !clash() && !button(form(), "Save changes…").disabled);
+            button(form(), "Cancel").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => !form());
+
+            button(pane(11), "Edit").click(); await tick();
+            await set(field("Title"), "To be undone");
+            holdAction = new Promise(resolve => { release = resolve; });
+            const sentBeforeUndo = sent.length;
+            button(form(), "Save changes…").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => sent.length > sentBeforeUndo);
+            await unmount(row);
+            row = await editRow(11);
+            await set(field("Title"), "Saved first");
+            await unmount(row);
+            const beforeUndoSaved = changedMessages.length;
+            holdAction = null;
+            changedOnGitHub[11] = { title: "To be undone", body: "Typed for minutes" };
+            release();
+            await until(() => changedMessages.length > beforeUndoSaved);
+            row = await editRow(11);
+            check("the old text typed again while its replacement was saved is kept", () =>
+              field("Title")?.value === "Saved first" && !clash() && !button(form(), "Save changes…").disabled);
+            button(form(), "Cancel").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => !form());
+
+            button(pane(11), "Edit").click(); await tick();
+            await set(field("Title"), "Not this");
+            button(form(), "Cancel").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => !form());
+            await unmount(row);
+            row = await editRow(11);
+            check("a discarded edit does not come back", () => !form());
+            await unmount(row);
+
+            // --- approved on GitHub while the row is open ----------------------------
+            changedOnGitHub[19] = { merge_state: "BLOCKED", review_decision: "REVIEW_REQUIRED" };
+            row = await editRow(19);
+            const mergeButton = () => pane(19).querySelector('[data-testid="pr-merge-btn"]');
+            await until(() => button(pane(19), "Re-run")?.disabled === false);
+            check("a pull request waiting for a review can't be merged", () => mergeButton().disabled);
+            changedOnGitHub[19] = { merge_state: "CLEAN", review_decision: "APPROVED" };
+            button(pane(19), "Re-run").click(); await tick();
+            await until(() => button(pane(19), "Re-run")?.disabled === false);
+            check("Re-run sees the approval and lets the merge through", () => !mergeButton().disabled);
             await unmount(row);
 
             // --- a comment posted at the end of a long history ----------------------

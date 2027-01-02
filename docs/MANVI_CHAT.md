@@ -665,15 +665,19 @@ destroys it. A jump host's key is not pinned: it is checked against your own
 **The Mac's Claude sign-in.** A saved runner set to use it gets it for a Claude Code
 thread under the same approval as a runner session, asked for again each time an
 agent starts there, also after a dropped connection. If it does not reach the host,
-the agent does not start and the thread says why.
+the agent does not start and the thread says why. Before the sign-in is taken, the
+`claude` that is about to start there is asked for its version: an older one than can
+keep the sign-in from the commands the agent runs, or one that does not say, does not
+get it and is not started.
 
 **Codex and custom agents.** Off by default: **Settings → Agents → Run Codex and
 custom agents on SSH hosts**. The agent must be installed on the host. Codex
 follows [the table above](#agents-you-can-run), with the stricter Edit for SSH. A
 custom agent is not told the thread's mode there: it decides itself what it asks
-you. The
-variables saved with a custom launcher are not sent there. If the connection
-drops, the thread ends; it does not reconnect.
+you. The variables saved with a custom launcher are not sent there. If the
+connection drops, the thread ends; it does not reconnect. An agent the lost
+connection left running there is ended when you resume the thread, or start a new
+agent in it. What the host says when it refuses a start is shown in the thread.
 
 **Files on the host.** Off by default: **Settings → Agents → Read files from SSH
 hosts in chats**. `@` then lists the files of the thread's folder there, named from

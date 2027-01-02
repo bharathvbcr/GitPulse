@@ -954,7 +954,8 @@ export function appConfigDir({
  *              older gitpulse-hook run as `cargo build` exits 0 having built
  *              nothing, so every build through it "passes"
  *   shadowed   it finds another cargo first (named): builds are not leased
- *   absent     the app has not made the link (not running, or never installed)
+ *   absent     the app has not made the link (not running, never installed, or
+ *              it found no cargo to put it in front of)
  *   unverifiable  the link's target or the shell could not be asked
  *
  * Only `gated` is a pass. `absent` is a note that this half did not run, as
@@ -966,7 +967,7 @@ export function appConfigDir({
 export function classifyLease({ binDir, linkTarget, servesLease = null, targetIdentity = null, resolved, error }) {
   const link = path.join(binDir, "cargo");
   if (linkTarget === null) {
-    return { status: "absent", detail: `${link} does not exist: Waylode has not made its lease links, so builds are not leased` };
+    return { status: "absent", detail: `${link} does not exist: Waylode has not made its lease links, or found no cargo on PATH when it did, so cargo builds are not leased` };
   }
   if (servesLease === false) {
     return {

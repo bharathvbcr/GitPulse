@@ -191,7 +191,7 @@ pub(super) struct LeaseFacts {
 }
 
 #[cfg(unix)]
-fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFacts {
+fn live_lease_facts(input: &HookInput, heavy: &Hit, availability: &Availability) -> LeaseFacts {
     use crate::sysload::lease::{self, capacity, Dir, Load, Own};
     let settings = crate::tool_config::host_load_leases();
     let config = crate::path_layout::state_dir();
@@ -206,6 +206,22 @@ fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFact
     let gated = config
         .as_deref()
         .is_some_and(|c| super::lease_wrapper::session_has_path(c, &input.session_id));
+    // The folder is first on PATH, but only an installed tool has a link in it.
+    // Without one the build runs the real tool: it neither queues nor waits.
+    // The two rows that lease are called what their program is.
+    let program = heavy.row.id;
+    let linked = config
+        .as_deref()
+        .is_some_and(|c| lease::bin_dir(c).join(program).symlink_metadata().is_ok());
+    if gated && !linked {
+        return LeaseFacts {
+            on,
+            not_gated: Some(format!(
+                "there is no lease link for {program}, which GitPulse makes only for a tool that it finds installed. The next session that starts with {program} on its PATH gets one"
+            )),
+            ..LeaseFacts::default()
+        };
+    }
     let not_gated = (!gated).then(|| {
         "the session-start hook has not confirmed that this session's PATH starts with GitPulse's lease folder (it records that when it writes the folder to CLAUDE_ENV_FILE); a shell startup file may also put another cargo ahead of it. Keep GitPulse's session-start hook enabled".to_string()
     });
@@ -250,7 +266,7 @@ fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFact
 }
 
 #[cfg(not(unix))]
-fn live_lease_facts(_input: &HookInput, _availability: &Availability) -> LeaseFacts {
+fn live_lease_facts(_input: &HookInput, _heavy: &Hit, _availability: &Availability) -> LeaseFacts {
     LeaseFacts::default()
 }
 
@@ -262,13 +278,13 @@ fn lease_lines(
     availability: &Availability,
     g: &Gathered,
 ) -> Vec<String> {
-    if !heavy.row.lease {
+    if !heavy.leased {
         return Vec::new();
     }
     let facts = match &g.lease {
         #[cfg(test)]
         LeaseSource::Fixed(facts) => facts.clone(),
-        LeaseSource::Live => live_lease_facts(input, availability),
+        LeaseSource::Live => live_lease_facts(input, heavy, availability),
     };
     if !facts.on {
         return Vec::new();

@@ -268,7 +268,7 @@ describe("harness pages fake host values only through hostOverrides.js", () => {
 
   it("wraps each property it is asked to fake, and refuses a key it does not know", () => {
     const shared = readFileSync(dir + "hostOverrides.js", "utf8");
-    for (const [target, name] of [["window", "innerWidth"], ["window", "innerHeight"], ["document", "hidden"], ["navigator", "clipboard"], ["window", "ClipboardItem"]]) {
+    for (const [target, name] of [["window", "innerWidth"], ["window", "innerHeight"], ["document", "hidden"], ["navigator", "clipboard"], ["navigator", "platform"], ["window", "ClipboardItem"]]) {
       expect(shared).toContain(`wrap(${target}, "${name}", "${name}")`);
     }
     const keys = new Set([...files.map(code).join("\n").matchAll(/__gpStubs\.(?:set|clear)\("(\w+)"/g)].map((m) => m[1]));

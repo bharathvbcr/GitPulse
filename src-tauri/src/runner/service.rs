@@ -979,7 +979,9 @@ impl RunnerService {
     /// host is not set to use it. Judged as a runner session's start is: the
     /// person's approval for this host as it is now ([`Self::current_identity`],
     /// [`Self::mac_signin_for_start`]), and a Claude Code there that can keep the
-    /// token from what the agent runs ([`super::launch::require_scrub`]).
+    /// token from what the agent runs ([`super::launch::require_scrub`]). That is
+    /// the version the runner check recorded; the agent's own script asks the one
+    /// that will run before it takes the token.
     pub fn mavi_mac_signin_token(
         &self,
         runner_id: Option<&str>,

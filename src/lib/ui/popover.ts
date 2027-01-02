@@ -247,6 +247,19 @@ function isInteractiveFormControl(target: unknown): boolean {
   return tag === "SELECT" || tag === "INPUT" || tag === "TEXTAREA";
 }
 
+/** One question per mounted popover: would it close on Escape now? */
+const escapeTakers = new Set<() => boolean>();
+
+/**
+ * Whether an open popover closes on the Escape being pressed. A surface that
+ * listens on `window` too must ask, and leave the key alone: it was mounted
+ * first, so it hears the key before a popover on the bubble phase does.
+ */
+export function popoverTakesEscape(): boolean {
+  for (const takes of escapeTakers) if (takes()) return true;
+  return false;
+}
+
 type ListenerKind = "pointer" | "contextmenu" | "scroll" | "resize" | "escape";
 
 /**
@@ -619,6 +632,9 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     }
   };
 
+  // One that is leaving no longer answers, so it must not hold the key either.
+  const takesEscape = () => !isInactive() && keyPhase() !== "none";
+  escapeTakers.add(takesEscape);
   outroHooks.set(node, onOutroStart);
   if (typeof node.addEventListener === "function") {
     node.addEventListener("outrostart", onOutroStart);
@@ -682,6 +698,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     destroy() {
       destroyed = true;
       outroHooks.delete(node);
+      escapeTakers.delete(takesEscape);
       if (typeof node.removeEventListener === "function") {
         node.removeEventListener("outrostart", onOutroStart);
         node.removeEventListener("introstart", onIntroStart);

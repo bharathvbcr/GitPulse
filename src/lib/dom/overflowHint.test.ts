@@ -310,6 +310,7 @@ describe("bindHorizontalWheel", () => {
       scrollLeft: 0,
       scrollWidth,
       clientWidth,
+      parentElement: null,
       addEventListener: vi.fn((_type: "wheel", fn: (event: WheelEvent) => void, opts: AddEventListenerOptions) => {
         listener = fn;
         options = opts;
@@ -319,7 +320,7 @@ describe("bindHorizontalWheel", () => {
       }),
     };
     const wheel = (deltaX: number, deltaY: number) => {
-      const event = { deltaX, deltaY, preventDefault: vi.fn() } as unknown as WheelEvent;
+      const event = { deltaX, deltaY, cancelable: true, preventDefault: vi.fn() } as unknown as WheelEvent;
       listener?.(event);
       return event.preventDefault as ReturnType<typeof vi.fn>;
     };
@@ -490,14 +491,14 @@ describe("bindHorizontalWheel on macOS owns every horizontal scroll", () => {
     let listener: ((event: WheelEvent) => void) | null = null;
     const attributes = new Set<string>();
     const el = {
-      scrollLeft, scrollWidth: 1_000, clientWidth: 400,
+      scrollLeft, scrollWidth: 1_000, clientWidth: 400, parentElement: null,
       addEventListener: (_t: "wheel", fn: (event: WheelEvent) => void) => { listener = fn; },
       removeEventListener: () => { listener = null; },
       toggleAttribute: (name: string, on?: boolean) => { if (on) attributes.add(name); else attributes.delete(name); return !!on; },
     };
     const stop = bindHorizontalWheel(el, mac);
     const wheel = (init: Partial<WheelEvent>) => {
-      const event = { deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, defaultPrevented: false, preventDefault: vi.fn(), ...init };
+      const event = { deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, cancelable: true, defaultPrevented: false, preventDefault: vi.fn(), ...init };
       listener?.(event as unknown as WheelEvent);
       return event.preventDefault;
     };
@@ -544,16 +545,16 @@ describe("bindHorizontalWheel on macOS owns every horizontal scroll", () => {
 });
 
 describe("bindHorizontalWheel leaves the wheel alone when it should", () => {
-  function bound(scrollLeft = 0) {
+  function bound(scrollLeft = 0, parentElement: Element | null = null) {
     let listener: ((event: WheelEvent) => void) | null = null;
     const el = {
-      scrollLeft, scrollWidth: 1_000, clientWidth: 400,
+      scrollLeft, scrollWidth: 1_000, clientWidth: 400, parentElement,
       addEventListener: (_t: "wheel", fn: (event: WheelEvent) => void) => { listener = fn; },
       removeEventListener: () => { listener = null; },
     };
     bindHorizontalWheel(el);
     const wheel = (init: Partial<WheelEvent>) => {
-      const event = { deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, defaultPrevented: false, preventDefault: vi.fn(), ...init };
+      const event = { deltaX: 0, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false, cancelable: true, defaultPrevented: false, preventDefault: vi.fn(), ...init };
       listener?.(event as unknown as WheelEvent);
       return event.preventDefault;
     };
@@ -580,6 +581,23 @@ describe("bindHorizontalWheel leaves the wheel alone when it should", () => {
     expect(atEnd.el.scrollLeft).toBe(480);
     const atStart = bound(0);
     expect(atStart.wheel({ deltaY: -120 })).not.toHaveBeenCalled();
+  });
+
+  it("leaves a gesture it can't stop to the page that is scrolling with it", () => {
+    vi.stubGlobal("getComputedStyle", (el: { overflowY: string }) => ({ overflowX: "visible", overflowY: el.overflowY }));
+    try {
+      const page = { scrollTop: 0, clientHeight: 100, scrollHeight: 1_000, overflowY: "auto", parentElement: null, getAttribute: () => null };
+      const { el, wheel } = bound(0, page as unknown as Element);
+      expect(wheel({ deltaY: 120, cancelable: false })).not.toHaveBeenCalled();
+      expect(el.scrollLeft).toBe(0);
+      // Without room there the wheel would move nothing, so the strip pans as before.
+      page.scrollTop = 900;
+      wheel({ deltaY: 120, cancelable: false });
+      expect(el.scrollLeft).toBe(120);
+      page.scrollTop = 0;
+      expect(wheel({ deltaY: 120 })).toHaveBeenCalledOnce();
+      expect(el.scrollLeft).toBe(240);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("moves a line-mode wheel by lines", () => {

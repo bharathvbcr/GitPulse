@@ -48,6 +48,7 @@ use crate::engine::worktree::{
     user_changed_paths_before_removal, WorktreeRemoval,
 };
 use crate::engine::worktree_hooks::HookCaller;
+use crate::harness::policy::shell_quote;
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use sha2::{Digest, Sha256};
@@ -753,7 +754,8 @@ pub(crate) fn save_deleted_tip(
     keep(repo, &lane.prefix(), &Work::committed(deleted.clone()), gate).map_err(|why| {
         *unsaved = Some(deleted.clone());
         format!(
-            "branch {branch} was deleted at a commit made just before, and that could not be saved: {why}. To get it back, run: git branch {branch} {deleted}",
+            "branch {branch} was deleted at a commit made just before, and that could not be saved: {why}. To get it back, run: git branch {} {deleted}",
+            shell_quote(lane.branch),
             branch = lane.branch
         )
     })

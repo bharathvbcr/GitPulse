@@ -95,6 +95,8 @@
   let scroller: HTMLDivElement | undefined = $state();
   let band: HTMLDivElement | undefined = $state();
   let viewportHeight = $state(0);
+  /** How wide the drawn rows make a content-wide list. */
+  let bandWidth = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
   // Render from the clamped anchor: when the list shrinks under a deep
@@ -127,10 +129,6 @@
   let rowSlots = $derived((heldSlots = nextRowSlots(heldSlots, win)));
   let rowIndexes = $derived(rowSlots.slots.map((_, i) => rowSlots.start + i));
 
-  // The rows a content-wide list is as wide as. Its box keeps its size while they
-  // change, so nothing but this says that the sideways bar has to be measured again.
-  let drawnWidth = $derived(contentWidth ? { rowSlots, items } : null);
-
   function handleScroll(event: Event) {
     scrollTop = (event.target as HTMLDivElement).scrollTop;
   }
@@ -144,6 +142,17 @@
       // poison the window math.
       const measured = entries[0]?.contentRect.height;
       viewportHeight = Number.isFinite(measured) && measured > 0 ? measured : 0;
+    });
+  });
+
+  // The scroller and the spacer in it keep their size while the rows get wider or
+  // narrower (others are drawn, or one changes its text), so nothing but this says
+  // that the sideways bar has to be measured again.
+  $effect(() => {
+    const el = band;
+    if (!el || !contentWidth) return;
+    return observeResize(el, (entries) => {
+      bandWidth = entries[0]?.contentRect.width ?? 0;
     });
   });
 
@@ -213,8 +222,9 @@
   {:else}
     <!-- Normal flow: each row takes the height its content needs, and the
          browser does the layout. Scroll binding still works, so split panes
-         stay in lockstep. -->
-    <div role={listRole} aria-label={listLabel} class={contentWidth ? "w-max min-w-full" : "contents"}>
+         stay in lockstep. The wrapper has a box, so that a row growing taller
+         is noticed by the bars. -->
+    <div role={listRole} aria-label={listLabel} class={contentWidth ? "w-max min-w-full" : "w-full"}>
       {#each { length: total } as _, i}
         {@render row(items?.[i], i)}
       {/each}
@@ -227,6 +237,6 @@
     {@render body()}
   </div>
   <ScrollThumb target={scroller} revision={total * rowHeight} />
-  <ScrollThumb target={scroller} axis="x" revision={drawnWidth} />
+  <ScrollThumb target={scroller} axis="x" revision={bandWidth} />
   {#if scrollCue}<ScrollCue target={scroller} axis="y" />{/if}
 </div>

@@ -8465,8 +8465,11 @@ fn best_named_peer(
         .filter(|p| {
             exact.is_none_or(|one| {
                 p.record.peer_id == target
-                    || (one.record.provider_session_id.is_some()
-                        && p.record.provider_session_id == one.record.provider_session_id)
+                    || one
+                        .record
+                        .provider_session_id
+                        .as_deref()
+                        .is_some_and(|sid| is_session_of(&p.record, &one.record.provider, sid))
             })
         })
         .collect();
@@ -15102,6 +15105,29 @@ mod tests {
         assert_eq!(by_role.record.provider_session_id.as_deref(), Some(sid_a));
         let by_sid = resolve_target_from_list(&peers, sid_b).unwrap();
         assert_eq!(by_sid.record.peer_id, format!("claude:{sid_b}"));
+    }
+
+    /// An id that is no UUID is only unique under its provider, so an agent of another one with
+    /// the same id does not stand for the peer that is named.
+    #[test]
+    fn a_peer_named_exactly_is_not_the_session_of_another_provider() {
+        let peer = |id: &str, provider: &str, liveness: &str| {
+            let mut peer = reconciled(id, provider, liveness, None);
+            peer.record.provider_session_id = Some("shared".into());
+            peer
+        };
+        let mut seen_there = peer("cursor:shared", "cursor", "live");
+        seen_there.seen = Some(SeenSession {
+            terminal_session_id: Some("term-2".into()),
+            ..Default::default()
+        });
+        let named = peer("term-2", "codex", "resumable");
+        let found = resolve_target_from_list(&[seen_there.clone(), named.clone()], "term-2");
+        assert_eq!(found.unwrap().record.peer_id, "term-2");
+        // Another record of its own session does.
+        seen_there.record.provider = "codex".into();
+        let found = resolve_target_from_list(&[seen_there, named], "term-2");
+        assert_eq!(found.unwrap().record.peer_id, "cursor:shared");
     }
 
     #[test]

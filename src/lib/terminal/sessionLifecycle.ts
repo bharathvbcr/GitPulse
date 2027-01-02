@@ -160,6 +160,8 @@ export function createSessionLifecycle(options: {
   let id: string | null = null;
   let disposed = false;
   let starting: Promise<void> | null = null;
+  /** Whether the start under way takes over a session that was already running. */
+  let attaching = false;
   let restarting: Promise<LaunchOutcome> | null = null;
   let closing: Promise<void> | null = null;
   let subscription: (() => void) | null = null;
@@ -342,6 +344,7 @@ export function createSessionLifecycle(options: {
     let ready: (() => void) | null = null;
     let watchdog: ReturnType<typeof setTimeout> | null = null;
     let timedOut = false;
+    attaching = Boolean(options.adopting?.());
     try {
       if (!slot) {
         const record = {
@@ -425,6 +428,7 @@ export function createSessionLifecycle(options: {
       if (!id) release();
     } finally {
       if (watchdog !== null) clearTimeout(watchdog);
+      attaching = false;
       ready?.();
     }
   }
@@ -604,15 +608,21 @@ export function createSessionLifecycle(options: {
     /**
      * Ends the current process (if any) and starts a new one. A process still
      * held is asked about first, as a close is (`confirmClose`), whichever
-     * button led here; with none there is nothing to ask. Never rejects:
+     * button led here; with none there is nothing to ask. Pressed while a
+     * session is still being taken over, it waits for that session and keeps
+     * it; only a takeover that fails is followed by a new one. Never rejects:
      * resolves with what the start did, so a caller counting relaunches counts
      * only real ones. A declined question started nothing and is "failed".
      */
     restart(): Promise<LaunchOutcome> {
       if (restarting) return restarting;
       restarting = (async (): Promise<LaunchOutcome> => {
+        // Read before the wait, which ends with the attach.
+        const waited = attaching;
         if (starting) await starting;
         if (disposed) return "failed";
+        // Try again on a slow takeover asks for the session, not for its end.
+        if (waited && id && lastLaunch === "started") return lastLaunch;
         lastLaunch = "failed";
         if (options.singleAttempt) { await start(true); return lastLaunch; }
         const asked = id;
