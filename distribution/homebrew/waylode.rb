@@ -4,7 +4,7 @@ cask "waylode" do
   version "0.0.0"
   sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-  url "https://github.com/bharathvbcr/GitPulse/releases/download/v#{version}/Waylode_#{version}_universal.dmg"
+  url "https://github.com/bharathvbcr/WayLode/releases/download/v#{version}/Waylode_#{version}_aarch64.dmg"
   name "Waylode"
   desc "Local-first command centre for agentic coding, worktrees, and native Git"
   homepage "https://waylode.vbcr.dev/"
@@ -22,6 +22,7 @@ cask "waylode" do
   end
 
   auto_updates true
+  depends_on arch: :arm64
   depends_on macos: :sonoma
 
   app "Waylode.app"
@@ -40,6 +41,6 @@ cask "waylode" do
 
   caveats <<~EOS
     Waylode is licensed under MIT OR Apache-2.0. The license texts (LICENSE-MIT
-    and LICENSE-APACHE) are at https://github.com/bharathvbcr/GitPulse.
+    and LICENSE-APACHE) are at https://github.com/bharathvbcr/WayLode.
   EOS
 end

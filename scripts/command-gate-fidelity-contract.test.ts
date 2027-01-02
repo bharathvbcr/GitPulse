@@ -292,9 +292,11 @@ describe("the command gate judges the command that actually runs", () => {
     expect(body).toContain("save_conflict_folded(");
     expect(body).toContain("guard_file(&repo_path, file, op)");
     expect(body).toContain("guard_argv(&repo_path, argv)");
-    // The folded owner hands both judges to the native transaction and
+    // The shared service hands both judges to the native transaction and
     // propagates a refusal from either before it records a verdict.
-    const folded = fnBody(PRODUCTION_COMMANDS, "save_conflict_folded");
+    expect(fnBody(PRODUCTION_COMMANDS, "save_conflict_folded")).toContain("conflict_service::save_conflict_with_verdict(");
+    const service = readFileSync(new URL("../src-tauri/src/engine/conflict_service.rs", import.meta.url), "utf8");
+    const folded = fnBody(service, "save_conflict_with_verdict");
     expect(folded).not.toBeNull();
     expect(folded).toContain("conflict_session::save_with_gate");
     expect(folded).toContain("fold.record(judge_file(file, op)?)");

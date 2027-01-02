@@ -8,6 +8,7 @@ import { shortHash } from "../format";
 import { isForkPr, prHeadLabel } from "../provenance/pullRequests";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
+import type { PushDestination } from "../repos/remotes";
 import { askConfirm } from "../stores/modalStore";
 import { harnessStore, verdictLabel, type Guarded, type PolicyVerdict } from "../stores/harnessStore";
 import { worktreeSetupNotices, type WorktreeCreated } from "../branches/types";
@@ -105,11 +106,27 @@ export interface PrActionContext {
   /** For a create: the branch as GitHub's compare page names it, when that is known. */
   compareHead?: string | null;
   /**
-   * For a create from a branch that tracks no existing remote branch: pushes it, once
-   * the person has confirmed. Resolves false when the push did not happen, which
-   * its owner says, and then no pull request is opened.
+   * For a create from a branch that tracks no existing remote branch: where it is
+   * pushed, which the confirmation names, and the push, once the person has
+   * confirmed. `push` resolves false when it did not happen, which its owner
+   * says, and then no pull request is opened.
    */
-  publish?: () => Promise<boolean>;
+  publish?: { to: PushDestination; push: () => Promise<boolean> };
+}
+
+/**
+ * Where a push of `branch` goes when no remote is named; rejects when no one
+ * remote is the answer. With `unconfirmed` it also rejects when the host would
+ * refuse that push until a person has confirmed the destination. With `remote`
+ * it asks about the push that names that remote, as a force push does.
+ */
+export function readPushDestination(
+  repoPath: string,
+  branch: string,
+  unconfirmed = false,
+  remote?: string,
+): Promise<PushDestination> {
+  return invoke<PushDestination>("cmd_push_destination", { repoPath, branch, unconfirmed, remote });
 }
 
 /**
@@ -192,7 +209,7 @@ export async function confirmAndRunPrAction(
     if (action.kind === "create" && context.publish) {
       // Only after the yes: that dialog is where the person agreed to the push.
       await checkPullRequestCreate(repoPath, repository, action);
-      if (!(await context.publish())) return null;
+      if (!(await context.publish.push())) return null;
     }
     const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action, repository });
     harnessStore.recordVerdict(result.policy, repoPath);
@@ -346,7 +363,7 @@ export function describePrAction(
   switch (action.kind) {
     case "create": {
       const headName = action.head?.trim() || context.headBranch || "the current branch";
-      const willPush = Boolean(context.publish);
+      const pushTo = context.publish?.to;
       const lines = [
         `Open ${action.draft ? "a draft" : "a"} pull request from ${headName} into ${action.base}?`,
         `Title: ${action.title.trim()}`,
@@ -355,15 +372,15 @@ export function describePrAction(
       if (action.labels?.length) lines.push(`Labels: ${action.labels.join(", ")}`);
       if (action.assignees?.length) lines.push(`Assignees: ${action.assignees.join(", ")}`);
       lines.push(
-        willPush
-          ? `${headName} does not track an existing remote branch, so Waylode pushes it first.`
+        pushTo
+          ? `${headName} does not track an existing remote branch, so Waylode first pushes it to ${pushTo.remote} (${pushTo.url}).`
           : "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
       );
       lines.push(published);
       return {
         title: "Open Pull Request",
         message: lines.join("\n\n"),
-        confirmLabel: willPush ? "Push and Open Pull Request" : "Open Pull Request",
+        confirmLabel: pushTo ? "Push and Open Pull Request" : "Open Pull Request",
         destructive: false,
       };
     }

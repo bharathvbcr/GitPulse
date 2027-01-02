@@ -21,10 +21,10 @@ permissions:
 env:
   # The DevCouncil commit `devmap` is built from, as in ci.yml. A copy that
   # drifts from the vendored crates fails `check:vendor-schema` below.
-  DEVMAP_REV: 0f40db7d9290ddb566f9099502103e0ebc7ca231
+  DEVMAP_REV: 27c90537784459162d8a12a1540f0f12253b1ba6
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
-  MANVI_REV: 89b2c1fec908531ac768e836931e78ef9a2f42f8
+  MANVI_REV: 4bb9a22f394896790346d375c7cb05898b43005b
 
 jobs:
   coverage:
@@ -73,7 +73,7 @@ jobs:
       # commit to a v2 commit without one, and every coverage run then failed
       # at `cargo llvm-cov` with "no such command".
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-llvm-cov@0.9.2
 

@@ -3,6 +3,7 @@
 
 /** What became of the branches stacked on one that landed. */
 
+import type { AutoResolvedFile } from "../branches/types";
 import type { PostLandRestackMode } from "../tools/externalTools";
 
 export type RestackStatus =
@@ -24,6 +25,8 @@ export interface PostLandRestackStep {
   new_tip: string | null;
   status: RestackStatus;
   note: string | null;
+  /** Every file on `new_tip` that a rule settled. `note` names the first ones. */
+  settled?: AutoResolvedFile[];
 }
 
 /** One restack, kept so it can be undone. */
@@ -49,6 +52,8 @@ export interface MovedBranch {
   branch: string;
   old_tip: string;
   new_tip: string;
+  /** Every file on `new_tip` that a rule settled. The note of the restack names the first ones. */
+  settled?: AutoResolvedFile[];
 }
 
 /** A branch that points into the restacked commits and stays where it is. */

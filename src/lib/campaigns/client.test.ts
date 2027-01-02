@@ -243,6 +243,17 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(formattedClean.notice).toContain("3 commits merged into main");
     expect(formattedClean.warning).toBeNull();
 
+    expect(formattedClean.settled).toEqual([]);
+
+    const files = Array.from({ length: 12 }, (_, i) => ({ path: `f${i}.rs`, tier: "Tier1Imports" as const }));
+    const note = "Conflicts were settled by rule, so look these over: f0.rs (added imports), x\u202e.rs (added imports).";
+    const settled = formatPromotionOutcome("Fix bug", {
+      ...cleanReport,
+      merge: { ...cleanReport.merge, checkout_note: note, auto_resolved: files },
+    });
+    expect(settled.warning).toBe(note.replace("\u202e", "\\u{202e}"));
+    expect(settled.settled).toEqual(files);
+
     const said = "This landing was not scanned for secrets: git could not list the commits.";
     const unscanned = formatPromotionOutcome("Fix bug", {
       ...cleanReport,

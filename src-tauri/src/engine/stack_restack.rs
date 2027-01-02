@@ -8,7 +8,8 @@
 //! it asks the gate it is given about every command first, and moves all the
 //! branches in one ref transaction or none. There is no other way than `git
 //! replay`: a `git rebase` in its place overwrote ignored files and could leave
-//! the lower branches behind.
+//! the lower branches behind. A conflict stops it, unless the person has turned on
+//! that rules settle one ([`crate::engine::conflict_service`]).
 //!
 //! `git replay --contained` would find the lower branches itself, but it also
 //! rewrites every backup and `archive/` branch that points into the range. So
@@ -21,10 +22,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::post_land_restack::{
-    branch_tip, history_kept_because, is_ancestor, require_clean, short, worktree_of, ByHand,
-    Checks, PostLandRestackStep, RestackStatus,
+    branch_tip, history_kept_because, is_ancestor, joined, require_clean, short, worktree_of,
+    ByHand, Checks, PostLandRestackStep, RestackStatus,
 };
 use crate::engine::agent_bus::{restack_hold, same_worktree_path};
+use crate::engine::conflict_service::{auto_resolved_note, AutoResolvedFile};
 use crate::engine::git_cli::git_text;
 use crate::engine::git_writer::{repo_mutation_lock, BranchReplay, OpAsk};
 use crate::engine::restack_facts::{self, BY_HAND};
@@ -74,6 +76,9 @@ pub struct MovedBranch {
     pub branch: String,
     pub old_tip: String,
     pub new_tip: String,
+    /// Every file on `new_tip` that a rule settled. The note names only the first ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<AutoResolvedFile>,
 }
 
 /// What restacking did.
@@ -87,7 +92,8 @@ pub struct StackRestack {
     pub record_id: Option<String>,
     /// The snapshot that keeps the old commits, when branches moved.
     pub backup: Option<String>,
-    /// What did not work out although the branches moved.
+    /// What to look at although the branches moved: conflicts settled by rule, or
+    /// what did not work out.
     pub note: Option<String>,
 }
 
@@ -636,7 +642,7 @@ impl StackRestackPlan {
         let (mut onto, mut below) = (&self.onto, &self.base);
         let mut steps = Vec::with_capacity(moved.len());
         for to in moved {
-            steps.push(PostLandRestackStep {
+            let mut step = PostLandRestackStep {
                 branch: to.branch.clone(),
                 onto: onto.clone(),
                 fork_point: below.clone(),
@@ -644,7 +650,10 @@ impl StackRestackPlan {
                 new_tip: Some(to.new_tip.clone()),
                 status: RestackStatus::Rewriting,
                 note: None,
-            });
+                settled: to.settled.clone(),
+            };
+            step.say(None);
+            steps.push(step);
             (onto, below) = (&to.branch, &to.old_tip);
         }
         steps
@@ -718,6 +727,7 @@ pub(crate) fn apply(
     let mut moved: Vec<MovedBranch> = Vec::with_capacity(plan.moves.len());
     let (mut below, mut below_new) = (plan.base.clone(), plan.onto_tip.clone());
     for step in &plan.moves {
+        let mut by_rule = Vec::new();
         let new_tip = if step.old_tip == below {
             below_new
         } else {
@@ -732,10 +742,16 @@ pub(crate) fn apply(
             match copied {
                 BranchReplay::NewTip(tip) => tip,
                 BranchReplay::Conflict => {
-                    return Err(plan.refused(format!(
-                        "the commits of '{}' conflict with '{}'",
-                        step.branch, plan.onto
-                    )))
+                    let (tip, files) = checks
+                        .settle_conflicts(repo, &below_new, &below, &step.old_tip)
+                        .map_err(|left| {
+                            plan.refused(format!(
+                                "the commits of '{}' conflict with '{}'{left}",
+                                step.branch, plan.onto
+                            ))
+                        })?;
+                    by_rule = files;
+                    tip
                 }
             }
         };
@@ -745,6 +761,7 @@ pub(crate) fn apply(
             branch: step.branch.clone(),
             old_tip: step.old_tip.clone(),
             new_tip,
+            settled: by_rule,
         });
     }
     let targets: Vec<(&str, &str, &str)> = moved
@@ -771,20 +788,34 @@ pub(crate) fn apply(
     })?;
     let ran = allowed.run();
     let (there, record_id) = record.finish(repo, ran.as_ref().err());
+    // Only what is on a branch now.
+    let settled: Vec<String> = moved
+        .iter()
+        .filter(|to| there.contains(&to.branch))
+        .filter_map(|to| {
+            let note = auto_resolved_note(&to.settled)?;
+            Some(format!("'{}': {note}", to.branch))
+        })
+        .collect();
+    let settled = (!settled.is_empty()).then(|| settled.join(" "));
     if let Err(error) = ran {
         if there.is_empty() {
             return Err(format!("{} No branch was moved.", error.message()).into());
         }
-        return Err(format!(
+        let mut said = format!(
             "{} These branches are on their new commits all the same: {}. \"Undo restack\" in the \
              Worktrees panel puts them back. Their old commits are kept in {backup}.",
             error.message(),
             there.join(", "),
-        )
-        .into());
+        );
+        if let Some(settled) = settled {
+            said.push(' ');
+            said.push_str(&settled);
+        }
+        return Err(said.into());
     }
     // The branches have moved. Whatever goes wrong now is a note, not a failure.
-    let note = record_bases(repo, plan, &moved).err().map(|error| {
+    let unrecorded = record_bases(repo, plan, &moved).err().map(|error| {
         format!(
             "Where the branches start now could not be recorded. Look at the plan of the next \
              restack with care: {}",
@@ -792,7 +823,7 @@ pub(crate) fn apply(
         )
     });
     let mut done = plan.done(moved);
-    done.note = note;
+    done.note = joined(settled, unrecorded);
     if !there.is_empty() {
         done.record_id = Some(record_id);
         done.backup = Some(backup);

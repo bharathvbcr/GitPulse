@@ -63,13 +63,13 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 export { CHANNELS_WRITTEN, platformAssets };
 
 /** Default public release repository whose releases a manifest points at. */
-export const RELEASE_REPO = "bharathvbcr/GitPulse";
+export const RELEASE_REPO = "bharathvbcr/WayLode";
 
 /** Exact allowlist of repositories permitted to publish channel manifests. */
 export const ALLOWED_RELEASE_REPOS = Object.freeze([
-  "bharathvbcr/GitPulse",
+  "bharathvbcr/WayLode",
   "bharathvbcr/waylode-releases",
-  "bharathvbcr/GitPulse-labs",
+  "bharathvbcr/WayLode-labs",
 ]);
 
 /**

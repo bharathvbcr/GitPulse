@@ -38,7 +38,7 @@ fn stored(path: &Path) -> Value {
 }
 
 /// A `tools.json` in which every value of [`sample`] is a change.
-const OWN: &str = r#"{"version":1,"lappi":{"record_caller_data":true},"mcp":{"delegation":true},
+const OWN: &str = r#"{"version":1,"lappi":{"record_caller_data":true},"land_queue":{"auto_resolve_conflicts":true},"mcp":{"delegation":true},
     "manvi_pr_review":true,
     "ai_review_ended_runs":{"/repo/.git":{"provider":"anthropic","model":"m","destination":"d"}}}"#;
 
@@ -48,7 +48,10 @@ fn sample(path: &str) -> Value {
         "features.disabled" => json!(["view:health"]),
         "shared_checkout_guard" | "cross_worktree_claim_guard" => json!("enforce"),
         "land_queue.post_land_restack" => json!("off"),
-        "lappi.record_caller_data" | "manvi_pr_review" | "ai_review_ended_runs" => json!(false),
+        "lappi.record_caller_data"
+        | "manvi_pr_review"
+        | "ai_review_ended_runs"
+        | "land_queue.auto_resolve_conflicts" => json!(false),
         // On unless the file says otherwise, so the change is turning it off.
         "agent_starts.hold_to_caller" => json!(false),
         // This family starts off, and a change to it here is turning it on.

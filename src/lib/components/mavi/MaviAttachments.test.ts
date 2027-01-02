@@ -352,6 +352,10 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
     expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");');
     expect(newThreadSource).toContain('if (!runsOverSsh(nextAgent)) where = "local";');
+    // Chosen from the & menu, an agent stays on the host in the same cases.
+    expect(newThreadSource).toContain('if (!runsOverSsh(opt.agent)) where = "local";');
+    const fromMenu = newThreadSource.slice(newThreadSource.indexOf("async function selectAgentModel("), newThreadSource.indexOf("async function insertTrigger("));
+    expect(fromMenu.match(/where = /g)).toHaveLength(1);
     expect(newThreadSource).toContain("disabled={!supportsSsh}");
     expect(newThreadSource).toContain("disabled={!supportsAttachments}");
     expect(newThreadSource).toContain("(supportsAttachments || attachments.length === 0) &&");

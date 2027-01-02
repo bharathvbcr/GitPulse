@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { appVersion } from "./app-version.mjs";
 import { extractNotes, main, normalizeTag } from "./release-notes.mjs";
+import { MAX_RELEASE_NOTES_BYTES, withSigningNotice } from "./release-state.mjs";
 
 const CHANGELOG_PATH = fileURLToPath(new URL("../CHANGELOG.md", import.meta.url));
 
@@ -107,6 +108,15 @@ describe("release notes extraction", () => {
     expect(result.found, `CHANGELOG.md has no [${version}] section with a body`).toBe(true);
     if (!result.found) return;
     expect(result.body.trim().length).toBeGreaterThan(0);
+  });
+
+  it("keeps the notes of this version within what a release takes", () => {
+    // The release refuses longer notes in its last stage, after every installer
+    // is built. Shorten the section here instead.
+    const result = extractNotes(readFileSync(CHANGELOG_PATH, "utf8"), `v${appVersion()}`);
+    if (!result.found) throw new Error("no section for this version");
+    const notes = withSigningNotice(result.body, "unsigned");
+    expect(Buffer.byteLength(notes)).toBeLessThanOrEqual(MAX_RELEASE_NOTES_BYTES);
   });
 
   it("normalizes Windows CRLF line endings in changelog without corrupting the body", () => {

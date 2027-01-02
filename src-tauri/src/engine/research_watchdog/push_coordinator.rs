@@ -233,7 +233,14 @@ impl CollisionPushCoordinator {
                     hop: bus_msg.hop.unwrap_or(1),
                     max_hops: bus_msg.max_hops.unwrap_or(effective_max_hops),
                     truncated_in_bus: false,
+                    withdrawal: false,
+                    labels: Default::default(),
                     repo_root: repo.to_string_lossy().into_owned(),
+                    to_provider: crate::engine::agent_bus::mailbox_addressee(
+                        &repo.to_string_lossy(),
+                        target_lane,
+                        session_id.as_deref(),
+                    ),
                 };
 
                 let delivery = deliver_agent_or_mailbox_fallback(

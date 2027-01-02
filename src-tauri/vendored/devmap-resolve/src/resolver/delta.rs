@@ -2213,6 +2213,98 @@ mod tests {
         );
     }
 
+    /// A field assigned two types has none. When an edit takes the second
+    /// assignment away, the note of the conflict must go with it: an update
+    /// clears an edited file's rows by the start of their keys.
+    #[test]
+    fn a_field_gets_its_type_back_when_the_conflict_is_edited_away() {
+        const PY: &str = "from work import Foo, Bar\n\nclass A:\n    def __init__(self):\n        \
+            self.x = Foo()\n\n    def go(self):\n        self.x.run()\n";
+        const TS: &str = "import { Foo, Bar } from './work';\nexport class A {\n  \
+            constructor() { this.x = new Foo(); }\n  go() { this.x.run(); }\n}\n";
+        let work_py = extract(
+            "work.py",
+            "class Foo:\n    def run(self):\n        pass\n\nclass Bar:\n    def run(self):\n        pass\n",
+        );
+        let work_ts = extract(
+            "work.ts",
+            "export class Foo { run() {} }\nexport class Bar { run() {} }\n",
+        );
+        let conflicting_py = format!("{PY}\n    def reset(self):\n        self.x = Bar()\n");
+        let conflicting_ts = TS.replace("  go()", "  reset() { this.x = new Bar(); }\n  go()");
+        let before = vec![
+            work_py.clone(),
+            work_ts.clone(),
+            extract("a.py", &conflicting_py),
+            extract("a.ts", &conflicting_ts),
+        ];
+        let after = vec![work_py, work_ts, extract("a.py", PY), extract("a.ts", TS)];
+        let bound = |edges: &[crate::ResolvedEdge]| {
+            edges
+                .iter()
+                .filter(|edge| {
+                    edge.source_symbol.ends_with("::A.go")
+                        && edge.target_symbol.ends_with("::Foo.run")
+                })
+                .count()
+        };
+
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&before);
+        let first = resolver
+            .resolve_all_with_limits_reusing(
+                &before,
+                ResolutionLimits::default(),
+                Default::default(),
+            )
+            .expect("first resolve");
+        assert_eq!(bound(&first.result.edges), 0, "fixture");
+        let mut state = ResolutionStateSnapshot::from_full_resolve(
+            &before,
+            first.result.edges,
+            first.result.unresolved,
+            first.file_index_deps,
+            first.budget,
+        );
+
+        let changed = vec![after[2].clone(), after[3].clone()];
+        let changed_set: BTreeSet<String> = changed.iter().map(|e| e.file_path.clone()).collect();
+        let mutated = match resolver.update_extractions_delta(&changed, &before[2..], &[]) {
+            DeltaIndexOutcome::Applied {
+                mutated_buckets, ..
+            } => mutated_buckets,
+            DeltaIndexOutcome::FallbackRequired(r) => panic!("unexpected fallback: {r}"),
+        };
+        let invalidated_paths = state.invalidated_files(&mutated, &changed_set);
+        let invalidated: Vec<Extraction> = after
+            .iter()
+            .filter(|e| invalidated_paths.contains(&e.file_path))
+            .cloned()
+            .collect();
+        resolver
+            .resolve_delta_with_limits(
+                &changed,
+                &invalidated,
+                &[],
+                &mut state,
+                ResolutionLimits::default(),
+            )
+            .expect("delta resolve");
+        let updated = state.into_resolution_result(&resolver);
+
+        let mut cold = Resolver::new();
+        cold.index_extractions(&after);
+        let expected = cold
+            .resolve_all_with_limits(&after, ResolutionLimits::default())
+            .expect("cold resolve");
+        assert_eq!(bound(&expected.edges), 2, "fixture");
+        assert_eq!(bound(&updated.edges), 2);
+        assert_eq!(
+            resolver.bucket_fingerprints_sorted(),
+            cold.bucket_fingerprints_sorted()
+        );
+    }
+
     /// A Go body edit that changes the file's length moves the span of every
     /// later function and nothing another file can see: the delta path takes it,
     /// and the Go model it keeps is the one a cold index builds, byte for byte.
@@ -2419,17 +2511,17 @@ mod tests {
         assert!(!ts_graph.contains_key("leaf1.ts"));
         assert!(!ts_graph.contains_key("leaf2.ts"));
 
-        // Verify old DMRSLV04 header is cleanly rejected on load.
+        // Verify old DMRSLV05 header is cleanly rejected on load.
         let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
-        assert_eq!(&snap[..8], b"DMRSLV05");
-        snap[..8].copy_from_slice(b"DMRSLV04");
+        assert_eq!(&snap[..8], b"DMRSLV06");
+        snap[..8].copy_from_slice(b"DMRSLV05");
         let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
-            Ok(_) => panic!("DMRSLV04 snapshot must be rejected cleanly"),
+            Ok(_) => panic!("DMRSLV05 snapshot must be rejected cleanly"),
             Err(err) => err,
         };
         assert!(
             !err.is_empty(),
-            "rejected DMRSLV04 snapshot should return a diagnostic error"
+            "rejected DMRSLV05 snapshot should return a diagnostic error"
         );
     }
 }

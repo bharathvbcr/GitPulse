@@ -271,6 +271,52 @@ export function stackSyncRefusal(plan: StackPrPlan, choices: { push: boolean; fo
   return `Nothing was pushed or changed: ${rewritten.join(", ")} no longer contain${rewritten.length === 1 ? "s" : ""} what is on the remote, so only a force push can update ${rewritten.length === 1 ? "it" : "them"}. Turn on the force push, or turn off pushing.`;
 }
 
+/**
+ * The remote each branch of the plan is pushed to, by branch, asked before the
+ * first push. A force push names the remote it rewrites, and is asked about too.
+ * `destination` rejects for a branch the host would not push; those refusals are
+ * told together, so that one round of settings answers them all.
+ */
+export async function stackPushRemotes(
+  plan: StackPrPlan,
+  destination: (branch: string, remote?: string) => Promise<{ remote: string }>,
+): Promise<Map<string, string>> {
+  const remotes = new Map<string, string>();
+  const refused = new Map<string, unknown>();
+  for (const { branch, needsPush, rewrites } of plan.items) {
+    if (!needsPush) continue;
+    try {
+      remotes.set(branch, (await destination(branch, rewrites?.remote)).remote);
+    } catch (error) {
+      refused.set(formatError(error, "stack"), error);
+    }
+  }
+  if (refused.size === 1) throw [...refused.values()][0];
+  if (refused.size > 1) throw new Error([...refused.keys()].join("\n\n"));
+  return remotes;
+}
+
+/**
+ * The pull request a "create" item of the plan opens. `pushedTo` is the remote
+ * the sync pushes its branch to; the host then refuses one GitHub can't use.
+ */
+export function stackCreateAction(
+  plan: StackPrPlan,
+  item: StackPrPlanItem,
+  created: ReadonlyMap<string, { number: number; url: string }>,
+  choices: { title?: string; draft: boolean; pushedTo?: string },
+): Extract<PrAction, { kind: "create" }> {
+  return {
+    kind: "create",
+    title: (choices.title ?? item.suggestedTitle).trim() || item.branch,
+    body: upsertStackNavigationBody("", buildStackNavigationTable(plan, item.branch, created)),
+    base: item.baseBranch,
+    head: item.branch,
+    ...(choices.pushedTo ? { head_remote: choices.pushedTo } : {}),
+    draft: choices.draft,
+  };
+}
+
 /** The confirmation for the plan's force pushes, or null when it has none. */
 export function describeStackForcePush(
   plan: StackPrPlan,

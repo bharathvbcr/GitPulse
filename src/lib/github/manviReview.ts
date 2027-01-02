@@ -24,6 +24,8 @@ export interface ManviReviewFinding {
   /** A file the pull request changes, or "" when Manvi named none. */
   path: string;
   line: number | null;
+  /** `line` counts lines of the file as it is at the commit shown here, and Manvi could confirm it there. */
+  line_at_head: boolean;
 }
 
 export interface ManviReviewOmission {
@@ -81,6 +83,12 @@ export async function requestManviReview(
     consent: true,
     confirmed,
   });
+}
+
+/** The line of the diff a finding can be followed to, or null when it names none. */
+export function findingPlace(finding: ManviReviewFinding): { path: string; line: number } | null {
+  if (!finding.path || finding.line === null || !finding.line_at_head) return null;
+  return { path: finding.path, line: finding.line };
 }
 
 const RECOMMENDATIONS: Record<string, { label: string; tone: "ok" | "warn" | "danger" }> = {

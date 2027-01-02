@@ -4406,11 +4406,38 @@ print("PROXIED_ALLOWED_OK")
     #[cfg(target_os = "macos")]
     impl Drop for Attached {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("/usr/bin/hdiutil")
-                .args(["detach", "-quiet", "-force"])
-                .arg(&self.0)
-                .output_locked();
+            let at = self.0.to_string_lossy().into_owned();
+            let _ = hdiutil(&["detach", "-quiet", "-force", &at]);
         }
+    }
+
+    /// Runs `hdiutil` for at most two minutes. Its helper process can hang for good, which must
+    /// not hold up the suite.
+    #[cfg(target_os = "macos")]
+    fn hdiutil(args: &[&str]) -> Result<(), String> {
+        let mut child = std::process::Command::new("/usr/bin/hdiutil")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn_locked()
+            .map_err(|error| error.to_string())?;
+        let ended = crate::test_support::wait_until(std::time::Duration::from_secs(120), || {
+            !matches!(child.try_wait(), Ok(None))
+        });
+        if !ended {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("hdiutil {args:?} did not end within two minutes"));
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&output.stderr);
+        Err(format!("hdiutil {args:?}: {said}"))
     }
 
     #[cfg(target_os = "macos")]
@@ -4424,40 +4451,19 @@ print("PROXIED_ALLOWED_OK")
             );
             return;
         }
-        // Its helper process can hang for good, which must not hold up the suite.
-        let hdiutil = |args: &[&str]| {
-            let mut child = std::process::Command::new("/usr/bin/hdiutil")
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn_locked()
-                .unwrap();
-            let ended =
-                crate::test_support::wait_until(std::time::Duration::from_secs(120), || {
-                    child.try_wait().unwrap().is_some()
-                });
-            if !ended {
-                child.kill().unwrap();
-            }
-            let output = child.wait_with_output().unwrap();
-            assert!(ended, "hdiutil {args:?} did not end within two minutes");
-            let said = String::from_utf8_lossy(&output.stderr).into_owned();
-            assert!(output.status.success(), "hdiutil {args:?}: {said}");
-        };
         let tmp = outside_temporary_folders();
         let root = tmp.path().canonicalize().unwrap();
         let (repo, _) = plantable_repo(&root);
         let (image, plain) = (root.join("image.dmg"), root.join("plain"));
         std::fs::create_dir(&plain).unwrap();
         let (image, at) = (image.to_str().unwrap(), plain.to_str().unwrap());
-        hdiutil(&["create", "-quiet", "-size", "2m", "-fs", "HFS+", image]);
+        hdiutil(&["create", "-quiet", "-size", "2m", "-fs", "HFS+", image]).unwrap();
         let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
         let here = device(&root);
         {
             // Without the sandbox it works, so a refusal below is the sandbox's.
             let _attached = Attached(plain.clone());
-            hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", at, image]);
+            hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", at, image]).unwrap();
             assert_ne!(device(&plain), here, "the control did not mount");
         }
         assert_eq!(device(&plain), here, "the control is still mounted");
@@ -4466,11 +4472,22 @@ print("PROXIED_ALLOWED_OK")
         let _attached = (Attached(hooks.clone()), Attached(root.join("other")));
         let script = format!(
             "for at in \"$G/hooks\" \"$O\"; do \
-                 /usr/bin/hdiutil attach -quiet -nobrowse -mountpoint \"$at\" '{image}' && echo \"MOUNTED $at\"; \
+                 /usr/bin/hdiutil attach -quiet -nobrowse -mountpoint \"$at\" '{image}' >/dev/null 2>&1 & \
+                 pid=$!; tries=0; \
+                 while kill -0 $pid 2>/dev/null; do \
+                     tries=$((tries + 1)); \
+                     if [ $tries -gt 600 ]; then kill -9 $pid; echo \"HUNG $at\"; break; fi; \
+                     sleep 0.2; \
+                 done; \
+                 wait $pid && echo \"MOUNTED $at\"; \
              done; echo DONE"
         );
         let said = run_contained(&script, &repo, &repo, None);
-        assert!(said.contains("DONE") && !said.contains("MOUNTED"), "{said}");
+        assert!(said.contains("DONE"), "{said}");
+        assert!(
+            !said.contains("MOUNTED") && !said.contains("HUNG"),
+            "{said}"
+        );
         for folder in [&hooks, &root.join("other")] {
             assert_eq!(device(folder), here, "{} is a mount", folder.display());
         }

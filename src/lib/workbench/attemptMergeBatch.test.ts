@@ -44,7 +44,7 @@ vi.mock("./client", async (original) => ({
   listAllLiveRuns: () => live(),
 }));
 
-const { mergeVerifiedAttemptBatch } = await import("./attemptWorktree");
+const { mergeVerifiedAttemptBatch, settledByRule } = await import("./attemptWorktree");
 const { MergeTeardownFailure } = await import("../branches/mergeTeardown");
 
 const WT_A = "/work/repo/.gitpulse/worktrees/lane-a";
@@ -69,6 +69,16 @@ beforeEach(() => {
   live.mockReset();
   live.mockResolvedValue({ runs: [], complete: true });
   repoState.set({ openTabs: [] });
+});
+
+describe("settledByRule", () => {
+  it("names ten files and counts the rest", () => {
+    expect(settledByRule(undefined)).toBeNull();
+    expect(settledByRule([])).toBeNull();
+    const said = settledByRule(Array.from({ length: 12 }, (_, i) => ({ path: `f${i}.rs`, tier: "Tier1Imports" as const })));
+    expect(said).toContain("f9.rs, and 2 more.");
+    expect(said).not.toContain("f10.rs");
+  });
 });
 
 describe("mergeVerifiedAttemptBatch", () => {
@@ -112,6 +122,7 @@ describe("mergeVerifiedAttemptBatch", () => {
               conflict_paths: [],
               held_reason: null,
               scan_note: "The secret scan could not read 1 input of this landing.",
+              auto_resolved: [{ path: "src.rs", tier: "Tier1Imports" }],
             },
             {
               branch: "gitpulse/b",
@@ -150,7 +161,7 @@ describe("mergeVerifiedAttemptBatch", () => {
       ok: true,
       merged: {
         head: "headA",
-        message: "Merged gitpulse/a into main. The worktree was removed. The secret scan could not read 1 input of this landing.",
+        message: "Merged gitpulse/a into main. The worktree was removed. The secret scan could not read 1 input of this landing. Conflicts were settled by rule, so look these over: src.rs.",
         beforeOid: "main0",
         afterOid: "main1",
       },

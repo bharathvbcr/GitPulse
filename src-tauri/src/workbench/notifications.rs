@@ -1035,9 +1035,18 @@ fn extract_ask_summary(body: &str) -> String {
 }
 
 /// Forwards new Agent Inbox structured asks to Graft's local notification socket
-/// and retracts held asks when a thread receives a reply, answer, or withdrawal.
+/// and retracts the held copy when a thread's last open ask ends. `waiting` is the
+/// newest ask of an agent that `msg` left open on its thread, if any, and whether `msg`
+/// ended a newer one.
+///
+/// A thread has one copy, of its newest ask. When that one ended and an older one
+/// still waits, the older one takes its place without a sound. A person's own ask is
+/// none to tell that person about.
 #[cfg_attr(all(test, not(unix)), allow(dead_code))]
-pub(crate) fn sync_graft_inbox_message(msg: &crate::engine::agent_bus::AgentBusMessage) {
+pub(crate) fn sync_graft_inbox_message(
+    msg: &crate::engine::agent_bus::AgentBusMessage,
+    waiting: Option<(&crate::engine::agent_bus::AgentBusMessage, bool)>,
+) {
     let Some(thread_key) = msg
         .thread_key
         .as_deref()
@@ -1047,14 +1056,19 @@ pub(crate) fn sync_graft_inbox_message(msg: &crate::engine::agent_bus::AgentBusM
         return;
     };
     let key = inbox_graft_key(thread_key);
-    match msg.kind.as_str() {
-        "ask" => {
-            let heading = format!("Agent Ask ({})", msg.from_agent);
-            let summary = extract_ask_summary(&msg.body);
-            graft::post(&key, &heading, &summary, true);
+    let offer = |ask: &crate::engine::agent_bus::AgentBusMessage, sound: bool| {
+        let heading = format!("Agent Ask ({})", ask.from_agent);
+        let summary = extract_ask_summary(&ask.body);
+        graft::post(&key, &heading, &summary, sound);
+    };
+    match (msg.kind.as_str(), waiting) {
+        ("ask", _) if crate::engine::agent_bus::is_reserved_person_name(&msg.from_agent) => {}
+        ("ask", _) => offer(msg, true),
+        ("reply" | "answer" | "result" | "withdraw" | "withdrawn", None) => {
+            graft::remove(std::slice::from_ref(&key));
         }
-        "reply" | "answer" | "withdraw" | "withdrawn" => {
-            graft::remove(&[key]);
+        ("reply" | "answer" | "result" | "withdraw" | "withdrawn", Some((ask, true))) => {
+            offer(ask, false);
         }
         _ => {}
     }
@@ -1847,8 +1861,15 @@ mod tests {
             read_by: Vec::new(),
             hop: None,
             max_hops: None,
+            job_id: None,
+            from_role: None,
+            from_callsign: None,
+            change_brief: None,
+            remote: None,
+            closes: None,
+            send_id: None,
         };
-        sync_graft_inbox_message(&ask);
+        sync_graft_inbox_message(&ask, None);
 
         let post_line = fake
             .next_request(coverage_relaxed(Duration::from_secs(3)))
@@ -1874,8 +1895,15 @@ mod tests {
             read_by: Vec::new(),
             hop: None,
             max_hops: None,
+            job_id: None,
+            from_role: None,
+            from_callsign: None,
+            change_brief: None,
+            remote: None,
+            closes: None,
+            send_id: None,
         };
-        sync_graft_inbox_message(&reply);
+        sync_graft_inbox_message(&reply, None);
 
         let rm_line = fake
             .next_request(coverage_relaxed(Duration::from_secs(3)))
@@ -1883,6 +1911,65 @@ mod tests {
         let rm_json: Value = serde_json::from_slice(&rm_line).unwrap();
         assert_eq!(rm_json["op"], "remove");
         assert_eq!(rm_json["key"], expected_key);
+    }
+
+    /// The phone keeps showing an ask that waits when another on the same thread ends.
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_on_the_phone_stays_while_an_ask_of_its_thread_waits() {
+        use super::graft::fake_server_tests::{FakeGraft, Reply};
+        use super::{inbox_graft_key, sync_graft_inbox_message};
+        use crate::engine::agent_bus::AgentBusMessage;
+        use crate::test_support::coverage_relaxed;
+        use crate::test_support::env::{bind_env, env_serial};
+
+        let serial = env_serial();
+        let fake = FakeGraft::start(Reply::Line(r#"{"ok":true,"sent":true}"#.into()));
+        let _env = bind_env(&serial).set("GRAFT_NOTIFY_SOCKET", fake.path());
+        let row = |seq: u64, kind: &str, from: &str, body: &str, closes: Option<Vec<u64>>| {
+            serde_json::from_value::<AgentBusMessage>(json!({
+                "seq": seq, "from_agent": from, "to_agent": null, "kind": kind, "body": body,
+                "branch": null, "created_at_ms": seq, "thread_key": "t-two", "closes": closes,
+            }))
+            .unwrap()
+        };
+        let next = || -> Value {
+            let line = fake
+                .next_request(coverage_relaxed(Duration::from_secs(3)))
+                .expect("a request to Graft");
+            serde_json::from_slice(&line).unwrap()
+        };
+        let older = row(1, "ask", "claude:one", "older?", None);
+        let newer = row(2, "ask", "claude:two", "newer?", None);
+
+        // The person's own ask takes nothing's place: the next request is the one for a row below.
+        let own = row(3, "ask", "developer", "and you?", None);
+        sync_graft_inbox_message(&own, None);
+        // The copy shows the newer ask, so ending the older one changes nothing: the next request
+        // is the one for the row after it.
+        let ends_older = row(3, "reply", "developer", "yes", Some(vec![1]));
+        sync_graft_inbox_message(&ends_older, Some((&newer, false)));
+        // Ending the newer one leaves the older to show.
+        let ends_newer = row(
+            3,
+            "withdraw",
+            "claude:two",
+            "no longer needed",
+            Some(vec![2]),
+        );
+        sync_graft_inbox_message(&ends_newer, Some((&older, true)));
+        let shown = next();
+        assert_eq!(shown["op"], "post");
+        assert_eq!(shown["key"], inbox_graft_key("t-two"));
+        assert_eq!(shown["title"], "Agent Ask (claude:one)");
+        assert_eq!(shown["text"], "older?");
+        assert_eq!(shown["silent"], true);
+
+        let ends_last = row(4, "result", "claude:three", "done", Some(vec![1]));
+        sync_graft_inbox_message(&ends_last, None);
+        let removed = next();
+        assert_eq!(removed["op"], "remove");
+        assert_eq!(removed["key"], inbox_graft_key("t-two"));
     }
 
     #[test]

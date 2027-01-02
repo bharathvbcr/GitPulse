@@ -748,6 +748,14 @@ impl Resolver {
             .unwrap_or_else(|| ".".to_string())
     }
 
+    /// The directories [`Self::mark_go_dirs_incomplete`] was given for this index.
+    ///
+    /// A build that updates a stored index compares them with the disk as it is
+    /// now, and indexes in full when they differ.
+    pub fn go_dirs_incomplete_on_disk(&self) -> &BTreeSet<String> {
+        &self.go_dirs_incomplete_on_disk
+    }
+
     /// Mark Go package directories whose files on disk the index does not
     /// fully hold, so the unexported-selector rung abstains there.
     ///
@@ -757,6 +765,8 @@ impl Resolver {
     /// supplies that fact from disk (`devmap_extract::go_dirs_with_unindexed_files`).
     /// Call it **after** [`Self::index_extractions`], which resets the set.
     pub fn mark_go_dirs_incomplete(&mut self, dirs: impl IntoIterator<Item = String>) {
+        let dirs: Vec<String> = dirs.into_iter().collect();
+        self.go_dirs_incomplete_on_disk.extend(dirs.iter().cloned());
         self.go_package_dirs_unvouched.extend(dirs);
         if self.fingerprints_built {
             self.go_package_dirs_unvouched

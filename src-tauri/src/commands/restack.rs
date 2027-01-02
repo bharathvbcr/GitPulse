@@ -47,6 +47,7 @@ pub async fn cmd_undo_post_land_restack(
         let checks = Checks {
             gate: &|argv| guard_argv(&repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| worktree_free(&workbench, &repo_path, path),
+            auto_resolve: false,
         };
         let output = post_land_restack::undo(&repo_path, &repo, &id, &checks)?;
         Ok(Guarded {
@@ -80,6 +81,22 @@ pub async fn cmd_set_post_land_restack(
 ) -> Result<PostLandRestackMode, IpcError> {
     off_thread(move || {
         crate::tool_config::save_post_land_restack(mode, &crate::desktop::confirm::native)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Saves the person's own choice whether merges and restacks settle conflicts by
+/// rule. Turning it on is confirmed in a system dialog, as in
+/// [`cmd_set_post_land_restack`], and refused where it would do nothing. Returns what
+/// is saved.
+#[tauri::command(async)]
+pub async fn cmd_set_auto_resolve_conflicts(on: bool) -> Result<bool, IpcError> {
+    off_thread(move || {
+        if let Some(why) = crate::tool_config::auto_resolve_unavailable().filter(|_| on) {
+            return Err(CommandError::plain(why));
+        }
+        crate::tool_config::save_auto_resolve_conflicts(on, &crate::desktop::confirm::native)
             .map_err(CommandError::from)
     })
     .await

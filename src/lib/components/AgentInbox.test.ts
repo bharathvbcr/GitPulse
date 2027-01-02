@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import type { AgentInboxThread } from "../agents/inboxTypes";
@@ -133,7 +134,23 @@ const mockThreads: AgentInboxThread[] = [
   },
 ];
 
+/** The markup without the comments Svelte leaves in it. Repeated, since removing one can join another. */
+function withoutComments(html: string): string {
+  for (let before = ""; before !== html; ) {
+    before = html;
+    html = html.replace(/<!--[\s\S]*?-->/g, "");
+  }
+  return html;
+}
+
 describe("AgentInbox", () => {
+  it("sends the free-text composer as a reply and only the answer forms as answers", () => {
+    const source = readFileSync(new URL("./AgentInbox.svelte", import.meta.url), "utf8");
+    const composer = source.slice(source.indexOf("function handleSendCustomReply()"));
+    expect(composer.slice(0, composer.indexOf("\n  }"))).toContain("sendResponse(body, false)");
+    expect(source.match(/void sendResponse\(.*, true\);/g)).toHaveLength(4);
+  });
+
   it("renders the inbox root element with data-testid", () => {
     const html = render(AgentInbox, { props: { initialThreads: [] } }).body;
     expect(html).toContain('data-testid="agent-inbox"');
@@ -173,6 +190,17 @@ describe("AgentInbox", () => {
     expect(html).toContain("JSON Lines");
     expect(html).toContain("Recommended");
     expect(html).toContain('data-testid="confirm-decision-btn"');
+  });
+
+  it("shows no answer form for an ask of the person's own", () => {
+    for (const from of ["developer", "human-dev"]) {
+      const thread = structuredClone(mockThreads[1]);
+      thread.messages[0].from_agent = from;
+      const html = render(AgentInbox, { props: { initialThreads: [thread] } }).body;
+      expect(html).toContain("Perform verification checklist before release");
+      expect(html).toContain("Withdraw ask");
+      expect(html).not.toContain('data-testid="structured-ask-box"');
+    }
   });
 
   it("renders thread status pills and withdraw trigger button", () => {
@@ -398,6 +426,161 @@ describe("AgentInbox", () => {
     }).body;
     expect(html).toContain("Live peers (1):");
     expect(html).toContain("197 not live");
+  });
+
+  it("says when the backend cut the thread list, and nothing when it is whole", () => {
+    const at = (initialThreadTotal?: number) =>
+      withoutComments(render(AgentInbox, { props: { initialThreads: mockThreads, initialThreadTotal } }).body);
+    expect(at(140)).toContain("Only the newest 3 of 140 threads are loaded");
+    expect(at()).not.toContain("threads-cut-note");
+    expect(at(3)).not.toContain("threads-cut-note");
+  });
+
+  describe("callsign, role and job", () => {
+    const labelled = (): AgentInboxThread[] => {
+      const threads = structuredClone(mockThreads);
+      const first = threads[0].messages[0];
+      Object.assign(first, { from_callsign: "amber-otter", from_role: "reviewer", job_id: "T-7" });
+      threads[0].latest_msg = first;
+      return threads;
+    };
+    const peers = [
+      {
+        peer_id: "claude:6f1c2d3e",
+        callsign: "brisk-heron",
+        role: "implementer",
+        job_id: "T-7",
+        provider: "claude",
+        surface: "cli",
+        worktree_path: "/repo",
+        turn_state: "idle",
+        auto_wake: false,
+        updated_at_ms: 2,
+        liveness: "live",
+      },
+      {
+        peer_id: "codex:9a8b7c6d",
+        callsign: "calm-lynx",
+        job_id: "T-8",
+        provider: "codex",
+        surface: "cli",
+        worktree_path: "/repo",
+        turn_state: "running",
+        auto_wake: false,
+        updated_at_ms: 1,
+        liveness: "live",
+      },
+    ];
+    /** The markup of one element with this test id, up to `end`. */
+    const region = (html: string, testId: string, end: string) => {
+      const at = html.indexOf(`data-testid="${testId}"`);
+      expect(at, testId).toBeGreaterThan(-1);
+      return html.slice(at, html.indexOf(end, at));
+    };
+
+    it("names a live peer by its callsign, with its id, role and job at hand", () => {
+      const html = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers } }).body;
+      const strip = region(html, "active-lanes-strip", "</div>");
+      expect(strip).toContain(">brisk-heron<");
+      expect(strip).toContain(">implementer<");
+      expect(strip).toContain(">T-7<");
+      expect(strip).toMatch(/title="claude:6f1c2d3e · /);
+      expect(strip).not.toContain(">claude:6f1c2d3e<");
+    });
+
+    it("names the sender by callsign on the card, in the header and in the timeline, and prints the id beside it", () => {
+      const html = render(AgentInbox, { props: { initialThreads: labelled() } }).body;
+      const card = region(html, "thread-card-thread-decide-1", "</button>");
+      expect(card).toContain(">amber-otter<");
+      expect(card).toContain(">reviewer<");
+      expect(card).toContain(">T-7<");
+      expect(card).toContain("Sender agent: claude-worker-1");
+      // The card is a button: a job filter inside it would be a button in a button.
+      expect(card).not.toContain("<button");
+      const timeline = html.slice(html.indexOf('aria-label="Message history"'));
+      expect(timeline).toContain(">amber-otter<");
+      expect(timeline).toMatch(/data-testid="sender-id"[^>]*>claude-worker-1</);
+      // A thread whose sender claimed nothing still reads as before, with no second id.
+      const plain = region(html, "thread-card-thread-do-2", "</button>");
+      expect(plain).toContain(">claude-worker-2<");
+      expect(plain).not.toContain("Role this agent claims");
+    });
+
+    it("never draws an agent of another host as one here that goes by the same callsign", () => {
+      const threads = labelled();
+      const first = threads[0].messages[0];
+      const id = "remote:2f4c1d0e9a8b7c6d:claude:9";
+      Object.assign(first, {
+        from_agent: id,
+        from_callsign: "brisk-heron",
+        remote: { host_id: "2f4c1d0e9a8b7c6d", host_label: "laptop", peer_id: "claude:9", msg_id: "m1", kind: "ask", sent_at_ms: 1 },
+      });
+      threads[0].from_agent = id;
+      const html = render(AgentInbox, { props: { initialThreads: threads, initialPeers: peers } }).body;
+      const parts = [
+        region(html, "thread-card-thread-decide-1", "</button>"),
+        html.slice(html.indexOf('class="agent-route'), html.indexOf('aria-label="Message history"')),
+        html.slice(html.indexOf('aria-label="Message history"')),
+      ];
+      for (const part of parts) {
+        expect(part).toContain(">brisk-heron@laptop<");
+        expect(part).not.toContain(">brisk-heron<");
+        expect(part).toContain("Other host, untrusted");
+      }
+      // The second thread's sender is an agent here, and is not marked.
+      expect(region(html, "thread-card-thread-do-2", "</button>")).not.toContain("other-host-chip");
+    });
+
+    it("marks a role as claimed, so `maintainer` does not read as authority", () => {
+      const threads = labelled();
+      threads[0].messages[0].from_role = "maintainer";
+      const html = render(AgentInbox, { props: { initialThreads: threads } }).body;
+      expect(html).toContain('title="Role this agent claims: maintainer"');
+    });
+
+    it("never draws an agent that calls itself `developer` as the person", () => {
+      const threads = labelled();
+      threads[0].messages[0].from_callsign = "developer";
+      const html = render(AgentInbox, { props: { initialThreads: threads } }).body;
+      const timeline = html.slice(html.indexOf('aria-label="Message history"'), html.indexOf("reply-composer"));
+      expect(timeline).not.toMatch(/timeline-message[^"]* developer/);
+      expect(timeline).not.toContain(">Developer<");
+      expect(timeline).toMatch(/data-testid="sender-id"[^>]*>claude-worker-1</);
+    });
+
+    it("offers the job filter only when something carries a job", () => {
+      expect(render(AgentInbox, { props: { initialThreads: mockThreads } }).body).not.toContain('data-testid="job-filter"');
+      const html = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers } }).body;
+      const select = region(html, "job-filter", "</select>");
+      expect(html).toMatch(/<select[^>]*aria-label="Filter by job"/);
+      expect(withoutComments(select).match(/<option[^>]*>[^<]*/g)?.map((o) => o.replace(/^[^>]*>/, ""))).toEqual(["All jobs", "T-7", "T-8"]);
+    });
+
+    it("shows the filtered job on a thread that spans jobs, not its newest one", () => {
+      const threads = labelled();
+      const newer = { ...threads[0].messages[0], seq: 9, kind: "note", body: "next", job_id: "T-8" };
+      threads[0].messages.push(newer);
+      threads[0].latest_msg = newer;
+      const card = (initialJobFilter?: string) =>
+        region(render(AgentInbox, { props: { initialThreads: threads, initialJobFilter } }).body, "thread-card-thread-decide-1", "</button>");
+      expect(card()).toContain('title="Job: T-8"');
+      expect(card("T-7")).toContain('title="Job: T-7"');
+      expect(card("T-7")).not.toContain("T-8");
+    });
+
+    it("filters threads and peers by the chosen job, and says so when nothing matches", () => {
+      const html = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers, initialJobFilter: "T-7" } }).body;
+      expect(html).toContain('data-testid="thread-card-thread-decide-1"');
+      expect(html).not.toContain('data-testid="thread-card-thread-do-2"');
+      const strip = region(html, "active-lanes-strip", "</div>");
+      expect(strip).toContain("Live peers on T-7 (1):");
+      expect(strip).not.toContain("calm-lynx");
+
+      const none = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers, initialJobFilter: "T-99" } }).body;
+      expect(none).toContain("No threads on job T-99");
+      // The filter that hides everything is still there to be cleared.
+      expect(region(none, "job-filter", "</select>")).toContain("T-99");
+    });
   });
 
   it("selects threads with checkboxes, not switches", () => {

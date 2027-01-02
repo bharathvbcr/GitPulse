@@ -86,7 +86,7 @@ describe("Check for Updates from the menu", () => {
     channel: "stable",
     arch: "aarch64",
     installMethod: "macos_app",
-    recommendedAsset: "Waylode_1.1.0_universal.dmg",
+    recommendedAsset: "Waylode_1.1.0_aarch64.dmg",
     checksumsUrl: "https://example.test/releases/download/v1.1.0/Waylode_1.1.0_SHA256SUMS.txt",
     ...over,
   });

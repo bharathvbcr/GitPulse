@@ -1,3 +1,4 @@
+use super::inference::InferenceFrame;
 use super::*;
 
 impl Resolver {
@@ -134,6 +135,22 @@ impl Resolver {
         name: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
+        // The one question every inference loop comes back to; see [`super::inference`].
+        let _frame = InferenceFrame::open((
+            file,
+            scope,
+            name,
+            binding.map(|b| {
+                (
+                    b.start_byte,
+                    b.name.as_str(),
+                    b.scope.as_deref(),
+                    b.declared_type.as_deref(),
+                    b.initializer.as_deref(),
+                    b.element_of.as_deref(),
+                )
+            }),
+        ))?;
         let ty = self.receiver_type_unchecked(file, scope, name, binding)?;
         if self.family_of_file(file) == Some(LangFamily::Swift) {
             return self.resolve_swift_type_alias(file, scope, &ty);
@@ -3667,7 +3684,7 @@ impl Resolver {
     ) -> Option<String> {
         if self
             .poisoned_receiver_keys
-            .contains(&format!("field-initializer-unowned:{file}:{field}"))
+            .contains(&format!("{file}:{field}:field-initializer-unowned"))
         {
             return None;
         }
@@ -3762,11 +3779,11 @@ impl Resolver {
         };
         let Some(owner) = self.python_owning_class(file, scope) else {
             self.poisoned_receiver_keys
-                .insert(format!("field-initializer-unowned:{file}:{field}"));
+                .insert(format!("{file}:{field}:field-initializer-unowned"));
             return;
         };
         let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("field-initializer:{key}");
+        let poison = format!("{key}:field-initializer");
         if self.poisoned_receiver_keys.contains(&poison) {
             return;
         }
@@ -3843,11 +3860,11 @@ impl Resolver {
         };
         let Some(owner) = self.jsts_enclosing_or_self_class(file, scope) else {
             self.poisoned_receiver_keys
-                .insert(format!("field-initializer-unowned:{file}:{field}"));
+                .insert(format!("{file}:{field}:field-initializer-unowned"));
             return;
         };
         let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("field-initializer:{key}");
+        let poison = format!("{key}:field-initializer");
         if self.poisoned_receiver_keys.contains(&poison) {
             return;
         }

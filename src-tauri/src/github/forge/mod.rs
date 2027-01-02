@@ -136,6 +136,7 @@ impl From<ForgePullRequest> for PullRequestInfo {
             checks_failed: 0,
             checks_pending: 0,
             checks_total: 0,
+            checks_truncated: false,
         }
     }
 }

@@ -1,3 +1,4 @@
+use super::integrity::StoredSummary;
 use super::interned::{literal_values_of, retire_literal_values};
 use super::{
     lock_conn, refusal, PageSizeConversion, Store, VacuumAction, VacuumOutcome, WalCheckpointMode,
@@ -725,7 +726,10 @@ impl Store {
         // distinct from FTS5 mutations so a corrupt `payload_nodes` table
         // rolls back immediately instead of triggering a pointless clone.
         enum InPlaceOutcome {
-            Repaired,
+            /// `seen`: the `PRAGMA data_version` the index was rebuilt at.
+            Repaired {
+                seen: i64,
+            },
             NeedsCleanClone(rusqlite::Error),
         }
 
@@ -799,6 +803,9 @@ impl Store {
                     };
                 }
             }
+            // Nothing else can commit until this has, and after it a commit by
+            // another connection moves this.
+            let seen = Self::connection_stamp(&tx)?.data_version;
             if let Err(error) = tx.commit() {
                 return if is_corrupt(&error) {
                     Ok(InPlaceOutcome::NeedsCleanClone(error))
@@ -811,21 +818,25 @@ impl Store {
                     "in-place FTS5 rebuild left index damaged: {detail}"
                 ))));
             }
-            Ok(InPlaceOutcome::Repaired)
+            Ok(InPlaceOutcome::Repaired { seen })
         })()?;
 
-        if let InPlaceOutcome::NeedsCleanClone(corrupt_err) = in_place {
-            let Some(db_path) = self.db_path.as_deref() else {
-                return Err(corrupt_err);
-            };
-            self.repair_fts_by_clean_clone(
-                &mut conn,
-                db_path,
-                &definition,
-                ask_definition.as_deref(),
-                ask_body_definition.as_deref(),
-            )?;
-        }
+        let seen = match in_place {
+            InPlaceOutcome::Repaired { seen } => seen,
+            InPlaceOutcome::NeedsCleanClone(corrupt_err) => {
+                let Some(db_path) = self.db_path.as_deref() else {
+                    return Err(corrupt_err);
+                };
+                self.repair_fts_by_clean_clone(
+                    &mut conn,
+                    db_path,
+                    &definition,
+                    ask_definition.as_deref(),
+                    ask_body_definition.as_deref(),
+                )?;
+                Self::connection_stamp(&conn)?.data_version
+            }
+        };
 
         // The memos described the index/file this just replaced.
         if let Ok(mut cache) = self.fts_reachable.lock() {
@@ -844,7 +855,9 @@ impl Store {
             *cache = None;
         }
         if let Some(generation) = Self::latest_generation_id_locked(&conn)? {
-            self.vouch_for_fts(&conn, generation)?;
+            #[cfg(test)]
+            super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
+            self.vouch_for_fts(&conn, generation, seen, StoredSummary::Drop)?;
         }
         Ok(())
     }

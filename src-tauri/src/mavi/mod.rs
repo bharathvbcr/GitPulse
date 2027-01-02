@@ -1506,7 +1506,7 @@ fn start_inner(
                 return Err(CommandError::plain("Codex requires a host."));
             };
             let (approval_policy, sandbox_mode) =
-                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
+                codex::codex_policy_over_ssh(&mode, request.acknowledged)?;
             let conversation = remote_conversation(resume_id.clone())?;
             let agent = ssh::AgentProgram::of(MaviBackend::Codex, None)?;
             let cwd = remote.resolve_dir(dir, &agent)?;

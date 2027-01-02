@@ -2,10 +2,10 @@
   "schema_version": 1,
   "tool": "manvi",
   "version": "v0.1.0",
-  "devmap_store_schema": 45,
+  "devmap_store_schema": 48,
   "dc_store_schema": 12,
   "workbench_schema": 20,
-  "signature": "l8PyfvTBshO+j8fXIMxCVR9dGj90QyZPYjcQVA426wOjFog4oF4JO5SbhPDNLeTER2tE0yxNjU5S99Ibdm8PDg==",
+  "signature": "mNWHMNcl+OWk8tHsxOc+e3qhuCFlwVKR5vtJi67Z3+KFfO+04JiS7q7QOpT05pSIcY9x40b6WNnDXrC2MDwCDw==",
   "assets": [
     {
       "target": "aarch64-apple-darwin",

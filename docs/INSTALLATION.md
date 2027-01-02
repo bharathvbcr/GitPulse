@@ -11,7 +11,7 @@ From beta.2, a beta has these installers, named `Waylode_0.2.0-beta.2_<platform>
 
 | Machine | Download |
 | --- | --- |
-| Mac, Apple Silicon or Intel | `Waylode_0.2.0-beta.2_universal.dmg` |
+| Mac with Apple silicon (M1 or later) | `Waylode_0.2.0-beta.2_aarch64.dmg` |
 | Windows, x64 (Intel or AMD) | `Waylode_0.2.0-beta.2_x64-setup.exe`, or `Waylode_0.2.0-beta.2_x64_en-US.msi` |
 | Windows, arm64 | `Waylode_0.2.0-beta.2_arm64-setup.exe`, or `Waylode_0.2.0-beta.2_arm64_en-US.msi` |
 | Linux | `Waylode_0.2.0-beta.2_amd64.deb`, `_arm64.deb`, `_amd64.AppImage` or `_aarch64.AppImage` |
@@ -25,7 +25,7 @@ checkout and do not establish which release is publicly available.
 
 | Platform | Release target | Package |
 | --- | --- | --- |
-| macOS | Universal: Apple Silicon (`arm64`) and Intel (`x86_64`) | `.dmg` |
+| macOS | Apple silicon (`arm64`); there is no version for Intel Macs | `.dmg` |
 | Linux | `x86_64` and `aarch64`; Ubuntu 22.04 build baseline, glibc 2.35+ | `.AppImage`, `.deb` (`.rpm` on stable releases) |
 | Windows | `x64` and `arm64`; Windows 10/11 | `.msi`, `.exe` |
 
@@ -94,7 +94,8 @@ Applications. The `waylode-mcp` and `waylode-hook` binaries ship inside
 `Waylode.app/Contents/MacOS/`; connecting links them into `~/.local/bin` and
 registers the MCP server through each agent's own CLI, after showing you the
 plan. On macOS the links are symbolic links into the app, so they follow the app
-when you update it. Connecting does not install Waylode's Claude Code plugin, which is what
+when you update it. The command line, `wl`, is in the same folder and is not linked: run it as
+`/Applications/Waylode.app/Contents/MacOS/wl`. Connecting does not install Waylode's Claude Code plugin, which is what
 wires its hooks; **Copy setup prompt** includes the plugin's install commands,
 and its hooks find `waylode-hook` only when `~/.local/bin` is on your shell's
 `PATH`. The plugin also provides the `waylode` server, so use the plugin or
@@ -474,7 +475,7 @@ that it could not check, rather than claiming the app is up to date.
 store (dc-store) migrates one way: a profile migrated to a newer schema cannot be
 read back by a host built against an older one.
 <!-- BEGIN GENERATED: gitpulse-install-schema-compat -->
-(The `dc-store` vendored in this tree is store schema 12 with workbench schema 20; DevMap requires `MIN_READER_SCHEMA_VERSION` 30 and host contract 4.)
+(The `dc-store` vendored in this tree is store schema 12 with workbench schema 20; DevMap requires `MIN_READER_SCHEMA_VERSION` 48 and host contract 4.)
 <!-- END GENERATED: gitpulse-install-schema-compat -->
 Waylode, Manvi and DevCouncil
 share that profile, so update all three together, built from the same dc-store

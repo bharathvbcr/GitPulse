@@ -597,7 +597,25 @@ pub(crate) fn merge_teardown_guarded(
     // doc). The verdict reported is the merge's: the first mutation, and
     // the one the rest depend on.
     let mut policy = None;
+    let lane = std::fs::canonicalize(worktree_path).ok();
     let mut gate = |args: &GateArgv<'_>| -> Result<(), CommandError> {
+        // Asked again right before the lane goes: a check of the merge can run for
+        // many minutes, and somebody may have started to work there meanwhile.
+        if args.starts_with(&["worktree", "remove"])
+            && lane.is_some()
+            && args.last().and_then(|at| std::fs::canonicalize(at).ok()) == lane
+        {
+            // A `git status` of an editor or of Waylode itself is over in a moment.
+            let mut used = workbench.refuse_if_in_use(worktree_path);
+            for _ in 0..10 {
+                if used.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                used = workbench.refuse_if_in_use(worktree_path);
+            }
+            used?;
+        }
         let verdict = judge(repo_path, args)?;
         policy.get_or_insert(verdict);
         Ok(())
@@ -696,6 +714,9 @@ pub struct WorktreeMergeBatchOutcome {
     /// lane conflicted or failed auto-resolve, if any.
     #[serde(default)]
     pub proposal_ref: Option<String>,
+    /// The lane's conflicted files that were settled by rule, which nobody has read.
+    #[serde(default)]
+    pub auto_resolved: Vec<crate::engine::conflict_service::AutoResolvedFile>,
     /// Number of speculative merge-train hits reused for this lane's batch.
     #[serde(default)]
     pub speculative_train_hits: usize,
@@ -817,6 +838,7 @@ fn failed_batch_outcome(
         plan_batch_index: None,
         plan_degraded_reason: None,
         proposal_ref: None,
+        auto_resolved: Vec::new(),
         speculative_train_hits: 0,
         train_invalidations: 0,
         bisection_steps: 0,
@@ -1171,6 +1193,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                         plan_batch_index: None,
                         plan_degraded_reason: None,
                         proposal_ref: None,
+                        auto_resolved: landed.auto_resolved,
                         speculative_train_hits: landed.telemetry.speculative_train_hits,
                         train_invalidations: landed.telemetry.train_invalidations,
                         bisection_steps: landed.telemetry.bisection_steps,
@@ -1215,6 +1238,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         &crate::engine::post_land_restack::Checks {
             gate: &|argv| judge(repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| super::restack::worktree_free(workbench, repo_path, path),
+            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
         },
     );
 
@@ -1494,6 +1518,8 @@ pub struct InboxSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
     pub total: usize,
+    /// Whether `limit` left threads out of `threads`.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1501,6 +1527,161 @@ pub struct InboxMessageReceipt {
     pub ok: bool,
     pub thread_key: Option<String>,
     pub message: crate::engine::agent_bus::AgentBusMessage,
+    /// What became of the message: `bus_only` when it reached nobody. The words are
+    /// `waylode_agent_send`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_outcome: Option<String>,
+    /// What the person should know about it, when there is something: that the recipient's name
+    /// reaches nobody, why the message does not go to another host, or that the answered thread
+    /// had no open ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Why nobody was handed a message, when its delivery says so.
+fn why_not_delivered(delivery: &serde_json::Value) -> Option<&str> {
+    let on_another_host = delivery["to_peer"]
+        .as_str()
+        .is_some_and(crate::engine::agent_bus::remote::is_remote_peer_id);
+    // An agent of another host is found, so nothing is unresolved: why the message stays here is
+    // said of its mailbox.
+    let said = if on_another_host && delivery["delivery_outcome"] == "bus_only" {
+        &delivery["mailbox"]
+    } else {
+        &delivery["unresolved_target"]
+    };
+    said["detail"].as_str()
+}
+
+/// Hands the rows of a person's post to the agents they name, and says what became of them. The
+/// receipt is the first row's; its note also names every other agent that nothing could be handed
+/// to. A name that reaches nobody is not an error, since the agent may register later, but the
+/// person is told.
+fn handed_over(
+    repo_path: &str,
+    thread_key: Option<String>,
+    messages: Vec<crate::engine::agent_bus::AgentBusMessage>,
+    note: Option<String>,
+) -> Result<InboxMessageReceipt, CommandError> {
+    let mut delivery_outcome = None;
+    let mut notes: Vec<String> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let delivery = crate::mcp::a2a::deliver_posted_message(repo_path, message);
+        let outcome = delivery["delivery_outcome"].as_str();
+        let why = why_not_delivered(&delivery);
+        match (index, &message.to_agent) {
+            // The app says of the first one that it was not delivered, from its outcome.
+            (0, _) => {
+                delivery_outcome = outcome.map(str::to_string);
+                notes.extend(why.map(str::to_string));
+            }
+            (_, Some(to)) if outcome == Some("bus_only") => {
+                let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+                notes.push(format!("Not delivered to {to}{why}."));
+            }
+            _ => {}
+        }
+    }
+    notes.extend(note);
+    let message = messages
+        .into_iter()
+        .next()
+        .ok_or_else(|| CommandError::plain("the message was not stored"))?;
+    Ok(InboxMessageReceipt {
+        ok: true,
+        thread_key,
+        message,
+        delivery_outcome,
+        note: (!notes.is_empty()).then(|| notes.join(" ")),
+    })
+}
+
+/// What a person posts from the app.
+struct PersonsPost<'a> {
+    from_agent: &'a str,
+    to_agent: Option<&'a str>,
+    thread_key: Option<&'a str>,
+    kind: &'a str,
+    body: &'a str,
+    branch: Option<&'a str>,
+    /// Which asks it ends, when it is a reply on a thread.
+    ends: crate::engine::agent_bus::ReplyEnds,
+}
+
+/// Posts it and hands it over. A reply on a thread, and a note there that is addressed to the
+/// person, go to whom [`crate::engine::agent_bus::post_persons_reply`] says; anything else goes
+/// where it is addressed.
+fn post_from_person(
+    repo_path: &str,
+    post: &PersonsPost<'_>,
+) -> Result<InboxMessageReceipt, CommandError> {
+    use crate::engine::agent_bus;
+
+    let on_thread = match post.kind.trim() {
+        "reply" | "answer" => true,
+        "note" => post
+            .to_agent
+            .is_some_and(agent_bus::is_reserved_person_name),
+        _ => false,
+    };
+    let thread_key = post.thread_key.map(str::trim).filter(|key| !key.is_empty());
+    if let Some(thread_key) = thread_key.filter(|_| on_thread) {
+        return reply_from_person(repo_path, thread_key, post);
+    }
+    let recipient = crate::mcp::a2a::recipient_of(repo_path, post.to_agent);
+    let message = agent_bus::post_thread_message(
+        repo_path,
+        agent_bus::MessageOrigin::Person,
+        post.from_agent,
+        recipient.stored.as_deref(),
+        post.thread_key,
+        post.kind,
+        post.body,
+        post.branch,
+    )?;
+    let thread_key = message.thread_key.clone();
+    handed_over(repo_path, thread_key, vec![message], None)
+}
+
+fn reply_from_person(
+    repo_path: &str,
+    thread_key: &str,
+    post: &PersonsPost<'_>,
+) -> Result<InboxMessageReceipt, CommandError> {
+    use crate::engine::agent_bus::{
+        is_reserved_person_name, post_persons_reply, PersonsReply, ReplyEnds,
+    };
+
+    // Stored under the agent's own id, as any other post is: `<name>@<host>` reaches an agent of
+    // another host only that way. A person's name stays, since it addresses the thread.
+    let named = post.to_agent.map(|name| {
+        let known = (!is_reserved_person_name(name))
+            .then(|| crate::mcp::a2a::recipient_of(repo_path, Some(name)).stored);
+        known.flatten().unwrap_or_else(|| name.to_string())
+    });
+    let reply = PersonsReply {
+        to: named.as_deref(),
+        ends: post.ends,
+    };
+    let answer = post_persons_reply(
+        repo_path,
+        post.from_agent,
+        thread_key,
+        post.kind.trim(),
+        post.body,
+        post.branch,
+        reply,
+    )?;
+    // Only the answer form of an ask expects one to be open.
+    let expects_ask = post.ends == ReplyEnds::AskedByOthers;
+    let note = crate::mcp::a2a::answer_note(&answer)
+        .filter(|_| expects_ask || answer.incomplete.is_some());
+    handed_over(
+        repo_path,
+        Some(thread_key.to_string()),
+        answer.messages,
+        note,
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -1534,35 +1715,32 @@ pub async fn cmd_inbox_read(
     limit: Option<usize>,
 ) -> Result<InboxSnapshot, IpcError> {
     off_thread(move || {
-        let mut threads = crate::engine::agent_bus::list_inbox_threads(
+        // The handoff records are read again below, and there a failure fails the call.
+        let listing = crate::engine::agent_bus::list_inbox_threads_reporting(
             &repo_path,
-            agent_id.as_deref(),
-            status.as_deref(),
+            crate::engine::agent_bus::InboxThreadFilter {
+                agent_id,
+                status,
+                thread_key: thread_key
+                    .map(|key| key.trim().to_string())
+                    .filter(|key| !key.is_empty()),
+                limit: Some(limit.unwrap_or(100)),
+                ..Default::default()
+            },
         )?;
-        if let Some(tk) = thread_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            threads.retain(|t| t.thread_key == tk);
-        }
-        let total = threads.len();
-        let cap = limit.unwrap_or(100).clamp(1, 256);
-        if threads.len() > cap {
-            threads.truncate(cap);
-        }
         let lanes = crate::engine::agent_bus::list_lanes(&repo_path)?;
         let (peers, peers_hidden) = listed_peers(&repo_path, false)?;
         let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(InboxSnapshot {
             ok: true,
             repo_path,
-            threads,
+            truncated: listing.total > listing.threads.len(),
+            threads: listing.threads,
             lanes,
             peers,
             peers_hidden,
             handoffs,
-            total,
+            total: listing.total,
         })
     })
     .await
@@ -1610,27 +1788,25 @@ pub async fn cmd_inbox_post(
             } else {
                 body
             };
-        let message = crate::engine::agent_bus::post_thread_message(
-            &repo_path,
-            crate::engine::agent_bus::MessageOrigin::Person,
-            &from_agent,
-            to_agent.as_deref(),
-            Some(&thread_key),
-            effective_kind,
-            &effective_body,
-            branch.as_deref(),
-        )?;
-        Ok(InboxMessageReceipt {
-            ok: true,
-            thread_key: Some(thread_key),
-            message,
-        })
+        let post = PersonsPost {
+            from_agent: &from_agent,
+            to_agent: to_agent.as_deref(),
+            thread_key: Some(&thread_key),
+            kind: effective_kind,
+            body: &effective_body,
+            branch: branch.as_deref(),
+            ends: Default::default(),
+        };
+        post_from_person(&repo_path, &post)
     })
     .await
 }
 
-/// Posts a reply or direct/broadcast coordination message onto `messages.json`.
+/// Posts a reply or direct/broadcast coordination message onto `messages.json`. A reply on a thread
+/// answers the agents that wait for a person there (see [`post_from_person`]); with `settle` it
+/// ends every ask there.
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_worktree_send_message(
     repo_path: String,
     from_agent: String,
@@ -1639,26 +1815,25 @@ pub async fn cmd_worktree_send_message(
     kind: Option<String>,
     body: String,
     branch: Option<String>,
+    settle: Option<bool>,
 ) -> Result<InboxMessageReceipt, IpcError> {
     off_thread(move || {
         crate::repository_trust::require(std::path::Path::new(&repo_path))?;
         crate::engine::process::mark_user_action(&repo_path);
-        let effective_kind = kind.as_deref().unwrap_or("note");
-        let message = crate::engine::agent_bus::post_thread_message(
-            &repo_path,
-            crate::engine::agent_bus::MessageOrigin::Person,
-            &from_agent,
-            to_agent.as_deref(),
-            thread_key.as_deref(),
-            effective_kind,
-            &body,
-            branch.as_deref(),
-        )?;
-        Ok(InboxMessageReceipt {
-            ok: true,
-            thread_key: message.thread_key.clone(),
-            message,
-        })
+        let post = PersonsPost {
+            from_agent: &from_agent,
+            to_agent: to_agent.as_deref(),
+            thread_key: thread_key.as_deref(),
+            kind: kind.as_deref().unwrap_or("note"),
+            body: &body,
+            branch: branch.as_deref(),
+            ends: if settle.unwrap_or(false) {
+                crate::engine::agent_bus::ReplyEnds::All
+            } else {
+                Default::default()
+            },
+        };
+        post_from_person(&repo_path, &post)
     })
     .await
 }
@@ -1674,23 +1849,34 @@ pub async fn cmd_inbox_withdraw(
     off_thread(move || {
         crate::repository_trust::require(std::path::Path::new(&repo_path))?;
         crate::engine::process::mark_user_action(&repo_path);
-        let message = crate::engine::agent_bus::withdraw_ask(
+        let done = crate::engine::agent_bus::withdraw_open_ask(
             &repo_path,
             crate::engine::agent_bus::MessageOrigin::Person,
             &from_agent,
             &thread_key,
             &reason,
+            Default::default(),
         )?;
+        let retracted = crate::mcp::a2a::retract_withdrawn_asks(&repo_path, &done);
+        let message = done
+            .messages
+            .into_iter()
+            .next()
+            .ok_or_else(|| CommandError::plain("the withdrawal was not stored"))?;
+        let said = |key: &str| retracted[key].as_str().map(str::to_string);
         Ok(InboxMessageReceipt {
             ok: true,
             thread_key: Some(thread_key),
             message,
+            delivery_outcome: said("delivery_outcome"),
+            note: said("note").or_else(|| said("mailbox_error")),
         })
     })
     .await
 }
 
-/// Posts a developer answer onto an open structured ask thread (`thread_key`).
+/// Posts what a person entered in the answer form of a structured ask on `thread_key`. It ends every
+/// ask that somebody else has open there.
 #[tauri::command(async)]
 pub async fn cmd_inbox_answer(
     repo_path: String,
@@ -1701,18 +1887,16 @@ pub async fn cmd_inbox_answer(
     off_thread(move || {
         crate::repository_trust::require(std::path::Path::new(&repo_path))?;
         crate::engine::process::mark_user_action(&repo_path);
-        let message = crate::engine::agent_bus::answer_ask(
-            &repo_path,
-            crate::engine::agent_bus::MessageOrigin::Person,
-            &from_agent,
-            &thread_key,
-            &body,
-        )?;
-        Ok(InboxMessageReceipt {
-            ok: true,
-            thread_key: Some(thread_key),
-            message,
-        })
+        let post = PersonsPost {
+            from_agent: &from_agent,
+            to_agent: None,
+            thread_key: Some(&thread_key),
+            kind: "reply",
+            body: &body,
+            branch: None,
+            ends: crate::engine::agent_bus::ReplyEnds::AskedByOthers,
+        };
+        reply_from_person(&repo_path, &thread_key, &post)
     })
     .await
 }
@@ -1837,11 +2021,13 @@ pub async fn cmd_agent_handoff(
                     include_uncommitted: false,
                     force_ignored: false,
                     task_id,
+                    job_id: None,
                     branch,
                     worktree_path,
                     base_commit,
                     handoff_id,
                     transfer_claims: transfer_claims.unwrap_or(false),
+                    include_change_brief: false,
                     route: super::policy::app_route(),
                 },
             )
@@ -1986,6 +2172,66 @@ mod tests {
             "{everything:?}"
         );
         assert_eq!(everything.len(), all.len());
+    }
+
+    #[test]
+    fn a_persons_reply_to_an_agent_of_another_host_says_why_it_stays_here() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(dir.path());
+        let lanes = dir.path().join(".git/gitpulse/lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        // What an imported packet leaves: the other host and the agent on it.
+        let known = serde_json::json!({ "hosts": [{
+            "host_id": "0123456789abcdef", "label": "laptop",
+            "last_seen_ms": crate::engine::agent_bus::now_epoch_ms(),
+            "peers": [{ "peer_id": "claude:bob", "provider": "claude", "callsign": "bob" }],
+        }]});
+        std::fs::write(lanes.join("remote_peers.json"), known.to_string()).unwrap();
+
+        let bob = "remote:0123456789abcdef:claude:bob";
+        let post = |to: &str, thread: &str, kind: &str| {
+            let post = PersonsPost {
+                from_agent: "developer",
+                to_agent: Some(to),
+                thread_key: Some(thread),
+                kind,
+                body: "use 8080",
+                branch: None,
+                ends: Default::default(),
+            };
+            post_from_person(repo, &post).unwrap()
+        };
+        for to in [bob, "bob@laptop"] {
+            for kind in ["reply", "note"] {
+                let receipt = post(to, "plan", kind);
+                assert_eq!(receipt.delivery_outcome.as_deref(), Some("bus_only"));
+                assert_eq!(receipt.message.to_agent.as_deref(), Some(bob));
+                let note = receipt.note.expect("the reason");
+                assert!(note.starts_with("not_an_agent:"), "{note}");
+            }
+        }
+
+        // The same is said when another agent, who waits on the thread, gets the reply first.
+        crate::engine::agent_bus::post_peer_message(
+            repo,
+            crate::engine::agent_bus::MessageOrigin::Agent,
+            "claude:waits",
+            Some("developer"),
+            Some("port"),
+            "ask",
+            "which port?",
+            None,
+            None,
+            1,
+            crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+        )
+        .unwrap();
+        let receipt = post("bob@laptop", "port", "reply");
+        assert_eq!(receipt.message.to_agent.as_deref(), Some("claude:waits"));
+        let note = receipt.note.expect("the reason");
+        let expected = format!("Not delivered to {bob} (not_an_agent:");
+        assert!(note.contains(&expected), "{note}");
     }
 
     #[test]
@@ -2908,8 +3154,8 @@ mod tests {
             res.expect("batch").outcomes.remove(0)
         };
         let out = land(true);
-        let mut child = program.take().expect("it was started");
         assert!(out.ok, "{out:?}");
+        let mut child = program.take().expect("it was started");
         assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
         let why = out.removal_error.as_deref().unwrap_or("");
         assert!(why.contains("still using this worktree"), "{out:?}");
@@ -2920,6 +3166,79 @@ mod tests {
         child.wait().unwrap();
         let out = land(false);
         assert!(out.worktree_removed && out.branch_deleted, "{out:?}");
+    }
+
+    /// The same for a merge of one worktree, whose check can run for minutes.
+    #[cfg(unix)]
+    #[test]
+    fn a_merged_worktree_that_is_in_use_by_now_is_kept() {
+        // `cat` stays until its input closes, which is after the merge.
+        let (out, kept) = merge_a_lane_where_a_program_starts("cat", &[]);
+        assert!(out.merged, "{out:?}");
+        assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
+        let why = out.removal_error.as_deref().unwrap_or("");
+        assert!(why.contains("still using this worktree"), "{out:?}");
+        assert!(kept);
+    }
+
+    /// A program that is over in a moment does not leave the merged worktree behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_merged_worktree_goes_once_a_short_program_in_it_is_over() {
+        // Outlasts the merge, but not the second that the removal waits.
+        let (out, kept) = merge_a_lane_where_a_program_starts("sleep", &["0.8"]);
+        assert!(out.merged && out.worktree_removed, "{out:?}");
+        assert!(!kept);
+    }
+
+    /// Merges a lane in which `program` starts as soon as the first step is
+    /// judged. Answers with the result and whether the lane is still there.
+    #[cfg(unix)]
+    fn merge_a_lane_where_a_program_starts(
+        program: &str,
+        args: &[&str],
+    ) -> (crate::engine::worktree::MergeTeardownResult, bool) {
+        use crate::procguard::LockedSpawn as _;
+        use crate::test_support::git_in;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let at = lanes.path().join("lane");
+        let path = at.to_str().unwrap();
+        git_in(repo, &["worktree", "add", "-q", "-b", "lane", path]);
+        git_in(&at, &["commit", "-q", "--allow-empty", "-m", "work"]);
+
+        let running = std::cell::RefCell::new(None);
+        let merged = merge_teardown_guarded(
+            &crate::workbench::WorkbenchState::default(),
+            repo.to_str().unwrap(),
+            path,
+            Some("scratch/target"),
+            false,
+            None,
+            false,
+            None,
+            &|r, argv| {
+                running.borrow_mut().get_or_insert_with(|| {
+                    std::process::Command::new(program)
+                        .args(args)
+                        .current_dir(&at)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .spawn_locked()
+                        .unwrap()
+                });
+                guard_argv(r, argv)
+            },
+        );
+        let out = merged.unwrap().output;
+        let mut child = running.take().expect("it was started");
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let kept = at.is_dir();
+        (out, kept)
     }
 
     #[test]
@@ -3220,6 +3539,7 @@ mod tests {
             "undo-post-land-restack",
             "acknowledge-post-land-restack",
             "set-post-land-restack",
+            "set-auto-resolve-conflicts",
             // Undoing a whole operation takes every branch back, a restack included.
             "list-op-snapshots",
             "undo-op-snapshot",
@@ -3647,6 +3967,8 @@ mod tests {
             task_id: String::new(),
             detail: String::new(),
             detail_code: String::new(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         }
     }
 }

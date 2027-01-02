@@ -35,6 +35,8 @@ const MAX_SPEND_NANO_USD: u64 = 500_000_000;
 const LOOPBACK: &str = "loopback";
 const MAX_FINDINGS: usize = 100;
 const MAX_FILES_LISTED: usize = 200;
+/// Reasons a review was weakened that are listed.
+const MAX_DEGRADED: usize = 10;
 
 /// The model a review goes to, or a Manvi thread runs on, as the person was shown
 /// it.
@@ -68,6 +70,9 @@ pub struct ManviReviewFinding {
     /// A file the pull request changes, or empty when Manvi named none.
     pub path: String,
     pub line: Option<u32>,
+    /// `line` counts lines of the file as it is at the commit shown here, and
+    /// Manvi could confirm it there.
+    pub line_at_head: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -129,8 +134,24 @@ pub(crate) fn review_pull_request(
     review(&repo, &remote, &detail, &selection, confirmed, |params| {
         workbench
             .call_pr_review(selection.clone(), params)
-            .map_err(|error| error.message.into())
+            .map_err(|error| call_failure(&error, confirmed))
     })
+}
+
+/// What a person is told when Manvi's op failed. Giving up on the answer does
+/// not stop Manvi, so a model that is paid for may still be used.
+fn call_failure(
+    error: &crate::workbench::WorkbenchError,
+    target: &ManviReviewTarget,
+) -> CommandError {
+    if error.code != "timeout" {
+        return error.message.clone().into();
+    }
+    if target.provider == LOOPBACK {
+        "Manvi did not finish in time.".into()
+    } else {
+        "Manvi did not finish in time. The review may still have used credits.".into()
+    }
 }
 
 /// A policy can lock the setting to "off" only.
@@ -276,10 +297,24 @@ fn read_answer(
         Value::Null if record.is_object() => &[],
         _ => return Err("Couldn't read Manvi's answer.".into()),
     };
+    let reviewed_here = answer["reviewed_head_sha"].as_str() == Some(detail.head_oid.as_str());
+    // The IDs of the findings Manvi couldn't place. They stay in the record,
+    // and a line given with one is only the reviewer's guess.
+    let unplaced: HashSet<&str> = rows(&answer["unanchored_findings"])
+        .filter_map(finding_id)
+        .collect();
     let mut warnings = Vec::new();
     let mut findings: Vec<ManviReviewFinding> = raw
         .iter()
-        .map(|item| read_finding(item, changed))
+        .map(|item| {
+            let guessed = finding_id(&item["id"]).is_some_and(|id| unplaced.contains(id));
+            read_finding(
+                item,
+                changed,
+                &answer["comments"],
+                reviewed_here && !guessed,
+            )
+        })
         .filter(|finding| !finding.summary.is_empty())
         .collect();
     if findings.len() < raw.len() {
@@ -302,10 +337,37 @@ fn read_answer(
     if unfinished > 0 {
         warnings.push(format!("{unfinished} of Manvi's reviewers did not finish."));
     }
+    warnings.extend(degraded_warnings(&answer["degraded"]));
+    match answer["findings_over_cap"].as_u64().unwrap_or(0) {
+        0 => {}
+        1 => warnings.push("1 finding was over Manvi's own limit and may not be shown.".into()),
+        n => warnings.push(format!(
+            "{n} findings were over Manvi's own limit and may not be shown."
+        )),
+    }
+    match answer["reviewers_at_cap"].as_u64().unwrap_or(0) {
+        0 => {}
+        1 => warnings.push("1 reviewer reached Manvi's limit and may have missed problems.".into()),
+        n => warnings.push(format!(
+            "{n} reviewers reached Manvi's limit and may have missed problems."
+        )),
+    }
+    // One in the record is shown, or was counted above as unreadable or cut.
+    let recorded: HashSet<&str> = raw
+        .iter()
+        .filter_map(|item| finding_id(&item["id"]))
+        .collect();
+    match unplaced.difference(&recorded).count() {
+        0 => {}
+        1 => warnings.push("1 finding that Manvi couldn't place on a line is not shown.".into()),
+        n => warnings.push(format!(
+            "{n} findings that Manvi couldn't place on a line are not shown."
+        )),
+    }
 
     let recommendation = line(answer["verdict"].get("recommendation"), 40);
     let redacted = matches!(answer["redaction"].as_str(), Some("dcredact" | "builtin"));
-    let withheld = if answer["reviewed_head_sha"].as_str() != Some(detail.head_oid.as_str()) {
+    let withheld = if !reviewed_here {
         Some("Manvi reviewed another commit than the one shown here.")
     } else if target.provider != LOOPBACK && !redacted {
         Some("Manvi did not say that it removes secrets before it sends a change.")
@@ -360,13 +422,72 @@ fn rows(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
-fn read_finding(item: &Value, changed: &HashSet<&str>) -> ManviReviewFinding {
+/// Whether Manvi's comment on this line is on the old side of the diff, whose
+/// lines are numbered as before the change.
+fn on_old_side(comments: &Value, path: &str, line: u32) -> bool {
+    rows(comments).any(|comment| {
+        comment["path"] == path
+            && comment["line"] == line
+            && comment["side"]
+                .as_str()
+                .is_some_and(|side| side.eq_ignore_ascii_case("left"))
+    })
+}
+
+/// What Manvi says made this review weaker, one sentence for each reason.
+fn degraded_warnings(degraded: &Value) -> Vec<String> {
+    let mut codes = HashSet::new();
+    let mut warnings: Vec<String> = rows(degraded)
+        .filter_map(|entry| {
+            let code = line(entry.get("code"), 60);
+            // Several reviewers can report the same one.
+            if !codes.insert(code.clone()) {
+                return None;
+            }
+            let what = match code.as_str() {
+                "response_format_dropped" => {
+                    "Manvi dropped the answer format it asks its model for, so findings may be missing or incomplete.".to_string()
+                }
+                "learnings_unreadable" => {
+                    "Manvi couldn't read its notes from earlier reviews, so this one was made without them.".to_string()
+                }
+                "" => "Manvi reports that this review was weakened, without saying how.".to_string(),
+                other => format!("Manvi reports that this review was weakened: {other}."),
+            };
+            let detail = line(entry.get("detail"), 200);
+            Some(if detail.is_empty() {
+                what
+            } else {
+                format!("{what} ({detail})")
+            })
+        })
+        .collect();
+    let more = warnings.len().saturating_sub(MAX_DEGRADED);
+    if more > 0 {
+        warnings.truncate(MAX_DEGRADED);
+        warnings.push(format!("Manvi gave {more} more warnings like these."));
+    }
+    warnings
+}
+
+/// The ID Manvi gives a finding, such as `f-1`.
+fn finding_id(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|id| !id.is_empty())
+}
+
+fn read_finding(
+    item: &Value,
+    changed: &HashSet<&str>,
+    comments: &Value,
+    line_confirmed: bool,
+) -> ManviReviewFinding {
     let location = item["location"].as_str().unwrap_or("").trim();
     // `src/a.rs:12` or `src/a.rs:12-14`; a path the change does not hold is
     // not a place in it.
     let (path, at) = match location.rsplit_once(':') {
         Some((path, at)) if changed.contains(path) => {
-            (path, at.split('-').next().and_then(|n| n.parse().ok()))
+            let first = at.split('-').next().and_then(|n| n.parse().ok());
+            (path, first.filter(|n: &u32| *n > 0))
         }
         _ if changed.contains(location) => (location, None),
         _ => ("", None),
@@ -378,7 +499,8 @@ fn read_finding(item: &Value, changed: &HashSet<&str>) -> ManviReviewFinding {
         quote: block(item.get("quote"), 1_000),
         persona: line(item.get("persona"), 60),
         path: path.to_string(),
-        line: at.filter(|n| *n > 0),
+        line: at,
+        line_at_head: line_confirmed && at.is_some_and(|line| !on_old_side(comments, path, line)),
     }
 }
 
@@ -458,8 +580,8 @@ mod tests {
             "verdict": { "recommendation": "changes_required", "decided_by": null },
             "review_record": {
                 "findings": [
-                    {"id": "1", "severity": "low", "summary": "Elsewhere", "location": "other.rs:3", "resolution": "open"},
-                    {"id": "2", "severity": "high", "summary": "Bad\u{202e} call", "note": "why", "quote": "x()", "location": "src.rs:1", "persona": "security", "resolution": "open"}
+                    {"id": "f-1", "severity": "low", "summary": "Elsewhere", "location": "other.rs:3", "resolution": "open"},
+                    {"id": "f-2", "severity": "high", "summary": "Bad\u{202e} call", "note": "why", "quote": "x()", "location": "src.rs:1", "persona": "security", "resolution": "open"}
                 ],
                 "reviewers": [{"id": "a", "model": "m", "persona": "p", "status": "failed", "error": "timed out"}]
             },
@@ -524,6 +646,155 @@ mod tests {
         );
         assert_eq!(sent["budget_envelope"]["max_spend_nano_usd"], 500_000_000);
         assert_eq!(sent["head_sha"], pull.detail.head_oid);
+    }
+
+    #[test]
+    fn a_weakened_review_says_so_in_plain_sentences() {
+        let pull = pull("last", "changed");
+        let warnings = |extra: Value| {
+            let mut reply = answer(&pull, "anthropic_api");
+            reply["review_record"]["reviewers"] = json!(null);
+            for (key, value) in extra.as_object().unwrap() {
+                reply[key] = value.clone();
+            }
+            run(&pull, &claude(), reply).0.expect("review").warnings
+        };
+        assert_eq!(
+            warnings(json!({
+                "degraded": [
+                    {"code": "response_format_dropped", "reviewer_id": "a"},
+                    {"code": "response_format_dropped", "reviewer_id": "b"},
+                    {"code": "learnings_unreadable", "detail": "bad\u{202e} file\n"},
+                    {"code": "new\u{202e}_code"},
+                    {"code": 7},
+                ],
+                "findings_over_cap": 3,
+                "reviewers_at_cap": 1,
+                "unanchored_findings": ["f-2", "f-9", " "],
+            })),
+            [
+                "Manvi dropped the answer format it asks its model for, so findings may be missing or incomplete.",
+                "Manvi couldn't read its notes from earlier reviews, so this one was made without them. (bad file)",
+                "Manvi reports that this review was weakened: new_code.",
+                "Manvi reports that this review was weakened, without saying how.",
+                "3 findings were over Manvi's own limit and may not be shown.",
+                "1 reviewer reached Manvi's limit and may have missed problems.",
+                "1 finding that Manvi couldn't place on a line is not shown.",
+            ]
+        );
+        for nothing in [
+            json!({}),
+            json!({"degraded": null, "findings_over_cap": 0, "reviewers_at_cap": -1, "unanchored_findings": null}),
+            json!({"unanchored_findings": ["f-1", "f-2"]}),
+            json!({"unanchored_findings": "f-9"}),
+            json!({"unanchored_findings": [7, null, {"id": "f-9"}]}),
+        ] {
+            assert_eq!(warnings(nothing), Vec::<String>::new());
+        }
+        // An ID given twice is one finding.
+        assert_eq!(
+            warnings(json!({"unanchored_findings": ["f-9", "f-9"]})),
+            ["1 finding that Manvi couldn't place on a line is not shown."]
+        );
+
+        let many: Vec<Value> = (0..50)
+            .map(|n| json!({"code": format!("{n}{}", "x".repeat(5_000)), "detail": "y".repeat(5_000)}))
+            .collect();
+        let bounded = warnings(json!({ "degraded": many }));
+        assert_eq!(bounded.len(), MAX_DEGRADED + 1);
+        assert_eq!(
+            bounded[MAX_DEGRADED],
+            "Manvi gave 40 more warnings like these."
+        );
+        assert!(bounded.iter().all(|text| text.chars().count() < 400));
+    }
+
+    /// Manvi keeps a finding it couldn't place in the record, with the line the
+    /// reviewer gave, and lists its ID in `unanchored_findings`.
+    #[test]
+    fn an_unplaced_finding_is_shown_without_a_line_to_follow() {
+        let pull = pull("last", "changed");
+        let mut reply = answer(&pull, "anthropic_api");
+        reply["review_record"] = json!({"findings": [
+            {"id": "f-1", "severity": "high", "summary": "Guessed", "location": "src.rs:1"},
+            {"id": "f-2", "severity": "low", "summary": "Placed", "location": "src.rs:1"},
+        ]});
+        reply["unanchored_findings"] = json!(["f-1"]);
+        let review = run(&pull, &claude(), reply).0.expect("review");
+        assert_eq!(review.warnings, Vec::<String>::new());
+        let shown: Vec<_> = review
+            .findings
+            .iter()
+            .map(|finding| (finding.summary.as_str(), finding.line, finding.line_at_head))
+            .collect();
+        assert_eq!(
+            shown,
+            [("Guessed", Some(1), false), ("Placed", Some(1), true)]
+        );
+    }
+
+    #[test]
+    fn an_unplaced_finding_that_was_unreadable_or_cut_is_counted_once() {
+        let pull = pull("last", "changed");
+        let warnings = |findings: Vec<Value>| {
+            let mut reply = answer(&pull, "anthropic_api");
+            reply["unanchored_findings"] = findings.iter().map(|f| f["id"].clone()).collect();
+            reply["review_record"] = json!({ "findings": findings });
+            run(&pull, &claude(), reply).0.expect("review").warnings
+        };
+        assert_eq!(
+            warnings(vec![
+                json!({"id": "f-1", "severity": "low", "summary": "Fine"}),
+                json!({"id": "f-2", "severity": "low", "summary": " "}),
+            ]),
+            ["1 findings couldn't be read and are not shown."]
+        );
+        let many = (1..=MAX_FINDINGS + 1)
+            .map(|n| json!({"id": format!("f-{n}"), "severity": "low", "summary": "Same"}))
+            .collect();
+        assert_eq!(
+            warnings(many),
+            ["Manvi reported 101 findings; the 100 most severe are shown."]
+        );
+    }
+
+    #[test]
+    fn a_line_is_at_the_head_only_when_it_is_of_the_commit_shown() {
+        let pull = pull("last", "changed");
+        let bad_call = |reply| run(&pull, &claude(), reply).0.expect("review").findings[0].clone();
+        let reply = answer(&pull, "anthropic_api");
+        assert!(bad_call(reply.clone()).line_at_head);
+
+        let mut other = reply.clone();
+        other["reviewed_head_sha"] = json!("b".repeat(40));
+        assert!(!bad_call(other).line_at_head);
+
+        // A line that was removed is numbered in the old file.
+        for (side, at_head) in [("LEFT", false), ("RIGHT", true)] {
+            let mut sided = reply.clone();
+            sided["comments"] = json!([{"path": "src.rs", "line": 1, "side": side}]);
+            assert_eq!(bad_call(sided).line_at_head, at_head, "{side}");
+        }
+    }
+
+    #[test]
+    fn a_review_that_timed_out_says_it_may_have_used_credits() {
+        let error = |code: &str| crate::workbench::WorkbenchError {
+            code: code.into(),
+            message: "work.review.pr did not answer within 900s".into(),
+        };
+        let told = |code: &str, selection: &ModelSelection| {
+            call_failure(&error(code), &ManviReviewTarget::of(selection))
+                .message()
+                .to_string()
+        };
+        assert_eq!(
+            told("timeout", &claude()),
+            "Manvi did not finish in time. The review may still have used credits."
+        );
+        // A model on this computer costs none.
+        assert_eq!(told("timeout", &local()), "Manvi did not finish in time.");
+        assert_eq!(told("unavailable", &claude()), error("x").message);
     }
 
     #[test]

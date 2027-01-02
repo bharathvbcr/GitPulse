@@ -420,6 +420,18 @@ impl ConflictResolver {
         }
     }
 
+    /// Whether `doc` holds the same lines as `merged` on both sides, however the
+    /// two cut their conflicts. False once somebody has edited the file.
+    pub(crate) fn same_sides(doc: &ConflictDocument, merged: &ConflictDocument) -> bool {
+        doc.diagnostics.is_empty()
+            && merged.diagnostics.is_empty()
+            && [false, true].into_iter().all(|theirs| {
+                let (file, git) = (SideView::of(doc, theirs), SideView::of(merged, theirs));
+                file.lines.len() == git.lines.len()
+                    && file.lines.iter().zip(&git.lines).all(|(a, b)| a.0 == b.0)
+            })
+    }
+
     /// Fills `stage_base` from `merged`, Git's own merge of the same three
     /// versions with the ancestor written out.
     ///

@@ -67,6 +67,32 @@ pub struct RemoteList {
     pub truncated: bool,
 }
 
+/// Where a push of one branch goes: what a person is shown before they agree to
+/// it, and what the push is then held to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushDestination {
+    /// The configured remote's name.
+    pub remote: String,
+    /// The URL git pushes to for that remote, in display form; joined with
+    /// `, ` when it pushes to more than one.
+    pub url: String,
+}
+
+/// The [`PushDestination`] of the configured remote `name`. git answers, so a
+/// `pushurl` and a `pushInsteadOf` rewrite are both in it.
+pub(crate) fn push_destination(repo: &Path, name: &str) -> Result<PushDestination, CommandError> {
+    require_configured(repo, name)?;
+    let raw = git_text(repo, &["remote", "get-url", "--push", "--all", "--", name])?;
+    let urls: Vec<String> = raw
+        .lines()
+        .map(|url| url_for_display(url).display)
+        .collect();
+    Ok(PushDestination {
+        remote: name.to_string(),
+        url: urls.join(", "),
+    })
+}
+
 /// Parses `git config --get-regexp -z` output.
 ///
 /// Each record is `key\nvalue` terminated by NUL — the newline separates the

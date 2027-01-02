@@ -126,9 +126,15 @@ describe("what a launch says while the pane is blank", () => {
     expect(logged).toEqual([5, 0]);
   });
 
+  // A session taken over after a reload starts a new watch, and it may have
+  // printed for hours before its screen was cleared.
+  it("says nothing about what the session showed before", () => {
+    expect(startNoticeText("blank", "Shell")).not.toMatch(/\b(shown|yet|never)\b/);
+  });
+
   it("names the program in both notices", () => {
     expect(startNoticeText("settings", "Claude")).toBe("Reading your agent settings before starting Claude…");
-    expect(startNoticeText("blank", "Shell")).toBe("Shell is running but has shown nothing yet.");
+    expect(startNoticeText("blank", "Shell")).toBe("Shell is running, but its screen is empty.");
   });
 });
 
@@ -154,6 +160,6 @@ describe("the terminal view", () => {
   it("says so in a pane whose session is not connected, and asks about it as such", () => {
     // `includes`, so a failure does not print the whole component.
     expect(panel.includes('data-testid="terminal-not-connected"')).toBe(true);
-    expect(panel.includes("?? CONTEXT_NOT_CONNECTED, tabLabel(tab), agent)")).toBe(true);
+    expect(panel.includes("?? CONTEXT_NOT_CONNECTED, tabLabel(tab), agent, ending)")).toBe(true);
   });
 });

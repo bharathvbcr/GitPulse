@@ -194,7 +194,7 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
         title: "Upgrade on macOS (app is translocated)",
         steps: asset
           ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, then drag Waylode.app into /Applications and launch it from there.`
-          : "Download the universal .dmg from GitHub Releases, verify its SHA-256 checksum, then drag Waylode.app into /Applications.",
+          : "Download the .dmg from GitHub Releases, verify its SHA-256 checksum, then drag Waylode.app into /Applications.",
         warning:
           "Waylode is currently running from a quarantined temporary path (App Translocation). Moving it into /Applications before upgrading prevents macOS from resetting permissions and login items.",
       };
@@ -203,7 +203,7 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
         title: "Upgrade macOS app bundle",
         steps: asset
           ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, quit Waylode, and replace /Applications/Waylode.app.`
-          : "Download the universal .dmg from GitHub Releases, quit Waylode, and replace /Applications/Waylode.app.",
+          : "Download the .dmg from GitHub Releases, quit Waylode, and replace /Applications/Waylode.app.",
         warning:
           "Unsigned / ad-hoc builds may require re-approving Gatekeeper or refreshing login LaunchAgents (`launchctl bootout` / re-toggling Launch at login in Settings) after replacing the bundle.",
       };

@@ -226,8 +226,10 @@ fn read_input_within(
 /// an unknown event is an error whatever the payload, and a state or a
 /// resolution outside a GitPulse terminal is refused by the socket. Those
 /// read nothing (an empty input), and the host, finding the pipe closed,
-/// stops writing. What `notify` does read, it reads once, bounded, and keeps
-/// only the fields it uses ([`notify_input::read_notify_input`]).
+/// stops writing. The end of a session is read wherever it runs: the bus
+/// records that its agent is gone, and why. What `notify` does read, it reads
+/// once, bounded, and keeps only the fields it uses
+/// ([`notify_input::read_notify_input`]).
 ///
 /// Every other subcommand judges the call from the whole payload and reads it
 /// whole, within [`MAX_INPUT_BYTES`].
@@ -270,7 +272,11 @@ pub fn read_for(
 fn notify_wants_input(argument: Option<&str>) -> bool {
     match argument.and_then(crate::alerts::bridge::event) {
         None => false,
-        Some(event) => event.role == crate::alerts::bridge::Role::Banner || session_env().is_some(),
+        Some(event) => {
+            event.role == crate::alerts::bridge::Role::Banner
+                || event.name == "session_ended"
+                || session_env().is_some()
+        }
     }
 }
 
@@ -352,6 +358,9 @@ pub struct HookInput {
     pub command: String,
     /// SessionStart's `source`: startup, resume, clear, compact or fork.
     pub source: String,
+    /// SessionEnd's `reason`: clear, resume, logout, prompt_input_exit, other. As sent: the peer
+    /// record keeps it only when it is a short word.
+    pub end_reason: String,
     /// Cursor native payloads carry a non-null `cursor_version`. Claude
     /// and Codex do not. The stdout schema splits on this, not on event-name
     /// casing: camelCase `sessionStart` is not a host signal.
@@ -547,6 +556,7 @@ impl HookInput {
             incoming: incoming_edit(value),
             command,
             source: string_at(Some(value), "source"),
+            end_reason: string_at(Some(value), "reason"),
             is_cursor,
             is_agy: host == HostKind::Antigravity,
             artifact_dir: string_at(Some(value), "artifactDirectoryPath"),
@@ -3980,6 +3990,8 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
                         task_id: String::new(),
                         detail: String::new(),
                         detail_code: String::new(),
+                        ticket_id: String::new(),
+                        key_id: String::new(),
                     },
                 };
             }
@@ -4673,15 +4685,20 @@ fn gate_wait(command: &str, waited: Result<ScopedVerdict, BudgetMiss>) -> Option
 const CHECK_NOT_RUN: &str = "check_not_run";
 
 // ref_guard:begin
-/// Bash git ref-mutation guard (`refs/gitpulse/*`, `refs/waylode/retired/*`, DWIM decoy prefixes, and
-/// `> 1024`-byte ref targets), aligned with `git-ai` spec §6.
+/// Bash git ref-mutation guard (`refs/gitpulse/*`, `refs/waylode/retired/*`,
+/// `refs/waylode/handoffs/*`, DWIM decoy prefixes, and `> 1024`-byte ref targets), aligned with
+/// `git-ai` spec §6.
 ///
 /// Pure string inspection: never runs `git` or writes any ref.
 mod ref_guard {
     const MAX_REF_NAME_BYTES: usize = 1024;
-    /// What only Waylode writes: its undo log, and the saved work of lanes that lost a race,
-    /// which nothing else holds.
-    const RESERVED_REFS: &[&str] = &["refs/gitpulse", "refs/waylode/retired"];
+    /// What only Waylode writes: its undo log, the saved work of lanes that lost a race, and the
+    /// uncommitted work shared with a handoff. Nothing else holds the last two.
+    const RESERVED_REFS: &[&str] = &[
+        "refs/gitpulse",
+        "refs/waylode/retired",
+        "refs/waylode/handoffs",
+    ];
     const DWIM_DECOY_PREFIXES: &[&str] = &[
         "refs/refs/",
         "refs/tags/refs/",
@@ -4732,9 +4749,16 @@ mod ref_guard {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         });
         if let Some(name) = reserved {
+            // A handoff's snapshot fetched from another clone has a place of its own, so the way
+            // out is named rather than left to a second guess.
+            let instead = if *name == "refs/waylode/handoffs" {
+                " To keep a snapshot from another clone, fetch it to `refs/waylode/imported/<name>`."
+            } else {
+                ""
+            };
             return Some(format!(
                 "GitPulse blocked git ref mutation targeting reserved namespace `{full}`: \
-                 `{name}/*` is managed exclusively by GitPulse."
+                 `{name}/*` is managed exclusively by GitPulse.{instead}"
             ));
         }
         if !is_delete {
@@ -6486,16 +6510,51 @@ pub(crate) fn compaction_state_capsule(
 
     let trusted = crate::repository_trust::require(root).is_ok();
     let session_norm = crate::agent_mailbox::session_key(&input.session_id).ok();
+    let provider = peer_provider_and_surface(input).0;
+    let peers: Vec<crate::engine::agent_bus::PeerRecord> = if trusted {
+        crate::engine::agent_bus::list_reconciled_peers(&here)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.record)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let names = crate::engine::agent_bus::names_of_agent(&peers, provider, &input.session_id);
+    let is_own = |peer: &crate::engine::agent_bus::PeerRecord, sid: &str| {
+        names.iter().any(|name| {
+            crate::engine::agent_bus::may_be_same_session(
+                &peer.provider,
+                peer.provider_session_id.as_deref(),
+                name,
+                sid,
+            )
+        })
+    };
+    // Whether what `agent_id` claimed in session `held` was claimed in this one. Another provider's
+    // agent can have the same id, where it is no UUID, and its claims name the peer it is.
+    let is_this_session = |held: Option<&str>, agent_id: Option<&str>| {
+        let Some(sid) = session_norm.as_deref() else {
+            return false;
+        };
+        let has_it = |session: Option<&str>| session.is_some_and(|s| s.eq_ignore_ascii_case(sid));
+        let is_anothers = agent_id.is_some_and(|id| {
+            let by_id = peers.iter().find(|p| p.peer_id == id);
+            by_id
+                .or_else(|| peers.iter().find(|p| p.former_ids.iter().any(|f| f == id)))
+                .is_some_and(|p| has_it(p.provider_session_id.as_deref()) && !is_own(p, sid))
+        });
+        has_it(held) && !is_anothers
+    };
 
     // Claimed files for this session/worktree (from snapshot claims + live lanes).
     let mut claimed: Vec<String> = Vec::new();
     for claim in &snapshot.collisions.file_claims {
-        let same_session = session_norm.as_deref().is_some_and(|sid| {
-            claim
-                .session_id
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(sid))
-        });
+        let holder = claim.run_id.as_deref();
+        let same_session = is_this_session(
+            claim.session_id.as_deref(),
+            holder.map(|id| id.strip_prefix("lane:").unwrap_or(id)),
+        );
         let same_wt = !claim.worktree.is_empty() && same_path(&claim.worktree, &here);
         if (same_session || same_wt) && !claimed.contains(&claim.path) {
             claimed.push(claim.path.clone());
@@ -6503,17 +6562,17 @@ pub(crate) fn compaction_state_capsule(
     }
     let mut lane_aliases: Vec<String> = Vec::new();
     if let Some(ref sid) = session_norm {
-        lane_aliases.push(sid.clone());
-        lane_aliases.push(format!("{}:{sid}", peer_provider_and_surface(input).0));
+        // Another provider's agent can have an id that is no UUID as well.
+        if crate::workbench::terminal_command::is_canonical_uuid(sid) {
+            lane_aliases.push(sid.clone());
+        }
+        lane_aliases.push(format!("{provider}:{sid}"));
     }
     if trusted {
         if let Ok(lanes) = crate::engine::agent_bus::list_live_lanes(&here) {
             for lane in lanes {
-                let matches_session = session_norm.as_deref().is_some_and(|sid| {
-                    lane.session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(sid))
-                });
+                let matches_session =
+                    is_this_session(lane.session_id.as_deref(), Some(&lane.agent_id));
                 let matches_wt = lane
                     .worktree_path
                     .as_deref()
@@ -6530,17 +6589,11 @@ pub(crate) fn compaction_state_capsule(
                 }
             }
         }
-        if let Ok(peers) = crate::engine::agent_bus::list_reconciled_peers(&here) {
-            for peer in peers {
-                let matches = session_norm.as_deref().is_some_and(|sid| {
-                    peer.record
-                        .provider_session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(sid))
-                }) || same_path(&peer.record.worktree_path, &here);
-                if matches && !lane_aliases.contains(&peer.record.peer_id) {
-                    lane_aliases.push(peer.record.peer_id);
-                }
+        for peer in &peers {
+            let matches = session_norm.as_deref().is_some_and(|sid| is_own(peer, sid))
+                || same_path(&peer.worktree_path, &here);
+            if matches && !lane_aliases.contains(&peer.peer_id) {
+                lane_aliases.push(peer.peer_id.clone());
             }
         }
     }
@@ -6646,9 +6699,17 @@ pub(crate) fn compaction_state_capsule(
     }
     if trusted && session_norm.is_some() {
         if let Ok(mb) = crate::agent_mailbox::Mailbox::at_default() {
-            if let Ok(pending) = mb.peek_pending(&input.session_id, 4, std::time::SystemTime::now())
-            {
-                for env in pending {
+            // All of them, since the oldest may be for another provider's agent.
+            if let Ok(pending) = mb.peek_pending(
+                &input.session_id,
+                crate::agent_mailbox::MAX_PENDING,
+                std::time::SystemTime::now(),
+            ) {
+                for env in pending
+                    .into_iter()
+                    .filter(|e| e.provenance.is_for_any(&names))
+                    .take(4)
+                {
                     let preview: String = env
                         .claim
                         .text
@@ -6750,7 +6811,7 @@ fn run_session_brief_with(
     if let Some(trusted_root) = resolve_active_trusted_root(input)
         .or_else(|| (crate::repository_trust::require(&root).is_ok()).then(|| root.clone()))
     {
-        let _ = upsert_hook_peers_fanout(&trusted_root, input, "idle");
+        let _ = upsert_hook_peers_fanout(&trusted_root, input, started_state(input));
     }
     let load_line = load_gate::brief_line_live();
     #[cfg(unix)]
@@ -7503,23 +7564,42 @@ fn upsert_hook_peer_on(
     // Manvi name their sessions with non-UUID ids. `session_key` lowercases.
     let provider_sid = crate::agent_mailbox::session_key(&input.session_id).ok();
     let term_sid = session_env();
-    let existing_peer_id = read_hook_peers(root).and_then(|peers| {
-        peers
-            .into_iter()
-            .find(|p| {
-                !p.peer_id.trim().is_empty()
-                    && ((provider_sid.is_some()
-                        && p.provider_session_id.as_deref().is_some_and(|s| {
-                            Some(&s.to_ascii_lowercase()) == provider_sid.as_ref()
-                        }))
-                        || (term_sid.is_some()
-                            && provider_sid.is_none()
-                            && p.terminal_session_id == term_sid
-                            && crate::engine::agent_bus::canonical_provider(&p.provider)
-                                == provider))
-            })
-            .map(|p| p.peer_id)
+    let peers = read_hook_peers(root).unwrap_or_default();
+    let known = || peers.iter().filter(|p| !p.peer_id.trim().is_empty());
+    let existing = known().find(|p| {
+        provider_sid.as_deref().is_some_and(|sid| {
+            crate::engine::agent_bus::is_same_session(
+                &p.provider,
+                p.provider_session_id.as_deref(),
+                provider,
+                sid,
+            )
+        }) || (term_sid.is_some()
+            && provider_sid.is_none()
+            && p.terminal_session_id == term_sid
+            && crate::engine::agent_bus::canonical_provider(&p.provider) == provider)
     });
+    // A host this hook cannot tell is called "claude", but Claude Code's session ids are UUIDs.
+    // So the one record that has another kind of id knows better who runs it.
+    let better_known = provider_sid
+        .as_deref()
+        .filter(|sid| {
+            existing.is_none()
+                && provider == "claude"
+                && !crate::workbench::terminal_command::is_canonical_uuid(sid)
+        })
+        .and_then(|sid| {
+            let mut holders = known().filter(|p| {
+                !p.provider.trim().is_empty()
+                    && p.provider_session_id
+                        .as_deref()
+                        .is_some_and(|held| held.eq_ignore_ascii_case(sid))
+            });
+            let one = holders.next()?;
+            holders.next().is_none().then_some(one)
+        });
+    let provider = better_known.map_or(provider, |p| p.provider.as_str());
+    let existing_peer_id = existing.or(better_known).map(|p| p.peer_id.clone());
     let artifact_dir =
         (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.trim().to_string());
     let record = crate::engine::agent_bus::upsert_peer_with_meta(
@@ -7544,14 +7624,26 @@ fn upsert_hook_peer_on(
                 proc_identity,
                 transcript_path: (!input.transcript_path.is_empty())
                     .then(|| input.transcript_path.clone()),
+                ..Default::default()
             },
             workspace_paths: (!workspace_paths.is_empty()).then(|| workspace_paths.to_vec()),
             artifact_dir,
+            end_reason: Some(input.end_reason.clone()),
             ..Default::default()
         },
     )
     .ok()?;
     Some(record.peer_id)
+}
+
+/// What the agent of a session that just started is doing: it waits for its prompt, also after
+/// `/clear` and `--resume`. One that was compacted can be in the middle of a turn.
+fn started_state(input: &HookInput) -> &'static str {
+    if input.source == "compact" {
+        "working"
+    } else {
+        "idle"
+    }
 }
 
 fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
@@ -7667,18 +7759,32 @@ fn advance_turn_boundary(mailbox: &crate::agent_mailbox::Mailbox, input: &HookIn
 /// hop limit included (only a `Stop` waiter pauses at the limit, see
 /// [`deliver::wake_filter`]; this hook runs while the agent is already working).
 /// The one filter both for choosing what to prepare and for gating the claim.
-fn peer_inbox_accepts(_: &crate::agent_mailbox::EnvelopeProvenance) -> bool {
-    true
+fn peer_inbox_filter(names: Vec<String>) -> PeerInboxFilter {
+    Box::new(move |provenance| provenance.is_for_any(&names))
 }
+
+/// The names that mail for the agent running this hook may be addressed to. Read before the mailbox
+/// is locked: whoever writes the bus may be waiting for that lock.
+fn names_of_reader(input: &HookInput, root: Option<&Path>) -> Vec<String> {
+    use crate::engine::agent_bus::{list_stored_peers, names_of_agent};
+    let peers = root
+        .filter(|_| !crate::workbench::terminal_command::is_canonical_uuid(&input.session_id))
+        .and_then(|root| list_stored_peers(&root.to_string_lossy()).ok())
+        .unwrap_or_default();
+    names_of_agent(
+        &peers,
+        peer_provider_and_surface(input).0,
+        &input.session_id,
+    )
+}
+
+type PeerInboxFilter = Box<dyn Fn(&crate::agent_mailbox::EnvelopeProvenance) -> bool + Send>;
 
 /// Messages read and rendered but not yet taken off the mailbox, and what
 /// [`peer_inbox_commit`] needs to take and acknowledge them.
 struct PeerInboxReady {
     mailbox: crate::agent_mailbox::Mailbox,
-    delivery: crate::agent_mailbox::PendingDelivery<
-        String,
-        fn(&crate::agent_mailbox::EnvelopeProvenance) -> bool,
-    >,
+    delivery: crate::agent_mailbox::PendingDelivery<String, PeerInboxFilter>,
     root: PathBuf,
     reader_id: String,
 }
@@ -7787,7 +7893,12 @@ fn peer_inbox_prepare(
         return (None, false);
     };
 
-    let reader_id = upsert_hook_peers_fanout(&root, input, "working");
+    let state = if input.hook_event_name == SESSION_START {
+        started_state(input)
+    } else {
+        "working"
+    };
+    let reader_id = upsert_hook_peers_fanout(&root, input, state);
     // A sender that talks only through hooks learns that its message expired unread here: the
     // notice is posted and left in its mailbox, ahead of the "anything waiting?" check below.
     crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
@@ -7801,14 +7912,14 @@ fn peer_inbox_prepare(
         return (None, fresh_user_turn);
     }
 
-    let fallback_reader = format!("{}:{sid_key}", peer_provider_and_surface(input).0);
-    let reader_id = reader_id.unwrap_or(fallback_reader);
+    let provider = peer_provider_and_surface(input).0;
+    let reader_id = reader_id.unwrap_or_else(|| format!("{provider}:{sid_key}"));
     let announced = std::cell::Cell::new(false);
     let prepared = mailbox.prepare_delivery(
         &sid_key,
         8,
         std::time::SystemTime::now(),
-        peer_inbox_accepts as fn(&crate::agent_mailbox::EnvelopeProvenance) -> bool,
+        peer_inbox_filter(names_of_reader(input, Some(&root))),
         |envelope| {
             if !announced.replace(true) {
                 checkpoint();
@@ -8000,12 +8111,11 @@ pub(crate) fn claim_stop_continuation(
     if mailbox.continuation_count(&sid_key)? >= crate::agent_mailbox::MAX_CONTINUATIONS {
         return Ok(None);
     }
-    let claimed = mailbox.try_claim_batch_filtered(
-        &sid_key,
-        8,
-        std::time::SystemTime::now(),
-        deliver::wake_filter,
-    )?;
+    let names = names_of_reader(input, root);
+    let claimed =
+        mailbox.try_claim_batch_filtered(&sid_key, 8, std::time::SystemTime::now(), |prov| {
+            deliver::wake_filter(prov) && prov.is_for_any(&names)
+        })?;
     if claimed.is_empty() {
         return Ok(None);
     }
@@ -8992,6 +9102,8 @@ mod tests {
             task_id: String::new(),
             detail: String::new(),
             detail_code: String::new(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         }
     }
 
@@ -9110,6 +9222,7 @@ mod tests {
             deadline_expired: false,
             duration_ms: 12,
             stages_ms: Default::default(),
+            observation: None,
         }
     }
 
@@ -16646,7 +16759,10 @@ done
                             hop: 1,
                             max_hops: 6,
                             truncated_in_bus: false,
+                            withdrawal: false,
+                            labels: Default::default(),
                             repo_root: repo.to_string_lossy().into_owned(),
+                            to_provider: String::new(),
                         },
                         SystemTime::now(),
                     )
@@ -16726,7 +16842,10 @@ done
                         hop: 1,
                         max_hops: 6,
                         truncated_in_bus: true,
+                        withdrawal: false,
+                        labels: Default::default(),
                         repo_root: repo.to_string_lossy().into_owned(),
+                        to_provider: String::new(),
                     },
                     SystemTime::now(),
                 )
@@ -16935,7 +17054,10 @@ done
                             hop,
                             max_hops: 6,
                             truncated_in_bus: false,
+                            withdrawal: false,
+                            labels: Default::default(),
                             repo_root: repo_str.clone(),
+                            to_provider: String::new(),
                         },
                         SystemTime::now(),
                     )
@@ -17414,6 +17536,7 @@ done
                     proc_identity: None,
                     proc_start_ns: None,
                     transcript_path: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -17525,6 +17648,110 @@ done
                     );
                     thread::sleep(Duration::from_millis(100));
                 }
+            }
+        }
+
+        /// Nobody has asked a session that just started for anything yet, so it is not at work:
+        /// another agent may close its terminal, and a message may wake it.
+        #[test]
+        fn a_session_that_starts_is_idle_until_it_is_asked() {
+            let serial = crate::test_support::env::env_serial();
+            let (_dir, home, repo) = init_trusted_repo();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", home.join(".config"))
+                .remove(crate::alerts::bridge::SESSION_ENV);
+            let mailbox = Mailbox::at_default().unwrap();
+            let sid = "8a2f4b10-3c9e-4d12-8b77-112233445599";
+            let after = |event: &str, source: &str| {
+                let input = HookInput {
+                    hook_event_name: event.into(),
+                    session_id: sid.into(),
+                    cwd: repo.to_string_lossy().into_owned(),
+                    source: source.into(),
+                    ..HookInput::default()
+                };
+                let _ = peer_inbox_in(&mailbox, &input);
+                crate::engine::agent_bus::list_stored_peers(&repo.to_string_lossy())
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.provider_session_id.as_deref() == Some(sid))
+                    .expect("the hook recorded the session")
+                    .turn_state
+            };
+            for source in ["startup", "clear", "resume"] {
+                assert_eq!(after("SessionStart", source), "idle", "{source}");
+                assert_eq!(after("UserPromptSubmit", ""), "working", "{source}");
+            }
+            // A turn that ran out of room goes on after it.
+            assert_eq!(after("SessionStart", "compact"), "working");
+        }
+
+        /// The process goes on after a `/clear` and a `/resume`, so what ended is told apart, and
+        /// kept only as long as the session is over.
+        #[test]
+        fn the_end_of_a_session_keeps_the_reason_claude_code_gave() {
+            let serial = crate::test_support::env::env_serial();
+            let (_dir, home, repo) = init_trusted_repo();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", home.join(".config"))
+                .remove(crate::alerts::bridge::SESSION_ENV);
+            let mailbox = Mailbox::at_default().unwrap();
+            let sid = "8a2f4b10-3c9e-4d12-8b77-112233445598";
+            let payload = |event: &str, extra: serde_json::Value| {
+                let mut payload = json!({ "hook_event_name": event, "session_id": sid,
+                    "cwd": repo.to_string_lossy() });
+                for (key, value) in extra.as_object().unwrap() {
+                    payload[key] = value.clone();
+                }
+                // As the hook reads it, in a terminal that is not Waylode's.
+                let bytes = std::io::Cursor::new(payload.to_string().into_bytes());
+                read_for("notify", Some("session_ended"), bytes).unwrap()
+            };
+            let stored = || {
+                crate::engine::agent_bus::list_stored_peers(&repo.to_string_lossy())
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.provider_session_id.as_deref() == Some(sid))
+                    .expect("the hook recorded the session")
+            };
+            for (extra, kept) in [
+                (json!({ "reason": "clear" }), Some("clear")),
+                (json!({ "reason": "resume" }), Some("resume")),
+                (
+                    json!({ "reason": "prompt_input_exit" }),
+                    Some("prompt_input_exit"),
+                ),
+                (json!({}), None),
+                (json!({ "reason": null }), None),
+                (json!({ "reason": "" }), None),
+                (json!({ "reason": ["clear"] }), None),
+                (json!({ "reason": "clear\n" }), None),
+                (json!({ "reason": "clear".repeat(400) }), None),
+            ] {
+                let _ = peer_inbox_in(
+                    &mailbox,
+                    &payload("SessionStart", json!({ "source": "startup" })),
+                );
+                let started = stored();
+                assert_eq!(started.turn_state, "idle", "{extra}");
+                assert_eq!(started.end_reason, None, "{extra}: it is active again");
+                let end = payload("SessionEnd", extra.clone());
+                let _ = run_notify(
+                    Some("session_ended"),
+                    &end,
+                    |_, _| Ok(()),
+                    INJECTED_TRANSPORT,
+                );
+                // The write can land after the call has returned (see above).
+                assert!(
+                    crate::test_support::wait_until(Duration::from_secs(30), || {
+                        stored().turn_state == "exited"
+                    }),
+                    "{extra}"
+                );
+                assert_eq!(stored().end_reason.as_deref(), kept, "{extra}");
             }
         }
 
@@ -18391,6 +18618,12 @@ done
             "git update-ref -d refs/waylode/retired/race/lane/1".to_string(),
             format!("git update-ref refs/waylode/retired/race/lane/1 {oid}"),
             "git push origin :refs/waylode/retired/race/lane/1".to_string(),
+            // The only copy of the work a handoff shared.
+            "git update-ref -d refs/waylode/handoffs/ho-1".to_string(),
+            format!("git update-ref refs/waylode/handoffs/ho-1 {oid}"),
+            "git push origin :refs/waylode/handoffs/ho-1".to_string(),
+            "git push origin HEAD:refs/waylode/handoffs/ho-1".to_string(),
+            "git fetch origin refs/waylode/handoffs/ho-1:refs/waylode/handoffs/ho-1".to_string(),
             format!("git update-ref refs/heads/refs/heads/main {oid}"),
             format!("git update-ref refs/tags/refs/foo {oid}"),
             format!("git update-ref refs/remotes/refs/foo {oid}"),
@@ -18453,6 +18686,9 @@ done
             "git branch feat/ok".to_string(),
             // The way back to the work of a lane that lost a race.
             "git branch restored/lane refs/waylode/retired/race/lane/1".to_string(),
+            // Taking a handoff's snapshot: from here, or from another clone into its own place.
+            "git branch picked-up refs/waylode/handoffs/ho-1".to_string(),
+            "git fetch origin refs/waylode/handoffs/ho-1:refs/waylode/imported/ho-1".to_string(),
             "git branch -a".to_string(),
             "git branch -D refs/heads/main".to_string(),
             "git tag v1.0.0".to_string(),
@@ -19135,7 +19371,10 @@ done
                     hop: 1,
                     max_hops: 6,
                     truncated_in_bus: false,
+                    withdrawal: false,
+                    labels: Default::default(),
                     repo_root: repo_str.clone(),
+                    to_provider: String::new(),
                 },
                 std::time::SystemTime::now(),
             )
@@ -19519,6 +19758,8 @@ mod unified_guard_parity_tests {
                 task_id: String::new(),
                 detail: String::new(),
                 detail_code: String::new(),
+                ticket_id: String::new(),
+                key_id: String::new(),
             },
         }
     }

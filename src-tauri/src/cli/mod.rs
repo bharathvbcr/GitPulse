@@ -1,14 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `update`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `policy`, `update`, `a2a`).
 
+pub mod a2a;
 pub mod best_of_n;
+pub mod conflict;
 pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod policy;
 pub mod pr;
+pub mod proposals;
 pub mod provenance;
 pub mod status;
 pub mod update;
@@ -41,12 +44,15 @@ pub enum CliCommand {
         repo: Option<String>,
     },
     BestOfN(best_of_n::BestOfNCommand),
+    Conflict(conflict::ConflictCommand),
+    Proposals(proposals::ProposalsCommand),
     Workspace(workspace::WorkspaceCommand),
     Pr(pr::PrCommand),
     Provenance(provenance::ProvenanceCommand),
     Landed(provenance::LandedCommand),
     Update(update::UpdateCommand),
     Policy(policy::PolicyCommand),
+    A2a(a2a::A2aCommand),
     Help(&'static str),
 }
 
@@ -121,12 +127,15 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         })),
         "daemon" => Some(parse_daemon(rest)),
         "best-of-n" => Some(best_of_n::parse(rest).map(CliCommand::BestOfN)),
+        "conflict" => Some(conflict::parse(rest).map(CliCommand::Conflict)),
+        "proposals" => Some(proposals::parse(rest).map(CliCommand::Proposals)),
         "workspace" => Some(workspace::parse(rest).map(CliCommand::Workspace)),
         "pr" => Some(pr::parse(rest).map(CliCommand::Pr)),
         "provenance" => Some(provenance::parse_provenance(rest).map(CliCommand::Provenance)),
         "landed" => Some(provenance::parse_landed(rest).map(CliCommand::Landed)),
         "policy" => Some(policy::parse(rest).map(CliCommand::Policy)),
         "update" => Some(update::parse(rest).map(CliCommand::Update)),
+        "a2a" => Some(a2a::parse(rest).map(CliCommand::A2a)),
         _ => None,
     }
 }
@@ -305,13 +314,28 @@ fn run(cmd: CliCommand) -> i32 {
             repo,
         } => daemon::run(serve_stdio, listen, socket.as_deref(), repo.as_deref()),
         CliCommand::BestOfN(sub) => best_of_n::run(sub),
+        CliCommand::Conflict(sub) => conflict::run(sub),
+        CliCommand::Proposals(sub) => proposals::run(sub),
         CliCommand::Workspace(sub) => workspace::run(sub),
         CliCommand::Pr(sub) => pr::run(sub),
         CliCommand::Provenance(sub) => provenance::run_provenance(sub),
         CliCommand::Landed(sub) => provenance::run_landed(sub),
         CliCommand::Update(sub) => update::run(sub),
         CliCommand::Policy(sub) => policy::run(sub),
+        CliCommand::A2a(sub) => a2a::run(sub),
     }
+}
+
+/// The repository a command is about: the one given, else the current directory.
+fn resolve_repo_arg(repo: Option<&str>) -> Result<String, String> {
+    if let Some(path) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(path.to_string());
+    }
+    std::env::current_dir()
+        .map_err(|e| format!("cannot determine current directory: {e}"))?
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| "current directory path is not valid UTF-8".to_string())
 }
 
 #[cfg(test)]
@@ -613,6 +637,88 @@ mod tests {
         assert!(matches!(
             parse_args(&os(&["update", "bogus"])),
             Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn parses_conflict_and_proposals_commands() {
+        assert!(matches!(
+            parse_args(&os(&[
+                "conflict",
+                "preview",
+                "--repo",
+                "/tmp/repo",
+                "--file",
+                "src/lib.rs",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::Conflict(
+                conflict::ConflictCommand::Preview { .. }
+            )))
+        ));
+        assert!(matches!(
+            parse_args(&os(&[
+                "conflict",
+                "apply",
+                "--repo",
+                "/tmp/repo",
+                "--revision",
+                "src/lib.rs=abc123",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::Conflict(
+                conflict::ConflictCommand::Apply { .. }
+            )))
+        ));
+        assert!(matches!(
+            parse_args(&os(&[
+                "proposals",
+                "read",
+                "--repo",
+                "/tmp/repo",
+                "--ref",
+                "refs/gitpulse/proposals/0123456789abcdef/1234",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::Proposals(
+                proposals::ProposalsCommand::Read(_)
+            )))
+        ));
+        assert!(matches!(
+            parse_args(&os(&[
+                "proposals",
+                "land",
+                "--repo",
+                "/tmp/repo",
+                "--ref",
+                "refs/gitpulse/proposals/0123456789abcdef/1234",
+                "--target",
+                "main",
+                "--resolutions-json",
+                "[{\"file_path\":\"src/lib.rs\",\"choice\":\"content\",\"content\":\"ok\\n\"}]",
+                "--session-json",
+                "{\"session_id\":\"s1\",\"actor_kind\":\"claude\"}",
+                "--resolver-session-json",
+                "{\"session_id\":\"s2\",\"actor_kind\":\"codex\"}",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::Proposals(
+                proposals::ProposalsCommand::Land(_)
+            )))
+        ));
+        assert!(matches!(
+            parse_args(&os(&[
+                "proposals",
+                "drop",
+                "--repo",
+                "/tmp/repo",
+                "--ref",
+                "refs/gitpulse/proposals/0123456789abcdef/1234",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::Proposals(
+                proposals::ProposalsCommand::Drop(_)
+            )))
         ));
     }
 }

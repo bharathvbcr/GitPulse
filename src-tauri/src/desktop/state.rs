@@ -3,6 +3,7 @@
 
 //! Native presentation only. Repository authorization remains in the guarded Git commands.
 use super::actions::{self, NativeAction};
+use crate::ipc_error::{IpcError, IpcErrorKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -206,6 +207,30 @@ pub fn repository_switcher_key(repo: &MenuRepository) -> (&str, &str, bool) {
     (repo.path.as_str(), repo.label.as_str(), repo.active)
 }
 
+/// The refusal `MenuState::validate` gives for an id it cannot act on, followed
+/// by `": "` and the id (see `refused_id_display`).
+///
+/// It used to name no id. When the view registry gained a section this table
+/// did not, every update was refused with this sentence alone, the whole menu
+/// stayed on stale data, and nothing said which entry to fix. Naming the id
+/// lets a diagnostic point at it and lets the frontend drop exactly that entry
+/// and resend (`menuSync.ts` `dropRefusedActions`). `menuContract.ts` mirrors
+/// the prefix and the display rule; `menu-state-contract.test.ts` holds them equal.
+pub const UNKNOWN_ACTION_ERROR: &str = "Native menu state contains an unknown action";
+
+/// The most characters of a refused id the refusal repeats.
+pub const REFUSED_ID_MAX_CHARS: usize = 128;
+
+/// A refused id as the refusal shows it: at most `REFUSED_ID_MAX_CHARS`
+/// characters, with control characters replaced so a hostile id cannot split
+/// a log line.
+pub fn refused_id_display(id: &str) -> String {
+    id.chars()
+        .take(REFUSED_ID_MAX_CHARS)
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect()
+}
+
 pub fn checkable(id: &str) -> bool {
     id.starts_with("tab-")
         || id.starts_with("section:")
@@ -226,7 +251,70 @@ pub fn menu_text(text: &str) -> String {
     crate::alerts::text::sanitize(text).replace('&', "&&")
 }
 
+/// An id `enabled`, `checked`, `labels` and `accelerators` may carry: one
+/// `NativeAction::parse` resolves to an action without a path.
+fn known_action(id: &str) -> bool {
+    NativeAction::parse(id).is_some_and(|action| action.path().is_none())
+}
+
+/// The longest id a `MenuActionRefused` refusal returns verbatim in
+/// `detail.id`. A longer one is refused without the detail, so the frontend
+/// cannot strip it and the refusal reaches its failure path instead.
+pub const MAX_REFUSED_ID_DETAIL_BYTES: usize = 1024;
+
 impl MenuState {
+    /// The first id the native menu cannot act on, in the order `validate`
+    /// checks them: `enabled`, then `checked` (unknown or not checkable), then
+    /// the tray summary, `labels` and `accelerators`. Every list that carries
+    /// action ids is here: labels are also sent for disabled items, so an id
+    /// can be unknown in one list alone.
+    pub fn unknown_action(&self) -> Option<&str> {
+        self.enabled
+            .iter()
+            .find(|id| !known_action(id))
+            .or_else(|| {
+                self.checked
+                    .iter()
+                    .find(|id| !known_action(id) || !checkable(id))
+            })
+            .map(String::as_str)
+            .or_else(|| {
+                (!matches!(
+                    self.tray_summary.id.as_str(),
+                    actions::OPEN
+                        | actions::REFRESH
+                        | "section:work:overview"
+                        | "section:history:graph"
+                ))
+                .then_some(self.tray_summary.id.as_str())
+            })
+            .or_else(|| {
+                self.labels
+                    .iter()
+                    .map(|label| label.id.as_str())
+                    .chain(self.accelerators.keys().map(String::as_str))
+                    .find(|id| !known_action(id))
+            })
+    }
+
+    /// `validate` at the command edge. A refusal for an unknown id is
+    /// `MenuActionRefused` carrying the id in `detail.id`, so the frontend
+    /// branches on the kind rather than reading the message; every other
+    /// refusal stays unclassified.
+    pub fn validate_for_ipc(&self) -> Result<(), IpcError> {
+        self.validate()
+            .map_err(|message| match self.unknown_action() {
+                Some(id)
+                    if message.starts_with(UNKNOWN_ACTION_ERROR)
+                        && id.len() <= MAX_REFUSED_ID_DETAIL_BYTES =>
+                {
+                    IpcError::new(IpcErrorKind::MenuActionRefused, message)
+                        .with_detail(serde_json::json!({ "id": id }))
+                }
+                _ => IpcError::from(message),
+            })
+    }
+
     pub fn enabled(&self, id: &str) -> bool {
         if let Some(path) = id.strip_prefix(actions::REPOSITORY_PREFIX) {
             return self.repositories.iter().any(|repo| repo.path == path);
@@ -283,23 +371,15 @@ impl MenuState {
         {
             return Err("Native menu state exceeds its entry limit".into());
         }
-        let known =
-            |id: &str| NativeAction::parse(id).is_some_and(|action| action.path().is_none());
-        if self.enabled.iter().any(|id| !known(id))
-            || self.checked.iter().any(|id| !known(id) || !checkable(id))
-            || !matches!(
-                self.tray_summary.id.as_str(),
-                actions::OPEN
-                    | actions::REFRESH
-                    | "section:work:overview"
-                    | "section:history:graph"
-            )
-        {
-            return Err("Native menu state contains an unknown action".into());
+        if let Some(id) = self.unknown_action() {
+            return Err(format!(
+                "{UNKNOWN_ACTION_ERROR}: {}",
+                refused_id_display(id)
+            ));
         }
         let mut labels = HashSet::new();
         for label in &self.labels {
-            if !known(&label.id) || label.text.len() > 2048 || !labels.insert(&label.id) {
+            if label.text.len() > 2048 || !labels.insert(&label.id) {
                 return Err("Native menu state contains an invalid label".into());
             }
         }
@@ -386,12 +466,8 @@ impl MenuState {
         if self.accelerators.len() > 64 {
             return Err("Native menu overrides exceed their entry limit".into());
         }
-        for (id, accel) in &self.accelerators {
-            if !known(id)
-                || accel.is_empty()
-                || accel.len() > 64
-                || accel.chars().any(char::is_control)
-            {
+        for accel in self.accelerators.values() {
+            if accel.is_empty() || accel.len() > 64 || accel.chars().any(char::is_control) {
                 return Err("Native menu accelerator override is invalid".into());
             }
         }

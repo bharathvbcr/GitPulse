@@ -601,11 +601,11 @@ mod tests {
             version: "0.9.0".to_string(),
             channel,
             platform: "linux-x86_64-appimage".to_string(),
-            url: "https://github.com/bharathvbcr/GitPulse/releases/download/v0.9.0/Waylode_0.9.0_amd64.AppImage".to_string(),
+            url: "https://github.com/bharathvbcr/WayLode/releases/download/v0.9.0/Waylode_0.9.0_amd64.AppImage".to_string(),
             signature: "dW50cnVzdGVkIGNvbW1lbnQ6IGZha2UK".to_string(),
             sha256: "a".repeat(64),
             file_name: "Waylode_0.9.0_amd64.AppImage".to_string(),
-            notes_url: "https://github.com/bharathvbcr/GitPulse/releases/tag/v0.9.0".to_string(),
+            notes_url: "https://github.com/bharathvbcr/WayLode/releases/tag/v0.9.0".to_string(),
             critical: false,
         }
     }

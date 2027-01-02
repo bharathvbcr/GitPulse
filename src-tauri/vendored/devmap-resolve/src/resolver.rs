@@ -14,6 +14,7 @@ mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod glob_memo;
 mod gotypes;
+mod inference;
 mod jsobjects;
 mod parse_state;
 mod published;
@@ -916,6 +917,10 @@ pub struct Resolver {
     /// package here gets no unexported-selector answers at all: one unseen file
     /// could declare the second method or the vetoing field.
     go_package_dirs_unvouched: TrackedSet<String>,
+    /// Those of `go_package_dirs_unvouched` the builder read off the disk. No
+    /// extraction says so, and no edit to one changes it, so an update in place
+    /// is right only while the disk still says the same.
+    go_dirs_incomplete_on_disk: BTreeSet<String>,
     /// Where a declaration may have been lost to the parse
     /// ([`ParseOutcome::may_have_lost_declarations`]): the path of every such
     /// file, and for a `.go` file also `go:<directory>`, since a Go package's
@@ -1008,7 +1013,7 @@ pub struct Resolver {
     jvm_static_receiver_sites: std::collections::HashMap<Arc<str>, Vec<usize>>,
     /// `resolve_name` verdicts by `(file, scope, name, namespace, ...)`.
     #[serde(skip)]
-    name_memo: std::sync::Mutex<std::collections::HashMap<names::MemoKey, NameVerdict>>,
+    name_memo: std::sync::Mutex<std::collections::HashMap<names::MemoKey, names::MemoEntry>>,
     /// `(owning declaration, member name)` to the members of that name; see
     /// [`jvm_tables`].
     jvm_members: jvm_tables::FxMap<(usize, String), jvm_tables::RowList>,
@@ -1344,6 +1349,7 @@ impl Resolver {
             go_package_methods: TrackedMap::new(TableId::GoPackageMethods),
             go_package_member_vetoes: TrackedSet::new(TableId::GoPackageMemberVetoes),
             go_package_dirs_unvouched: TrackedSet::new(TableId::GoPackageDirsUnvouched),
+            go_dirs_incomplete_on_disk: BTreeSet::new(),
             declaration_loss_scopes: TrackedSet::new(TableId::DeclarationLossScopes),
             go_constrained_files: TrackedSet::new(TableId::GoConstrainedFiles),
             go_model: GoModel::default(),
@@ -1744,6 +1750,7 @@ mod dispatch;
 mod go_variants;
 
 mod imports;
+pub use imports::{go_import, GoImport};
 
 mod references;
 

@@ -74,6 +74,8 @@ fn a_cache_left_by_a_beta_is_listed_once_with_its_size_and_only_for_a_person() {
         assert_eq!(rows[0].id, target(&repo.cache));
         assert_eq!(rows[0].label, "Old compiler cache of app");
         assert_eq!(rows[0].bytes, Some(4200));
+        // This version is itself a 0.2.0-beta.2 and keeps no such cache.
+        assert!(rows[0].note.contains("an early build of 0.2.0-beta.2"));
         assert!(rows[0].confirm_only && rows[0].action.is_some() && rows[0].error.is_none());
         assert!(requires_user_confirmation(&rows[0].id));
     }

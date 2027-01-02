@@ -299,7 +299,7 @@ still needs approval, and enabling new features changes what is compiled.
   The agent-hook bridge would need a named pipe (`Win32_System_Pipes`) in
   place of the Unix socket, with a peer-identity check equivalent to
   `getpeereid`.
-- **Linux:** `zbus` 5.19.0, which `tauri-plugin-opener` and
+- **Linux:** `zbus` 5.19.2, which `tauri-plugin-opener` and
   `tauri-plugin-single-instance` already pull in. It can call
   `org.freedesktop.Notifications.Notify` with actions and listen for
   `ActionInvoked` / `NotificationClosed`. Action support varies by notification
