@@ -3,14 +3,16 @@ name: Code Coverage
 on:
   push:
     branches: [main, master, develop, "release/**"]
-  pull_request:
-    branches: [main, master, develop]
+  # Not on pull requests: 101 min of instrumented tests that ci.yml also runs
+  # plain. A floor that a merge broke shows on main's next run.
   # Run by hand on a branch, so a fix is verified before its PR exists.
   workflow_dispatch:
 
+# A run on a branch finishes; of the pushes that arrive meanwhile only the newest
+# waits, and its run covers them all. See ci.yml and docs/CI.md.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # Fail closed: the job builds third-party code and only reads the repository.
 # upload-artifact and cache store files with the runner's own runtime token, so
@@ -95,6 +97,7 @@ jobs:
           # by a green job otherwise, and an instrumented build is the
           # expensive one to lose.
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Bun installs and runs the package scripts; Vitest still executes on
       # Node through its own shebang.
@@ -175,6 +178,7 @@ jobs:
         run: bun run check:vendor-schema
 
       - name: Keep the verified devmap build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/devmap
@@ -225,6 +229,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi

@@ -95,7 +95,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           # Empty on a tag: the action then passes buildx no cache option.
           cache-from: ${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}
-          cache-to: ${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}
+          cache-to: ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}
 
   preflight:
     name: Pre-flight Tag Verification
@@ -683,4 +683,3 @@ jobs:
             }
           }
           NODE
-

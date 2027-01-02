@@ -907,6 +907,15 @@ function matrixAxes(job) {
   return axes;
 }
 
+/**
+ * The one job condition that cannot skip a job on a push: it may leave the job
+ * out of a pull request, whose runs the gate never reads, and only when the plan
+ * job says so. Any other event makes it true whatever the plan said, and
+ * `!cancelled()` keeps a failed plan from skipping the job.
+ */
+const PULL_REQUEST_PLAN = /^!cancelled\(\) && \(github\.event_name != 'pull_request' \|\| needs\.plan\.outputs\.[a-z]+ != 'false'\)$/;
+/** A step term that holds on every event the gate reads. */
+const NOT_PULL_REQUEST = "github.event_name != 'pull_request'";
 const PLATFORM_TERM = /^(matrix\.(?:os|platform)|runner\.os)\s*(==|!=)\s*'([A-Za-z0-9._-]+)'$/;
 const RUNNER_OS = ["linux", "macos", "windows"];
 /** More legs than this are not enumerated; a selector on such a job needs an allowlist entry. */
@@ -953,7 +962,7 @@ function matrixLegs(job) {
 /**
  * Why a step condition is not one of the forms that cannot hide a failure on
  * every platform at once, or null when it is. Accepted: `&&`-joined terms that
- * are `!cancelled()` or `matrix.os` / `matrix.platform` / `runner.os` compared
+ * are `!cancelled()`, `github.event_name != 'pull_request'` or `matrix.os` / `matrix.platform` / `runner.os` compared
  * with `==` or `!=` to a literal — and only when at least one leg of the job
  * satisfies the whole chain, so the step runs somewhere. Any condition this
  * does not recognise is rejected.
@@ -968,7 +977,7 @@ function stepConditionProblem(text, legs, axes) {
   /** @type {{ term: string, subject: string, operator: string, wanted: string }[]} */
   const selectors = [];
   for (const term of text.split("&&").map((part) => part.trim())) {
-    if (term === "!cancelled()") continue;
+    if (term === "!cancelled()" || term === NOT_PULL_REQUEST) continue;
     const platform = PLATFORM_TERM.exec(term);
     if (!platform) return `\`${term}\` is not \`!cancelled()\` or a platform selector (matrix.os / matrix.platform / runner.os ==|!= 'literal')`;
     selectors.push({ term, subject: platform[1], operator: platform[2], wanted: platform[3].toLowerCase() });
@@ -1019,7 +1028,7 @@ function skipViolations(workflow, jobs) {
       add(jobId, null, [], "unreadable", "the job is not a mapping, so it cannot be checked");
       continue;
     }
-    if (job.has("if")) {
+    if (job.has("if") && !PULL_REQUEST_PLAN.test(conditionText(/** @type {YamlNode} */ (job.get("if"))) ?? "")) {
       ownSkips.add(jobId);
       add(jobId, null, [], "if", "job-level `if` can skip the job, and a skipped job leaves the run concluding success");
     }
