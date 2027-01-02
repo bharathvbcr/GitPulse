@@ -19,6 +19,10 @@
    * view's commit card, with what the row does not carry read on demand: the
    * message body and the commit's git note (`diff/commitHover.ts`), and its
    * GitPulse provenance from the shared freshness table.
+   *
+   * `lanesOnly` is the sidebar's column, too narrow for subjects: its rows are
+   * the lanes and the time, the lanes take the freed room, and the words stay
+   * on the card and in each row's text for a screen reader.
    */
   import { onMount } from "svelte";
   import GitCommit from "@lucide/svelte/icons/git-commit";
@@ -55,6 +59,8 @@
   import {
     HISTORY_ROW_HEIGHT,
     RAIL_GRAPH_CONFIG,
+    RAIL_TIME_RESERVE,
+    bareRowWords,
     commitLabel,
     compareLabel,
     gutterLayout,
@@ -88,6 +94,7 @@
     compareBase = null,
     workingTreeCount,
     width,
+    lanesOnly = false,
     hover,
     freshness,
     onHover,
@@ -128,6 +135,8 @@
     workingTreeCount: number;
     /** The rail's width, which bounds how wide the lane gutter may grow. */
     width: number;
+    /** Draw each row as its lanes and time; the card and the sr-only text keep the words. */
+    lanesOnly?: boolean;
     /** What the hover card reads beyond the row; see `diff/commitHover.ts`. */
     hover: CommitHoverInfo | null;
     /** Provenance per commit id, from the shared freshness table. */
@@ -148,6 +157,8 @@
 
   const ROW = HISTORY_ROW_HEIGHT;
   const OVERSCAN = 8;
+  /** Refs the card names when the row draws none: nothing else in the column says them. */
+  const BARE_ROW_CARD_REFS = 12;
 
   const renderer = new GraphRenderer(RAIL_GRAPH_CONFIG);
 
@@ -155,6 +166,8 @@
   let canvas: HTMLCanvasElement | null = $state(null);
   let scrollTop = $state(0);
   let viewportHeight = $state(0);
+  /** A row's own width: the rail's less the scrollbar. Null until measured. */
+  let rowWidth = $state<number | null>(null);
   /** Keyboard cursor: the row Enter acts on and the card describes. */
   let cursor = $state(-1);
   /** A comparison's first pick, waiting for its second. */
@@ -177,7 +190,13 @@
   const onWorkingTree = $derived(selectedCommitId === null);
   const comparing = $derived(compareBase !== null && selectedCommitId !== null);
 
-  const gutter = $derived(gutterLayout(renderer.measureWidth(rows), width));
+  const gutter = $derived.by(() => {
+    const measured = renderer.measureWidth(rows);
+    if (!lanesOnly) return gutterLayout(measured, width);
+    // The lanes run right up to the time here, so the room is the row's, not
+    // the rail's: a scrollbar's width too many pushes the time under it.
+    return gutterLayout(measured, rowWidth ?? width, RAIL_TIME_RESERVE[$interfaceStore.timestampStyle]);
+  });
 
   const win = $derived.by(() => {
     const clamped = clampScrollTop(scrollTop, rows.length, ROW, viewportHeight);
@@ -464,6 +483,8 @@
       ? observeResize(scroller, (entries) => {
           const measured = entries[0]?.contentRect.height;
           viewportHeight = Number.isFinite(measured) && measured > 0 ? measured : 0;
+          const across = entries[0]?.contentRect.width;
+          rowWidth = Number.isFinite(across) && across > 0 ? across : null;
         })
       : () => {};
     const stopDpr = watchDevicePixelRatio(() => {
@@ -635,24 +656,39 @@
               {#if isBase || armed}
                 <span class="shrink-0 rounded bg-accent/15 px-1 font-mono text-micro text-accent">base</span>
               {/if}
-              {#if refs.length > 0}
-                <span
-                  class="gp-chip max-w-20 shrink-0 font-mono"
-                  data-tone="neutral"
-                  title={refs.map((ref) => ref.name).join(", ")}
-                >{refs[0].name}{refs.length > 1 ? ` +${refs.length - 1}` : ""}</span>
+              {#if !lanesOnly}
+                {#if refs.length > 0}
+                  <span
+                    class="gp-chip max-w-20 shrink-0 font-mono"
+                    data-tone="neutral"
+                    title={refs.map((ref) => ref.name).join(", ")}
+                  >{refs[0].name}{refs.length > 1 ? ` +${refs.length - 1}` : ""}</span>
+                {/if}
+                <span class="min-w-0 flex-1 truncate">{commitLabel(row.summary)}</span>
+              {:else}
+                <!-- Holds the time and the compare button at the right, also
+                     while a hover hides the time. -->
+                <span class="min-w-0 flex-1" aria-hidden="true"></span>
               {/if}
-              <span class="min-w-0 flex-1 truncate">{commitLabel(row.summary)}</span>
               <!-- What the lanes and the card show, in words: the canvas is
-                   aria-hidden, so a merge must not be a shape only. -->
+                   aria-hidden, so a merge must not be a shape only. A bare row
+                   also says the subject and refs it no longer draws. -->
               <span class="sr-only">
-                , {shortHash(row.id)} by {row.author_name || "unknown"}{row.is_merge ? ", merge commit" : ""}{active
+                {#if lanesOnly}{bareRowWords(row.summary, refs.map((ref) => ref.name))}{/if}, {shortHash(row.id)} by {row.author_name || "unknown"}{row.is_merge ? ", merge commit" : ""}{active
                   ? ", on screen"
-                  : ""}
+                  : ""}{lanesOnly && (isBase || armed) ? `, ${$timestampFormat.text(row.timestamp)}` : ""}
               </span>
-              <span class="shrink-0 font-mono text-micro opacity-60 group-hover:hidden">
-                {$timestampFormat.text(row.timestamp)}
-              </span>
+              <!-- A bare row has room for one of the "base" badge and the time. -->
+              {#if !lanesOnly || !(isBase || armed)}
+                <span
+                  class="shrink-0 font-mono text-micro opacity-60 group-hover:hidden {lanesOnly
+                    ? `text-right${$interfaceStore.timestampStyle === 'absolute' ? 'w-[4.6rem]' : 'w-14'}`
+                    : ''}"
+                  data-row-time
+                >
+                  {$timestampFormat.text(row.timestamp)}
+                </span>
+              {/if}
               <button
                 type="button"
                 class="gp-icon-btn inline-flex group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 {armed || index === cursor ? 'opacity-100' : 'opacity-0'} {armed ? 'text-accent' : ''}"
@@ -714,6 +750,7 @@
     <GraphNodeTooltip
       row={cardRow}
       refs={rowRefs(cardRow)}
+      refMax={lanesOnly ? BARE_ROW_CARD_REFS : undefined}
       placement={cardPosition.placement}
       caretX={cardPosition.anchorX}
       mergeTarget={closeTargets.get(cardRow.id) ?? null}

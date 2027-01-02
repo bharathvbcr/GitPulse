@@ -11,6 +11,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Changed
+
+- **The sidebar's Graph view draws lanes and times only.** Subjects and branch names no
+  longer squeeze into its rows, so more lanes fit before they are cut off. Hovering a
+  commit (or moving the keyboard cursor onto it) shows them on its card, and a screen
+  reader still reads them. The Diff view's History tab keeps its subjects.
+
 ### Fixed
 
 - **On Windows, a merge or commit that meets a Git lock just as it is removed is tried

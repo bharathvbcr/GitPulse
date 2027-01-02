@@ -23,6 +23,7 @@
   let {
     row,
     refs = [],
+    refMax = 4,
     placement = "below",
     caretX = 16,
     hitKind = "node",
@@ -35,6 +36,8 @@
   }: {
     row: VisualCommitRow;
     refs?: RefItem[];
+    /** Refs the card names before counting the rest; it wraps, so it cannot take them all. */
+    refMax?: number;
     placement?: TooltipPlacement;
     /** Pointer X inside the box; the caret tracks it after clamping. */
     caretX?: number;
@@ -87,7 +90,7 @@
   // a finite floor so the rotated caret never renders off the left edge.
   const safeCaretX = $derived(Number.isFinite(caretX) ? Math.max(8, caretX) : 16);
 
-  const visibleRefs = $derived(refs.slice(0, 4));
+  const visibleRefs = $derived(refs.slice(0, refMax));
   const hiddenRefCount = $derived(Math.max(0, refs.length - visibleRefs.length));
 
 

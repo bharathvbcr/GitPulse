@@ -32,6 +32,7 @@
     consumer,
     idPrefix,
     width,
+    lanesOnly = false,
     selectedCommitId,
     compareBase = null,
     onOpenCommit,
@@ -45,6 +46,8 @@
     idPrefix: string;
     /** The column's width, which bounds how wide the lane gutter may grow. */
     width: number;
+    /** Draw each row as its lanes and time, leaving the words to the hover card. */
+    lanesOnly?: boolean;
     /** The commit on screen (a comparison's target), or null for uncommitted work. */
     selectedCommitId: string | null;
     /** The base of the comparison on screen, when one is. */
@@ -177,6 +180,7 @@
   {compareBase}
   {workingTreeCount}
   {width}
+  {lanesOnly}
   hover={$commitHover}
   freshness={freshnessByRevision}
   onHover={hoverCommit}

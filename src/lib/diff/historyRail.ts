@@ -66,10 +66,17 @@ export const RAIL_GRAPH_CONFIG: GraphRenderConfig = {
   originX: 9,
 };
 
-/** The gutter never takes more than this share of the rail, so text keeps room. */
+/** The gutter never takes more than this share of a rail that draws commit text, so the text keeps room. */
 export const MAX_GUTTER_SHARE = 0.42;
 /** The narrowest gutter worth drawing: one lane and its node. */
 export const MIN_GUTTER_WIDTH = RAIL_GRAPH_CONFIG.originX * 2 + RAIL_GRAPH_CONFIG.nodeRadius;
+
+/**
+ * What a rail that draws lanes and time only keeps free beside its lanes, in
+ * px, for each timestamp style: the row's time column (`w-14`, `w-[4.6rem]`),
+ * the compare button, the gaps either side of it and the row's right padding.
+ */
+export const RAIL_TIME_RESERVE = { relative: 92, absolute: 110 } as const;
 
 export interface GutterLayout {
   /** Pixels the lane gutter occupies. */
@@ -83,11 +90,15 @@ export interface GutterLayout {
  * `railWidth` wide. A wide history is clipped on its right — the lanes
  * furthest from the mainline — and says so, rather than squeezing the commit
  * text to nothing or growing a horizontal scroller inside the vertical one.
+ *
+ * `reserve` is for a rail that draws no commit text: the lanes may then take
+ * everything but those pixels, instead of {@link MAX_GUTTER_SHARE}.
  */
-export function gutterLayout(measured: number, railWidth: number): GutterLayout {
+export function gutterLayout(measured: number, railWidth: number, reserve: number | null = null): GutterLayout {
   const want = Number.isFinite(measured) && measured > 0 ? Math.ceil(measured) : MIN_GUTTER_WIDTH;
   const room = Number.isFinite(railWidth) && railWidth > 0 ? railWidth : 0;
-  const cap = Math.max(MIN_GUTTER_WIDTH, Math.floor(room * MAX_GUTTER_SHARE));
+  const share = reserve === null ? room * MAX_GUTTER_SHARE : room - reserve;
+  const cap = Math.max(MIN_GUTTER_WIDTH, Math.floor(share));
   const width = Math.max(MIN_GUTTER_WIDTH, Math.min(want, cap));
   return { width, clipped: want > width };
 }
@@ -208,6 +219,11 @@ export function indexOfCommit(ids: readonly string[], commitId: string | null): 
 export function commitLabel(summary: string): string {
   const trimmed = summary.trim();
   return trimmed.length > 0 ? trimmed : "(no commit message)";
+}
+
+/** What a row that draws neither its subject nor its refs still says to a screen reader. */
+export function bareRowWords(summary: string, refNames: readonly string[]): string {
+  return [commitLabel(summary), ...refNames].join(", ");
 }
 
 /** Whether two ids name one commit; see {@link indexOfCommit}. */

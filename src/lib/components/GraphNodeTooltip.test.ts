@@ -273,3 +273,19 @@ describe("GraphNodeTooltip GitHub profile picture", () => {
     }
   });
 });
+
+describe("GraphNodeTooltip ref count", () => {
+  const refs = ["main", "next", "release", "topic", "spare"].map((name) => ({ name, kind: "local-branch" as const }));
+
+  it("names four refs and counts the rest by default", () => {
+    const { body } = render(GraphNodeTooltip, { props: { row, refs } });
+    expect(body).toContain("+1 more");
+    expect(body).not.toContain(">spare</span>");
+  });
+
+  it("names them all for a surface whose rows draw none", () => {
+    const { body } = render(GraphNodeTooltip, { props: { row, refs, refMax: 12 } });
+    expect(body).toContain(">spare</span>");
+    expect(body).not.toContain("more</span>");
+  });
+});
