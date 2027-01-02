@@ -1326,7 +1326,7 @@ mod mcp {
     }
 
     /// `auto` is the person's word about their own landings. An agent that lands a
-    /// branch, with either tool, moves nothing that sits on it, records nothing, and
+    /// branch, with either tool, moves nothing that sits on it, records no restack, and
     /// gets a proposal when it asks.
     #[test]
     fn a_landing_by_an_agent_moves_nothing_with_automatic_on() {
@@ -1372,6 +1372,13 @@ mod mcp {
             assert_eq!(repo.tip("feat/child"), child, "{tool}");
             let records = super::super::super::post_land_restack::records(repo.path()).unwrap();
             assert!(records.is_empty(), "{tool}: {records:?}");
+            if tool.ends_with("batch") {
+                assert_eq!(answer["post_land_restack_mode"], "suggest", "{answer}");
+                assert_eq!(answer["restack_id"], serde_json::Value::Null, "{answer}");
+                let step = &answer["restack_steps"][0];
+                assert_eq!(step["branch"], "feat/child", "{answer}");
+                assert_eq!(step["status"], "suggested", "{answer}");
+            }
 
             let proposal = crate::mcp::handle_tool_call(
                 "waylode_stack_restack",

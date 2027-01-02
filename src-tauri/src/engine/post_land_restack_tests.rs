@@ -1262,8 +1262,15 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
     for (name, owners) in [
         (
             "after_landing(",
-            &["engine/post_land_restack.rs", "commands/worktrees.rs"][..],
+            &["engine/post_land_restack.rs", "engine/batch_land.rs"][..],
         ),
+        // Agents and the command line land through the same code. Without this call
+        // it suggests and restacks nothing.
+        (
+            "restacking_automatically(",
+            &["engine/batch_land.rs", "commands/worktrees.rs"][..],
+        ),
+        ("automatic_restack = ", &["engine/batch_land.rs"][..]),
         (
             "worktree_merge_batch_guarded_with_mode(",
             &["commands/worktrees.rs"][..],

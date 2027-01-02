@@ -222,7 +222,7 @@ fn assert_outcome_telemetry_fields(outcome: &Value) {
 }
 
 #[test]
-fn cli_land_batch_runs_planning_restack_and_emits_telemetry() {
+fn cli_land_batch_plans_suggests_a_restack_and_emits_telemetry() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
@@ -279,13 +279,14 @@ fn cli_land_batch_runs_planning_restack_and_emits_telemetry() {
         body["effective_speculative_depth"].as_u64().unwrap_or(0) >= 1,
         "missing effective_speculative_depth: {body}"
     );
+    // "auto" is the person's word about landings in the app. From here the stacked
+    // child `feat-b` is named with where it goes, and stays where it is.
     assert_eq!(
         body["post_land_restack_mode"],
-        json!("auto"),
-        "expected auto restack mode: {body}"
+        json!("suggest"),
+        "expected a suggestion at most: {body}"
     );
-
-    // Stacked child `feat-b` should have been restacked onto the new `main`.
+    assert_eq!(body["restack_id"], Value::Null, "{body}");
     let steps = body["restack_steps"]
         .as_array()
         .expect("restack_steps array");
@@ -295,13 +296,13 @@ fn cli_land_batch_runs_planning_restack_and_emits_telemetry() {
         .unwrap_or_else(|| panic!("expected restack step for feat-b, got: {body}"));
     assert_eq!(
         child_step["status"],
-        json!("restacked"),
+        json!("suggested"),
         "step: {child_step}"
     );
-    let child_new_tip = git(&repo, &["rev-parse", "refs/heads/feat-b"]);
-    assert_ne!(
-        child_new_tip, child_old_tip,
-        "expected feat-b to move onto new main"
+    assert_eq!(
+        git(&repo, &["rev-parse", "refs/heads/feat-b"]),
+        child_old_tip,
+        "a landing from the command line must not move feat-b"
     );
 
     // Every lane outcome must expose the full per-lane telemetry contract.
@@ -314,11 +315,11 @@ fn cli_land_batch_runs_planning_restack_and_emits_telemetry() {
 }
 
 #[test]
-fn mcp_worktree_merge_batch_captures_stack_restacks_and_respects_keep_landed() {
+fn mcp_worktree_merge_batch_captures_stack_moves_nothing_and_respects_keep_landed() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
 
-    // --- Scenario A: auto restack succeeds before branch deletion + backup ref ---
+    // --- Scenario A: where the child was cut is saved before branch deletion + backup ref ---
     let repo_a = tmp.path().join("repo-a");
     init_repo(&repo_a);
     git(&repo_a, &["checkout", "-b", "integration"]);
@@ -327,7 +328,7 @@ fn mcp_worktree_merge_batch_captures_stack_restacks_and_respects_keep_landed() {
     git(&repo_a, &["checkout", "-b", "feat-child"]);
     let child_old_tip = commit_file(&repo_a, "child.txt", "child\n", "child commit");
     // Advance `integration` with an independent commit so landing `feat-parent`
-    // creates a new merge commit and restacking `feat-child` rewrites its tip.
+    // creates a new merge commit and restacking `feat-child` would rewrite its tip.
     git(&repo_a, &["checkout", "integration"]);
     commit_file(&repo_a, "upstream.txt", "upstream\n", "upstream commit");
 
@@ -352,7 +353,8 @@ fn mcp_worktree_merge_batch_captures_stack_restacks_and_respects_keep_landed() {
     assert_eq!(payload["ok"], json!(true), "payload: {payload}");
     assert_eq!(payload["landed_count"], json!(1));
     assert_eq!(payload["failed_count"], json!(0));
-    assert_eq!(payload["post_land_restack_mode"], json!("auto"));
+    assert_eq!(payload["post_land_restack_mode"], json!("suggest"));
+    assert_eq!(payload["restack_id"], Value::Null, "payload: {payload}");
     assert!(
         payload["effective_speculative_depth"].as_u64().unwrap_or(0) >= 1,
         "payload: {payload}"
@@ -364,11 +366,15 @@ fn mcp_worktree_merge_batch_captures_stack_restacks_and_respects_keep_landed() {
         .iter()
         .find(|s| s["branch"] == "feat-child")
         .unwrap_or_else(|| panic!("expected feat-child restack step: {payload}"));
-    assert_eq!(child_step["status"], json!("restacked"));
-    assert_ne!(
+    assert_eq!(child_step["status"], json!("suggested"));
+    assert_eq!(
         git(&repo_a, &["rev-parse", "refs/heads/feat-child"]),
-        child_old_tip
+        child_old_tip,
+        "a landing by an agent must not move feat-child"
     );
+    let stacks = fs::read_to_string(repo_a.join(".git").join("gitpulse").join("stacks.json"))
+        .expect("where feat-child was cut is saved");
+    assert!(stacks.contains("feat-child"), "{stacks}");
 
     let outcome = &payload["outcomes"][0];
     assert_eq!(outcome["branch"], json!("feat-parent"));

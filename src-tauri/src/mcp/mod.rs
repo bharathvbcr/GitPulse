@@ -11283,8 +11283,8 @@ fn authorize_mcp_host_command(operation: &str) -> Result<(), String> {
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
     use crate::engine::batch_land::{
-        coordinate_batch_land, default_restack_mode, headless_worktree_free, BatchLandHooks,
-        BatchLandLane, BatchLandOutcome,
+        coordinate_batch_land, default_restack_mode, BatchLandHooks, BatchLandLane,
+        BatchLandOutcome,
     };
 
     let route = HostRoute::tool(McpTool::WorktreeMergeBatch, false);
@@ -11309,9 +11309,6 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     let gate_merge =
         |argv: &crate::harness::GateArgv<'_>| route.guard(&a.repo_path, argv).map(drop);
     let restack_mode_now = || default_restack_mode(&a.repo_path);
-    let restack_gate =
-        |argv: &crate::harness::GateArgv<'_>| route.guard(&a.repo_path, argv).map(drop);
-    let worktree_free = |path: &str| headless_worktree_free(&a.repo_path, path);
 
     let teardown = |repo: &std::path::Path,
                     repo_path: &str,
@@ -11442,13 +11439,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         }
     };
 
-    let mut hooks = BatchLandHooks::new(
-        &gate_merge,
-        &restack_mode_now,
-        &restack_gate,
-        &worktree_free,
-    )
-    .with_route(route);
+    let mut hooks = BatchLandHooks::new(&gate_merge, &restack_mode_now).with_route(route);
     hooks.teardown_lane = Some(&teardown);
 
     let result = coordinate_batch_land(
