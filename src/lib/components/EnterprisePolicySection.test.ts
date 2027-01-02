@@ -209,7 +209,8 @@ describe("the Updates page under an organization policy", () => {
     expect(refresh).toMatch(/catch \(error\) \{\s*updaterChannelError = formatError\(error\);/);
     // What the install can do is still known, so going back stays possible.
     expect(refresh).not.toContain("updaterChannelStatus.set(null)");
-    expect(source).toContain("if (updaterActionBusy || !canRollBack) return;");
+    expect(source).toContain("updaterActionBusy || !canRollBack || !updaterChannelInfo?.rollback_available");
+    expect(source).toContain("if (rollbackDisabled) return;");
     expect(source).toContain("Couldn't read the release channel: {updaterChannelError}");
   });
 });

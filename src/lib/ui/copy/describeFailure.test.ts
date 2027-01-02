@@ -359,7 +359,7 @@ describe("describeError and runtime faults", () => {
 
   it("App's repo:operation forwarder mirrors through the same guard, not diagnostics.error", () => {
     const app = readFileSync(new URL("../../../App.svelte", import.meta.url), "utf8");
-    expect(app).toContain('mirrorUserFacingError("repo:operation", err)');
+    expect(app).toContain('mirrorUserFacingError("repo:operation", notice.message)');
     expect(app).not.toContain('diagnostics.error("repo:operation"');
   });
 

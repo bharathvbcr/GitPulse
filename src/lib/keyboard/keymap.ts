@@ -697,8 +697,10 @@ export function overrideProblem(
   if (spec.scope === "global" && !modified && !BARE_FUNCTION_KEY.test(key)) {
     return "needs Cmd, Ctrl or Alt (a bare key would take over typing)";
   }
+  // Only a view's own action: a global one could hand the chord to the native menu,
+  // which would then take it from every text field.
   const isNavKey = key.startsWith("arrow") || key === "pageup" || key === "pagedown" || key === "home" || key === "end";
-  if (spec.allowInInput && !meta && !ctrl && !(alt && isNavKey) && !BARE_FUNCTION_KEY.test(key)) {
+  if (spec.allowInInput && !meta && !ctrl && !(alt && isNavKey && spec.scope !== "global") && !BARE_FUNCTION_KEY.test(key)) {
     return "this shortcut works while typing, so it needs Cmd or Ctrl";
   }
   const onlyPrimary = (meta !== ctrl) && !alt && !shift;
