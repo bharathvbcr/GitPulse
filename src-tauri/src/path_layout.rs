@@ -241,8 +241,8 @@ pub fn runtime_dir() -> Option<PathBuf> {
 }
 
 /// The folders under [`state_dir`] that hold the records of each repository.
-pub(crate) const CAMPAIGN_RECORDS: &str = "campaigns";
-pub(crate) const RESTACK_RECORDS: &str = "restacks";
+pub const CAMPAIGN_RECORDS: &str = "campaigns";
+pub const RESTACK_RECORDS: &str = "restacks";
 
 /// `<state_dir>/<kind>/<key of the repository>`: where the records of `kind` for the
 /// repository with this shared Git directory are, out of reach of a contained agent.
@@ -255,10 +255,34 @@ pub(crate) fn repo_records_dir(kind: &str, git_common_dir: &Path) -> Result<Path
     let state = state_dir().ok_or(
         "Waylode has no state directory for its records; set HOME or WAYLODE_STATE_DIR to a full path",
     )?;
+    repo_records_dir_in(&state, kind, git_common_dir)
+}
+
+/// `<state_dir>/<kind>/<key of the repository>` for an explicit `state_dir`, keyed by
+/// the SHA-256 of `git_common_dir`'s canonical path. Used by workspace migration and
+/// pack callers that target a specific profile directory.
+pub fn repo_records_dir_in(
+    state_dir: &Path,
+    kind: &str,
+    git_common_dir: &Path,
+) -> Result<PathBuf, String> {
     let canonical = crate::engine::process::canonicalize_plain(git_common_dir)
         .map_err(|e| format!("cannot resolve {}: {e}", git_common_dir.display()))?;
-    let key = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
-    Ok(state.join(kind).join(format!("{key:x}")))
+    Ok(repo_records_dir_lexical_in(state_dir, kind, &canonical))
+}
+
+/// `<state_dir>/<kind>/<key of the repository>` for an explicit `state_dir`, keyed by
+/// the SHA-256 of `git_common_dir` lexically without touching the filesystem.
+///
+/// Used by workspace rebinding so it can locate saved records under the old repository
+/// key even after `old_root` has already been moved or removed from disk.
+pub fn repo_records_dir_lexical_in(state_dir: &Path, kind: &str, git_common_dir: &Path) -> PathBuf {
+    let plain = match git_common_dir.to_str() {
+        Some(text) => PathBuf::from(crate::engine::process::plain_path_text(text)),
+        None => git_common_dir.to_path_buf(),
+    };
+    let key = Sha256::digest(plain.as_os_str().as_encoded_bytes());
+    state_dir.join(kind).join(format!("{key:x}"))
 }
 
 /// Where the locks live that let one process at a time own a profile: the
