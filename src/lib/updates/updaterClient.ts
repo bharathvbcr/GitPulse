@@ -61,6 +61,10 @@ export interface UpdaterChannelStatus {
   self_swap_supported: boolean;
   /** Absent, never null, when nothing is staged (`skip_serializing_if`). */
   staged_version?: string;
+  /** True when `swap-state.json` records a verified swap with an existing backup. */
+  rollback_available: boolean;
+  /** Absent, never null, when no rollback backup is available (`skip_serializing_if`). */
+  rollback_version?: string;
 }
 
 export interface StagedUpdate {
@@ -154,6 +158,22 @@ export function resetUpdaterStateForTests(): void {
 
 /** The last channel status read from Rust; null until one was. */
 export const updaterChannelStatus = writable<UpdaterChannelStatus | null>(null);
+
+/**
+ * Resolves the active release channel in `"beta" | "stable"` form, preferring
+ * the canonical Rust `updaterChannelStatus` snapshot when hydrated and falling
+ * back cleanly to `fallbackIncludeBetas` (defaulting to `"stable"`) before
+ * hydration or in non-Tauri environments.
+ */
+export function resolveActiveUpdateChannel(
+  status: UpdaterChannelStatus | null | undefined,
+  fallbackIncludeBetas = false,
+): "beta" | "stable" {
+  if (status?.channel) {
+    return status.channel.endsWith("beta") ? "beta" : "stable";
+  }
+  return fallbackIncludeBetas ? "beta" : "stable";
+}
 
 /**
  * Whether this install may be updated in place. Only the headless Linux suite

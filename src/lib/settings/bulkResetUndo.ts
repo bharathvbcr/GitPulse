@@ -15,10 +15,12 @@ const PRESET_LABELS: Record<KeymapPresetId, string> = {
 /**
  * Resets a Settings section immediately and posts an Undo toast carrying the
  * captured prior values so an accidental click can be reversed in one click.
+ * `alsoUndo` puts back what the reset changed outside the preferences.
  */
 export function resetSectionWithUndo(
   sectionLabel: string,
   fields: ReadonlyArray<keyof InterfacePrefs>,
+  alsoUndo?: () => void,
 ): string {
   const snapshot = interfaceStore.resetSection(fields);
   return toastStore.add({
@@ -28,6 +30,7 @@ export function resetSectionWithUndo(
       label: "Undo",
       onClick: () => {
         interfaceStore.applySettingsPatch(snapshot);
+        alsoUndo?.();
       },
     },
   });

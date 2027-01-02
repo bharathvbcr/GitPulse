@@ -86,6 +86,7 @@
     getUpdaterChannelStatus,
     getUpdaterReadiness,
     onUpdaterStatusChanged,
+    resolveActiveUpdateChannel,
     rollbackLastUpdateSwap,
     setUpdaterChannel,
     stageVerifiedUpdate,
@@ -755,7 +756,7 @@
   /** A channel the organization pins is the one Rust checks, whatever the preference says. */
   let activeUpdateChannel = $derived(
     $enterprisePolicyStore.status?.pinned_channel ??
-      ($interfaceStore.includeBetaUpdates ? "beta" : "stable"),
+      resolveActiveUpdateChannel($updaterChannelStatus, $interfaceStore.includeBetaUpdates),
   );
   let displayedUpdate = $derived.by(() => {
     const candidate = manualUpdateResult ?? $lastUpdateCheck;
@@ -821,6 +822,9 @@
    * read, and going back must stay possible then: a rejected policy fails that read.
    */
   let canRollBack = $derived(canUpdateInPlace(updaterChannelInfo));
+  let rollbackDisabled = $derived(
+    updaterActionBusy || !inPlaceUpdates || !updaterChannelInfo?.rollback_available,
+  );
   let applyStagedDisabled = $derived(
     updaterActionBusy ||
       restriction.updatesOff ||
@@ -924,6 +928,10 @@
       const info = await getUpdaterChannelStatus();
       updaterChannelError = null;
       updaterChannelStatus.set(info);
+      const isBeta = info.channel.endsWith("beta");
+      if ($interfaceStore.includeBetaUpdates !== isBeta) {
+        interfaceStore.setIncludeBetaUpdates(isBeta);
+      }
       if (canUpdateInPlace(info) && info.staged_version) {
         try {
           updaterReadiness = await getUpdaterReadiness();
@@ -946,7 +954,10 @@
       updaterChannelError = null;
       updaterChannelStatus.set(info);
       updaterReadiness = null;
-      interfaceStore.setIncludeBetaUpdates(channel === "oss-beta");
+      const isBeta = info.channel.endsWith("beta");
+      if ($interfaceStore.includeBetaUpdates !== isBeta) {
+        interfaceStore.setIncludeBetaUpdates(isBeta);
+      }
       updaterActionMessage = `Switched release channel to ${info.channel}.`;
     } catch (error) {
       updaterActionError = formatError(error);
@@ -1004,7 +1015,16 @@
   }
 
   async function runRollbackLastSwap() {
-    if (updaterActionBusy || !canRollBack) return;
+    if (rollbackDisabled) return;
+    const previousVersion = updaterChannelInfo?.rollback_version;
+    const targetLabel = previousVersion ? `Waylode ${previousVersion}` : "the previous version";
+    const confirmed = await askConfirm({
+      title: "Rollback last update swap?",
+      message: `This will replace the current binaries with the saved backup of ${targetLabel}. Restart Waylode after rollback completes.`,
+      confirmLabel: previousVersion ? `Rollback to ${previousVersion}` : "Rollback",
+      destructive: true,
+    });
+    if (!confirmed) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
@@ -1018,6 +1038,22 @@
     } finally {
       updaterActionBusy = false;
     }
+  }
+
+  async function resetSettingsSection(entry: { id: SettingsSectionId; label: string }) {
+    const sectionId = entry.id;
+    if (!SECTION_RESET_FIELDS[sectionId]) return;
+    // The release channel is Rust's to keep, so the reset and its Undo go there.
+    if (sectionId === "updates" && isTauri()) {
+      const before = updaterChannelInfo?.channel;
+      const switches = !restriction.channelLocked && (!before || before === "oss-beta");
+      resetSectionWithUndo(entry.label, ["checkForUpdates"], () => {
+        if (switches && before === "oss-beta") void switchUpdaterChannel(before);
+      });
+      if (switches) await switchUpdaterChannel("oss-stable");
+      return;
+    }
+    resetSectionWithUndo(entry.label, SECTION_RESET_FIELDS[entry.id]!);
   }
 
   async function runManualUpdateCheck() {
@@ -1467,7 +1503,7 @@
                     type="button"
                     class="gp-btn shrink-0"
                     data-size="sm"
-                    onclick={() => resetSectionWithUndo(entry.label, SECTION_RESET_FIELDS[entry.id]!)}
+                    onclick={() => void resetSettingsSection(entry)}
                   >
                     <RotateCcw size={11} />
                     <span>Reset section</span>
@@ -2664,7 +2700,7 @@
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"
-                  hidden={!any(["update-check", "update-betas", "update-now"])}
+                  hidden={!any(["update-check", "update-betas", "update-now", "update-oss-updater"])}
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <h3 class="gp-label">Releases</h3>
@@ -2709,8 +2745,8 @@
                       description="Off by default. When on, a check also tells you about betas, which come before each stable release and get less testing. Applies to automatic checks and Check now."
                       ariaLabel="Include beta releases in update checks"
                       checked={activeUpdateChannel.endsWith("beta")}
-                      disabled={restriction.channelLocked}
-                      onchange={(next) => interfaceStore.setIncludeBetaUpdates(next)}
+                      disabled={updaterActionBusy || restriction.channelLocked}
+                      onchange={(next) => void switchUpdaterChannel(next ? "oss-beta" : "oss-stable")}
                     />
                   </div>
 
@@ -2779,6 +2815,7 @@
                     </div>
                   {/if}
 
+                  <div data-setting="update-oss-updater" hidden={!shown("update-oss-updater")}>
                   <div
                     class="mt-1 rounded-xl border border-edge bg-background/60 p-3.5 flex flex-col gap-3 text-micro"
                     data-updater-panel="oss"
@@ -2895,7 +2932,7 @@
                       {/if}
                       <button
                         type="button"
-                        disabled={updaterActionBusy}
+                        disabled={rollbackDisabled}
                         onclick={runRollbackLastSwap}
                         class="gp-btn"
                         data-size="sm"
@@ -2931,6 +2968,7 @@
                         </button>
                       </div>
                     {/if}
+                  </div>
                   </div>
 
                   {#if installGuidance && displayedUpdate}
