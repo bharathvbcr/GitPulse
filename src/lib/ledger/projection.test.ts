@@ -165,11 +165,16 @@ describe("mergeEvents", () => {
         event({ id: 2, action: "session.state", object: "working" }),
         event({ id: 6, action: "session.context", object: "line-uuid" }),
         event({ id: 7, action: "session.tool_error", object: "toolu_1", outcome: "failed" }),
+        event({ id: 8, action: "trace.replay", object: "event:01J", outcome: "failed" }),
         event({ id: 3, action: "session.command", object: "cargo test" }),
+        event({ id: 9, action: "campaign.step", object: "camp-1/verify", outcome: "failed" }),
       ],
       100,
     );
-    expect(merged.map((action) => action.label)).toEqual(["cargo test"]);
+    expect(merged).toHaveLength(2);
+    expect(merged[0].label).toBe("cargo test");
+    expect(merged[1]).toMatchObject({ id: 9, ok: false });
+    expect(merged[1].label).toContain("camp-1/verify");
     // Nothing but timeline rows arrived: the list is the one it was.
     const first = mergeEvents([], [event({ id: 4 })], 100);
     expect(mergeEvents(first, [event({ id: 5, action: "session.usage" })], 100)).toBe(first);

@@ -7,13 +7,15 @@
 //! is a function in [`analyze`]'s list and says in words what it saw. Reading alone never gets a
 //! suspect past `suspected`; replays do ([`super::trials`]).
 //!
-//! Inputs are compared within one agent's own steps (a session, or one subagent of it), between the
-//! last step that passed and the first failure. When the same step failed the same way several times
-//! in a row, the first time is the failure that is explained and the later ones are symptoms.
+//! Inputs are compared within one agent's own steps (a session, or one subagent of it), or within
+//! one campaign's, between the last step that passed and the first failure, and only as far as the
+//! same kind of record showed both ([`ShownBy`]). When the same step failed the same way several
+//! times in a row, the first time is the failure that is explained and the later ones are symptoms.
 
-use super::inputs::InputKind;
+use super::inputs::{InForce, InputKind, ShownBy};
 use super::links::{Link, LinkKind};
 use super::trials::{self, Arm, Summary, Trial, Verdict};
+use crate::campaigns::FailureStage;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -112,8 +114,8 @@ impl Outcome {
     }
 }
 
-/// The `error_class` of a `session.tool_error` row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// The `error_class` of a `session.tool_error` row, or the stage a campaign step failed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
     SchemaValidation,
     UnknownTool,
@@ -124,6 +126,8 @@ pub enum ErrorClass {
     ContextLimit,
     CommandFailed,
     Other,
+    /// As the campaign recorded it. Never read from an error's text.
+    Stage(FailureStage),
 }
 
 impl ErrorClass {
@@ -151,12 +155,24 @@ impl ErrorClass {
             Self::ContextLimit => "context_limit",
             Self::CommandFailed => "command_failed",
             Self::Other => "other",
+            Self::Stage(stage) => stage.as_str(),
         }
     }
 
+    /// The class a `session.tool_error` row names.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|c| c.as_str() == text)
+    }
+
+    /// Whether the tools the agent was given can be behind it.
+    fn is_about_tools(self) -> bool {
+        matches!(self, Self::SchemaValidation | Self::UnknownTool)
+    }
+
+    /// Whether changed files can be behind it.
+    fn is_about_files(self) -> bool {
+        matches!(self, Self::CommandFailed | Self::NotFound)
     }
 }
 
@@ -202,7 +218,7 @@ pub struct Step {
     pub outcome: Outcome,
     pub error_class: Option<ErrorClass>,
     /// The inputs in force when it ran.
-    pub inputs: super::inputs::InputSet,
+    pub inputs: InForce,
     pub causes: Vec<Link>,
     /// The sessions that received it, and when.
     pub delivered: Vec<(String, u64)>,
@@ -213,6 +229,8 @@ pub struct Step {
     pub changes_code: bool,
     /// Whether it has no result by nature: it only records which inputs were in force.
     pub only_inputs: bool,
+    /// A campaign step that was blocked: its causes are the steps that stopped it.
+    pub never_ran: bool,
 }
 
 impl Step {
@@ -229,13 +247,14 @@ impl Step {
             label: String::new(),
             outcome: Outcome::Unknown,
             error_class: None,
-            inputs: super::inputs::InputSet::default(),
+            inputs: InForce::default(),
             causes: Vec::new(),
             delivered: Vec::new(),
             made_by: Vec::new(),
             standing: None,
             changes_code: false,
             only_inputs: false,
+            never_ran: false,
         }
     }
 
@@ -354,25 +373,37 @@ struct View<'a> {
     first: usize,
     /// How many times it failed this way, the last one included.
     repeats: usize,
-    /// The steps of the failing agent before `first`, oldest first, and `first`.
+    /// The steps of the failing agent before `first`, or those of its campaign that it depends on,
+    /// oldest first, and `first`.
     scope: Vec<usize>,
     /// The last of them that is known to have passed.
     last_ok: Option<usize>,
     /// Where each input changed within `scope`, oldest first.
-    changes: BTreeMap<InputKind, Vec<usize>>,
+    changes: BTreeMap<(InputKind, ShownBy), Vec<usize>>,
     /// The steps behind the failure by links, handoffs and messages, and how many links back.
     path: BTreeMap<usize, u32>,
     gaps: BTreeSet<String>,
     cut: bool,
 }
 
-/// Inputs that change in ordinary work: each turn has its own prompt, each commit its own state.
-/// Such a change matters only between the last step that passed and the failure.
-fn is_moving(kind: InputKind) -> bool {
-    matches!(kind, InputKind::Prompt | InputKind::CodeState)
+/// Inputs that change in ordinary work: each turn has its own prompt, each commit its own state,
+/// and loading a tool adds to the record of them. Such a change matters only between the last step
+/// that passed and the failure.
+fn is_moving(kind: InputKind, by: ShownBy) -> bool {
+    matches!(kind, InputKind::Prompt | InputKind::CodeState) || by == ShownBy::LoadedTools
 }
 
-fn name_of(kind: InputKind) -> &'static str {
+fn name_of(kind: InputKind, by: ShownBy) -> &'static str {
+    match by {
+        ShownBy::Instructions => return "instruction files",
+        ShownBy::SavedMemory => return "saved memory",
+        ShownBy::LoadedTools => return "record of loaded tools",
+        ShownBy::CampaignFiles => return "memory files of the worktree",
+        ShownBy::CampaignAgent { .. } if kind == InputKind::ToolSchema => {
+            return "names of the tools"
+        }
+        _ => {}
+    }
     match kind {
         InputKind::Prompt => "prompt",
         InputKind::ToolSchema => "tool schemas",
@@ -445,15 +476,19 @@ impl<'a> View<'a> {
         }
         let failure = *by_link.get(&failed.id)?;
 
-        let mut scope: Vec<usize> = (0..failure)
-            .filter(|i| {
-                let step = steps[*i];
-                failed.is_of_a_session()
-                    && step.is_of_a_session()
-                    && step.session == failed.session
-                    && step.subagent == failed.subagent
-            })
-            .collect();
+        let mut scope: Vec<usize> = if failed.id.kind == LinkKind::CampaignNode {
+            depended_on(&steps, &by_link, failure)
+        } else {
+            (0..failure)
+                .filter(|i| {
+                    let step = steps[*i];
+                    failed.is_of_a_session()
+                        && step.is_of_a_session()
+                        && step.session == failed.session
+                        && step.subagent == failed.subagent
+                })
+                .collect()
+        };
         let (mut first, mut repeats) = (failure, 1);
         if failed.outcome == Outcome::Failed {
             for &i in scope.iter().rev() {
@@ -472,19 +507,16 @@ impl<'a> View<'a> {
             .find(|i| steps[*i].outcome == Outcome::Ok);
         scope.push(first);
 
-        let mut changes: BTreeMap<InputKind, Vec<usize>> = BTreeMap::new();
-        for kind in InputKind::ALL {
-            let mut before: Option<usize> = None;
-            for &i in &scope {
-                if steps[i].inputs.get(kind).is_none() {
-                    continue;
+        let mut changes: BTreeMap<(InputKind, ShownBy), Vec<usize>> = BTreeMap::new();
+        let mut before: BTreeMap<(InputKind, ShownBy), usize> = BTreeMap::new();
+        for &i in &scope {
+            for (kind, by) in steps[i].inputs.sources() {
+                let changed = before.insert((kind, by), i).is_some_and(|b| {
+                    steps[b].inputs.same_by(&steps[i].inputs, kind, by) == Some(false)
+                });
+                if changed {
+                    changes.entry((kind, by)).or_default().push(i);
                 }
-                if before
-                    .is_some_and(|b| steps[b].inputs.same(&steps[i].inputs, kind) == Some(false))
-                {
-                    changes.entry(kind).or_default().push(i);
-                }
-                before = Some(i);
             }
         }
 
@@ -602,6 +634,10 @@ impl<'a> View<'a> {
     /// Names what the comparison could not see.
     fn note_gaps(&mut self) {
         let (failed, first) = (self.at(self.failure), self.at(self.first));
+        if failed.never_ran {
+            return;
+        }
+        let of_campaign = failed.id.kind == LinkKind::CampaignNode;
         let mut gaps = Vec::new();
         for kind in InputKind::ALL {
             let name = kind.as_str();
@@ -616,10 +652,32 @@ impl<'a> View<'a> {
                 (None, None) => "at the failed step or at the last step that passed",
                 (None, _) => "at the last step that passed",
                 (_, None) => "at the failed step",
+                // Each campaign step has its own prompt and commit, so there is nothing to compare.
+                (Some(_), Some(_))
+                    if of_campaign && matches!(kind, InputKind::Prompt | InputKind::CodeState) =>
+                {
+                    continue
+                }
                 (Some(_), Some(_)) => {
-                    if ok.inputs.same(&first.inputs, kind).is_none() {
+                    let shown: BTreeSet<_> = ok.inputs.sources().collect();
+                    let new: Vec<&str> = first
+                        .inputs
+                        .sources()
+                        .filter(|(k, by)| *k == kind && !shown.contains(&(*k, *by)))
+                        .map(|(_, by)| by.as_str())
+                        .collect();
+                    if !kind.is_plain() && ok.inputs.key_id() != first.inputs.key_id() {
                         gaps.push(format!(
                             "input {name} can't be compared: its digests have different keys"
+                        ));
+                    } else if !new.is_empty() {
+                        gaps.push(format!(
+                            "input {name} as {} shows it was not observed at the last step that passed",
+                            new.join(" and ")
+                        ));
+                    } else if ok.inputs.same(&first.inputs, kind).is_none() {
+                        gaps.push(format!(
+                            "input {name} can't be compared: the two steps were recorded in different ways"
                         ));
                     }
                     continue;
@@ -630,7 +688,11 @@ impl<'a> View<'a> {
         if failed.outcome == Outcome::Failed && failed.error_class.is_none() {
             gaps.push("the failed step has no recorded error class".to_string());
         }
-        if !failed.is_of_a_session() {
+        if of_campaign {
+            if self.last_ok.is_none() {
+                gaps.push("no campaign step before the failed one is known to have passed, so its inputs were not compared".to_string());
+            }
+        } else if !failed.is_of_a_session() {
             gaps.push("the failed step belongs to no session, so no earlier steps of its agent were compared".to_string());
         } else if self.last_ok.is_none() {
             gaps.push("no earlier step of this agent is known to have passed".to_string());
@@ -656,18 +718,56 @@ impl<'a> View<'a> {
         ok.inputs.same(&self.at(self.first).inputs, kind)
     }
 
-    /// The last change of `kind` after the last step that passed.
-    fn change_inside(&self, kind: InputKind) -> Option<usize> {
-        let last = *self.changes.get(&kind)?.last()?;
+    /// The same as far as `by` shows it.
+    fn across_by(&self, kind: InputKind, by: ShownBy) -> Option<bool> {
+        let ok = self.at(self.last_ok?);
+        ok.inputs.same_by(&self.at(self.first).inputs, kind, by)
+    }
+
+    /// The last change that `by` shows of `kind` after the last step that passed.
+    fn change_inside(&self, kind: InputKind, by: ShownBy) -> Option<usize> {
+        let last = *self.changes.get(&(kind, by))?.last()?;
         self.last_ok.is_none_or(|ok| last > ok).then_some(last)
     }
 
     /// The step a category's suspect is about when `kind` may be behind the failure.
     fn blamed(&self, kind: InputKind) -> usize {
-        match self.across(kind) {
-            Some(false) => self.change_inside(kind).unwrap_or(self.first),
-            _ => self.first,
+        self.changes
+            .keys()
+            .filter(|(k, by)| *k == kind && self.across_by(kind, *by) == Some(false))
+            .filter_map(|(_, by)| self.change_inside(kind, *by))
+            .max()
+            .unwrap_or(self.first)
+    }
+
+    /// The last step where the record of loaded tools became another one, when the failure is one
+    /// that the tools explain and nothing better shows a change of them. Steps that passed since
+    /// may have used other tools.
+    fn loaded_tools_changed(&self) -> Option<usize> {
+        let kind = InputKind::ToolSchema;
+        let about_tools = self.at(self.failure).error_class?.is_about_tools();
+        let clear = self.changes.keys().any(|(k, by)| {
+            *k == kind && !is_moving(kind, *by) && self.across_by(kind, *by) == Some(false)
+        });
+        let changes = self.changes.get(&(kind, ShownBy::LoadedTools))?;
+        changes.last().copied().filter(|_| about_tools && !clear)
+    }
+
+    /// The steps of the agent that a failed campaign step ran, subagents included, oldest first.
+    fn calls_of_the_agent(&self) -> Vec<usize> {
+        let failed = self.at(self.failure);
+        if failed.id.kind != LinkKind::CampaignNode || failed.session.is_none() {
+            return Vec::new();
         }
+        (0..self.steps.len())
+            .filter(|i| {
+                let step = self.at(*i);
+                matches!(step.id.kind, LinkKind::Event | LinkKind::ToolCall)
+                    && step.session == failed.session
+                    && step.at_ms <= failed.at_ms
+                    && !step.only_inputs
+            })
+            .collect()
     }
 
     /// The failed steps that the failure names as its causes.
@@ -717,7 +817,13 @@ fn judge_class(
         InputKind::Prompt,
         InputKind::CodeState,
     );
+    let loaded = view.loaded_tools_changed().filter(|_| !upstream);
     let verdicts: Vec<(Category, usize, Confidence)> = match class {
+        // The record may differ for another tool, so it does not clear the call itself.
+        ErrorClass::SchemaValidation | ErrorClass::UnknownTool if loaded.is_some() => vec![
+            (Category::ToolSchema, loaded.unwrap_or(step), Medium),
+            (Category::ToolCall, step, Medium),
+        ],
         ErrorClass::SchemaValidation | ErrorClass::UnknownTool => vec![
             (
                 Category::ToolSchema,
@@ -751,6 +857,25 @@ fn judge_class(
             (Category::Code, blamed(code), pick(code, Medium, Low, Low)),
             (Category::ToolCall, step, Low),
         ],
+        ErrorClass::Stage(stage) => match stage {
+            FailureStage::Timeout
+            | FailureStage::Worktree
+            | FailureStage::ProgramRefusal
+            | FailureStage::Launch
+            | FailureStage::Interrupted => vec![(Category::Environment, step, High)],
+            FailureStage::StillRunning | FailureStage::Commit => {
+                vec![(Category::Environment, step, Medium)]
+            }
+            FailureStage::SettledLane => vec![(Category::Code, step, Medium)],
+            FailureStage::NoChange => vec![(Category::Prompt, step, Medium)],
+            FailureStage::VerdictUnreadable => vec![(Category::Prompt, step, Low)],
+            // The rejected work is the step before it: `campaign_dependency`.
+            FailureStage::VerdictFail
+            // Its calls say more: `campaign_calls`.
+            | FailureStage::Turn
+            | FailureStage::Cancelled
+            | FailureStage::Other => Vec::new(),
+        },
         ErrorClass::Other => Vec::new(),
     };
     let whose = if upstream {
@@ -767,7 +892,10 @@ fn judge_class(
             } else {
                 confidence
             },
-            reason: format!("{whose} with the error class {}", class.as_str()),
+            reason: match class {
+                ErrorClass::Stage(stage) => format!("{whose} at the stage {}", stage.as_str()),
+                _ => format!("{whose} with the error class {}", class.as_str()),
+            },
         });
     }
 }
@@ -776,11 +904,14 @@ fn judge_class(
 /// rarely changes, earlier in the session.
 fn changed_input(view: &View, found: &mut Vec<Found>) {
     use Confidence::{High, Low, Medium};
-    for (&kind, changes) in &view.changes {
-        let (name, moving) = (name_of(kind), is_moving(kind));
-        let across = view.across(kind);
-        let inside = view.change_inside(kind).filter(|_| across != Some(true));
-        let (step, confidence, reason) = if let Some(step) = inside {
+    for (&(kind, by), changes) in &view.changes {
+        let (name, moving) = (name_of(kind, by), is_moving(kind, by));
+        let loaded = by == ShownBy::LoadedTools;
+        let across = view.across_by(kind, by);
+        let inside = view
+            .change_inside(kind, by)
+            .filter(|_| across != Some(true));
+        let (step, confidence, mut reason) = if let Some(step) = inside {
             if across == Some(false) {
                 (
                     step,
@@ -800,8 +931,10 @@ fn changed_input(view: &View, found: &mut Vec<Found>) {
             let earlier = changes
                 .iter()
                 .rev()
-                .find(|c| !moving && view.last_ok.is_some_and(|ok| **c <= ok));
-            let Some(&step) = earlier else { continue };
+                .find(|c| !moving && view.last_ok.is_some_and(|ok| **c <= ok))
+                .copied()
+                .or_else(|| view.loaded_tools_changed().filter(|_| loaded));
+            let Some(step) = earlier else { continue };
             let passed = view
                 .scope
                 .iter()
@@ -813,10 +946,15 @@ fn changed_input(view: &View, found: &mut Vec<Found>) {
                 format!("the {name} changed here, earlier in the session; steps that passed since: {passed}"),
             )
         };
+        if loaded {
+            reason.push_str(
+                "; that record is incremental, so this may only mean that other tools were loaded",
+            );
+        }
         found.push(Found {
             category: Category::of(kind),
             step,
-            confidence,
+            confidence: if loaded { Low } else { confidence },
             reason,
         });
     }
@@ -852,7 +990,8 @@ fn doubtful_handoff(view: &View, found: &mut Vec<Found>) {
             continue;
         }
         let (confidence, what) = if step.outcome == Outcome::Failed {
-            (Confidence::Medium, "ended as failed")
+            // Failed, or declined: the label has the word.
+            (Confidence::Medium, "ended without its work done")
         } else if step.standing == Some(Standing::Unverified) {
             (Confidence::Low, "has a result that was not verified")
         } else {
@@ -873,6 +1012,7 @@ fn campaign_dependency(view: &View, found: &mut Vec<Found>) {
     if failed.id.kind != LinkKind::CampaignNode {
         return;
     }
+    let rejected = failed.error_class == Some(ErrorClass::Stage(FailureStage::VerdictFail));
     for cause in &failed.causes {
         let Some(&i) = view.by_link.get(cause) else {
             continue;
@@ -880,8 +1020,19 @@ fn campaign_dependency(view: &View, found: &mut Vec<Found>) {
         if cause.kind != LinkKind::CampaignNode || i == view.failure {
             continue;
         }
-        let (confidence, reason) = if view.at(i).outcome == Outcome::Failed {
+        let (confidence, reason) = if failed.never_ran {
+            let reason = match view.at(i).outcome {
+                Outcome::Failed => "the failed step never ran, because this campaign step failed",
+                _ => "the failed step never ran, because this campaign step did not pass",
+            };
+            (Confidence::High, reason)
+        } else if view.at(i).outcome == Outcome::Failed {
             (Confidence::Medium, "the campaign step it depends on failed")
+        } else if rejected {
+            (
+                Confidence::High,
+                "the verifier rejected what this campaign step left",
+            )
         } else {
             (Confidence::Low, "it works on what this campaign step left")
         };
@@ -894,12 +1045,54 @@ fn campaign_dependency(view: &View, found: &mut Vec<Found>) {
     }
 }
 
+/// The tool calls of the agent a campaign step ran. An agent goes on after most failed calls, so
+/// only one that nothing passed after counts for more.
+fn campaign_calls(view: &View, found: &mut Vec<Found>) {
+    let calls = view.calls_of_the_agent();
+    let ended = |stage| view.at(view.failure).error_class == Some(ErrorClass::Stage(stage));
+    let Some(&last) = calls.last() else { return };
+    if ended(FailureStage::Timeout) && view.at(last).outcome == Outcome::Unknown {
+        found.push(Found {
+            category: Category::ToolCall,
+            step: last,
+            confidence: Confidence::Medium,
+            reason: "no result is recorded for the last tool call before the time ran out".into(),
+        });
+    }
+    let failed = calls
+        .iter()
+        .rev()
+        .copied()
+        .find(|i| view.at(*i).outcome == Outcome::Failed);
+    let Some(step) = failed else { return };
+    let (confidence, reason) = if step == last && ended(FailureStage::Turn) {
+        (
+            Confidence::Medium,
+            "the last tool call of this step's agent failed",
+        )
+    } else {
+        (Confidence::Low, "a tool call of this step's agent failed")
+    };
+    found.push(Found {
+        category: Category::ToolCall,
+        step,
+        confidence,
+        reason: reason.to_string(),
+    });
+    if let Some(class) = view.at(step).error_class.filter(|_| step == last) {
+        judge_class(view, class, step, true, found);
+    }
+}
+
 /// Another session changed files of the same checkout between the last step that passed and the
 /// failure.
 fn code_moved_by_another_session(view: &View, found: &mut Vec<Found>) {
     let (Some(ok), failed) = (view.last_ok, view.at(view.first)) else {
         return;
     };
+    if !failed.is_of_a_session() {
+        return;
+    }
     let moved: Vec<usize> = (ok + 1..view.first)
         .filter(|i| {
             let step = view.at(*i);
@@ -910,10 +1103,11 @@ fn code_moved_by_another_session(view: &View, found: &mut Vec<Found>) {
         })
         .collect();
     let Some(&step) = moved.first() else { return };
-    let confidence = if view.across(InputKind::CodeState) == Some(false) {
-        Confidence::Medium
-    } else {
-        Confidence::Low
+    let about_files = failed.error_class.is_some_and(ErrorClass::is_about_files);
+    let confidence = match view.across(InputKind::CodeState) {
+        Some(false) => Confidence::Medium,
+        None if about_files => Confidence::Medium,
+        _ => Confidence::Low,
     };
     found.push(Found {
         category: Category::Code,
@@ -952,13 +1146,23 @@ fn repeated_failure(view: &View, merged: &mut Merged) {
 
 /// The earliest step where something that matters went another way.
 fn first_divergence(view: &View) -> Option<(usize, String)> {
+    let failed = view.at(view.failure);
+    if failed.never_ran {
+        let stopped_by = failed.causes.iter().filter_map(|c| view.by_link.get(c));
+        let first = stopped_by.copied().min()?;
+        return Some((first, "this campaign step did not pass".into()));
+    }
     let mut candidates: Vec<(usize, String)> = Vec::new();
-    for (&kind, changes) in &view.changes {
-        let first = changes
-            .iter()
-            .copied()
-            .find(|c| !is_moving(kind) || view.last_ok.is_none_or(|ok| *c > ok));
-        candidates.extend(first.map(|i| (i, format!("the {} changed", name_of(kind)))));
+    for (&(kind, by), changes) in &view.changes {
+        let first = if by == ShownBy::LoadedTools {
+            view.loaded_tools_changed()
+        } else {
+            changes
+                .iter()
+                .copied()
+                .find(|c| !is_moving(kind, by) || view.last_ok.is_none_or(|ok| *c > ok))
+        };
+        candidates.extend(first.map(|i| (i, format!("the {} changed", name_of(kind, by)))));
     }
     if view.first != view.failure {
         candidates.push((view.first, "the same failure happened here first".into()));
@@ -987,6 +1191,12 @@ fn first_divergence(view: &View) -> Option<(usize, String)> {
 /// The one input to change in a replay, and what to hold.
 fn swap(view: &View, category: Category, step: usize) -> String {
     let at = view.at(step);
+    if view.at(view.failure).never_ran {
+        return format!(
+            "The failed step never ran, so there is nothing of it to replay. Ask about {} instead.",
+            at.id
+        );
+    }
     let rest = "and keep everything else as it was";
     let before = |what: &str| {
         format!(
@@ -1013,6 +1223,10 @@ fn swap(view: &View, category: Category, step: usize) -> String {
             format!("Replay the failed step with a shorter prompt and context, {rest}.")
         }
         Category::Prompt => before("prompt"),
+        Category::Code if at.id.kind == LinkKind::CampaignNode && step != view.failure => format!(
+            "Replay the failed step on other work in place of what {} left, {rest}.",
+            at.id
+        ),
         Category::Code => match view.last_ok {
             Some(ok) => format!(
                 "Replay the failed step on the files as they were at {}, {rest}.",
@@ -1024,15 +1238,42 @@ fn swap(view: &View, category: Category, step: usize) -> String {
             "Replay from the step before {} with corrected arguments for that one call, {rest}.",
             at.id
         ),
+        Category::Environment
+            if matches!(at.error_class, Some(ErrorClass::Stage(stage)) if stage != FailureStage::Timeout) =>
+        {
+            format!("Put right what stopped {} and replay it, {rest}.", at.id)
+        }
         Category::Environment => format!(
             "Replay the failed step later or with a longer time limit, {rest}."
         ),
     }
 }
 
-/// The time of the last step that passed and of the first failure, when both are known.
+/// The campaign steps that the one at `failure` depends on, through any number of steps, oldest
+/// first. None for one that never ran: it had no inputs.
+fn depended_on(steps: &[&Step], by_link: &HashMap<&Link, usize>, failure: usize) -> Vec<usize> {
+    let mut found = BTreeSet::new();
+    let mut from = vec![failure];
+    if steps[failure].never_ran {
+        from.clear();
+    }
+    while let Some(i) = from.pop() {
+        for cause in &steps[i].causes {
+            let before = by_link.get(cause).copied();
+            let before = before.filter(|b| *b < failure && cause.kind == LinkKind::CampaignNode);
+            from.extend(before.filter(|b| found.insert(*b)));
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The time of the last step that passed and of the first failure, when the failure is a session's
+/// and both are known.
 pub(crate) fn window(trace: &Trace) -> Option<(u64, u64)> {
     let view = View::new(trace)?;
+    if !view.at(view.first).is_of_a_session() {
+        return None;
+    }
     Some((view.at(view.last_ok?).at_ms, view.at(view.first).at_ms))
 }
 
@@ -1056,14 +1297,21 @@ pub fn analyze(trace: &Trace, trials: &[Trial]) -> Analysis {
     };
 
     let mut found = Vec::new();
-    for rule in [
-        explicit_error,
-        changed_input,
-        doubtful_statement,
-        doubtful_handoff,
-        campaign_dependency,
-        code_moved_by_another_session,
-    ] {
+    let rules: &[fn(&View, &mut Vec<Found>)] = if view.at(view.failure).never_ran {
+        // What is behind the step that stopped it is that step's own answer.
+        &[campaign_dependency]
+    } else {
+        &[
+            explicit_error,
+            changed_input,
+            doubtful_statement,
+            doubtful_handoff,
+            campaign_dependency,
+            campaign_calls,
+            code_moved_by_another_session,
+        ]
+    };
+    for rule in rules {
         rule(&view, &mut found);
     }
     let mut merged = Merged::new();

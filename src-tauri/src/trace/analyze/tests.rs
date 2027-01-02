@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::trace::digest::TraceKey;
-use crate::trace::inputs::InputSet;
+use crate::trace::inputs::{InForce, InputSet, ShownBy};
 
 fn link(text: &str) -> Link {
     Link::parse(text).expect("a link")
@@ -18,17 +18,17 @@ fn step(n: u64, label: &str, outcome: Outcome) -> Step {
     step
 }
 
-fn inputs(pairs: &[(InputKind, &str)]) -> InputSet {
+fn inputs(pairs: &[(InputKind, &str)]) -> InForce {
     let key = TraceKey::fixed(1);
     let mut set = InputSet::default();
     for (kind, value) in pairs {
         set.digest(&key, *kind, &[value.as_bytes()]);
         set.plain(*kind, value);
     }
-    set
+    InForce::of(ShownBy::Prompt, &set)
 }
 
-fn all_same() -> InputSet {
+fn all_same() -> InForce {
     inputs(&InputKind::ALL.map(|kind| (kind, "same")))
 }
 
@@ -58,7 +58,7 @@ fn confidence(analysis: &Analysis, category: Category) -> Option<Confidence> {
 }
 
 /// A step that passed on `before`, and one that failed with `class` on `after`.
-fn pair(class: ErrorClass, before: InputSet, after: InputSet) -> Analysis {
+fn pair(class: ErrorClass, before: InForce, after: InForce) -> Analysis {
     let mut ok = step(1, "Bash: a", Outcome::Ok);
     ok.inputs = before;
     let mut failed = step(2, "Bash: b", Outcome::Failed);
@@ -80,7 +80,7 @@ fn each_error_class_points_to_its_own_category() {
         (NotFound, Category::ToolCall),
         (CommandFailed, Category::Code),
     ] {
-        let analysis = pair(class, InputSet::default(), InputSet::default());
+        let analysis = pair(class, InForce::default(), InForce::default());
         assert!(
             confidence(&analysis, category).is_some(),
             "{class:?}: {:?}",
@@ -91,7 +91,7 @@ fn each_error_class_points_to_its_own_category() {
             .iter()
             .all(|s| s.status == Status::Suspected && !s.evidence.is_empty()));
     }
-    let other = pair(Other, InputSet::default(), InputSet::default());
+    let other = pair(Other, InForce::default(), InForce::default());
     assert!(other.suspects.is_empty());
 }
 
@@ -105,7 +105,7 @@ fn an_input_seen_to_be_the_same_lowers_its_category_and_an_unseen_one_does_not()
     );
     assert!(!same.gaps.iter().any(|gap| gap.starts_with("input")));
 
-    let unseen = pair(class, all_same(), InputSet::default());
+    let unseen = pair(class, all_same(), InForce::default());
     assert_eq!(
         confidence(&unseen, Category::Permission),
         Some(Confidence::High)
@@ -136,7 +136,7 @@ fn digests_of_two_keys_are_a_gap_and_not_a_change() {
     let analysis = pair(
         ErrorClass::Other,
         inputs(&[(InputKind::Memory, "same")]),
-        other,
+        InForce::of(ShownBy::Prompt, &other),
     );
     assert!(analysis.suspects.is_empty(), "{:?}", summary(&analysis));
     assert!(analysis
@@ -422,6 +422,99 @@ fn a_campaign_step_suspects_the_step_it_depends_on() {
             Confidence::Low
         )]
     );
+}
+
+/// The steps of one campaign, the last of which failed at `stage`. `seen` is what each ran on.
+fn campaign(stage: FailureStage, seen: [InForce; 2]) -> Analysis {
+    let [before, after] = seen;
+    let mut author = Step::new(link("campaign:c/impl"), 1);
+    author.outcome = Outcome::Ok;
+    author.inputs = before;
+    let mut verifier = Step::new(link("campaign:c/verify"), 2);
+    verifier.outcome = Outcome::Failed;
+    verifier.error_class = Some(ErrorClass::Stage(stage));
+    verifier.causes = vec![link("campaign:c/impl")];
+    verifier.inputs = after;
+    read(vec![verifier, author], "campaign:c/verify")
+}
+
+#[test]
+fn the_stage_of_a_campaign_step_points_to_what_stopped_it() {
+    for (stage, expected) in [
+        (FailureStage::Timeout, Some(Category::Environment)),
+        (FailureStage::Launch, Some(Category::Environment)),
+        (FailureStage::ProgramRefusal, Some(Category::Environment)),
+        (FailureStage::NoChange, Some(Category::Prompt)),
+        (FailureStage::VerdictFail, Some(Category::Code)),
+        (FailureStage::Turn, None),
+        (FailureStage::Cancelled, None),
+        (FailureStage::Other, None),
+    ] {
+        let analysis = campaign(stage, [InForce::default(), InForce::default()]);
+        let strong = analysis
+            .suspects
+            .iter()
+            .find(|s| s.confidence > Confidence::Low);
+        assert_eq!(strong.map(|s| s.category), expected, "{stage:?}");
+    }
+}
+
+#[test]
+fn campaign_steps_are_compared_only_where_they_are_not_meant_to_differ() {
+    let seen = |kind, by, value: &str| {
+        let mut set = InputSet::default();
+        set.digest(&TraceKey::fixed(1), kind, &[value.as_bytes()]);
+        set.plain(kind, value);
+        InForce::of(by, &set)
+    };
+    let of = |verifier, codex| ShownBy::CampaignAgent { verifier, codex };
+    for (kind, before, after, expected) in [
+        (
+            InputKind::Memory,
+            ShownBy::CampaignFiles,
+            ShownBy::CampaignFiles,
+            Some(Confidence::High),
+        ),
+        (
+            InputKind::Model,
+            of(true, false),
+            of(true, false),
+            Some(Confidence::High),
+        ),
+        // Another program runs another model, and another role has other permissions.
+        (InputKind::Model, of(true, false), of(true, true), None),
+        (
+            InputKind::PermissionMode,
+            of(false, false),
+            of(true, false),
+            None,
+        ),
+        // Each step has its own.
+        (
+            InputKind::Prompt,
+            ShownBy::CampaignStep,
+            ShownBy::CampaignStep,
+            None,
+        ),
+        // A transcript's digest and a campaign's are made in two ways.
+        (
+            InputKind::Memory,
+            ShownBy::Instructions,
+            ShownBy::CampaignFiles,
+            None,
+        ),
+    ] {
+        let analysis = campaign(
+            FailureStage::Turn,
+            [seen(kind, before, "one"), seen(kind, after, "two")],
+        );
+        assert_eq!(
+            confidence(&analysis, Category::of(kind)).filter(|c| *c > Confidence::Low),
+            expected,
+            "{kind:?}: {:?}",
+            summary(&analysis)
+        );
+    }
 }
 
 #[test]

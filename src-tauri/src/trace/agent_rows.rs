@@ -149,10 +149,12 @@ pub(crate) fn record_handoff(
     peers: &[PeerRecord],
 ) {
     let from_session = session_of(peers, &handoff.from_peer);
+    // Once somebody accepted it, they are the receiver, whoever it was sent to.
+    let receiver = handoff.accepted_by.as_deref().unwrap_or(&handoff.to_peer);
     let to_session = handoff
         .accepted_session
         .clone()
-        .or_else(|| session_of(peers, &handoff.to_peer));
+        .or_else(|| session_of(peers, receiver));
     let offered = handoff.status == HandoffStatus::Offered;
     // An offer comes from the limits its offerer worked under; everything after it, from the offer.
     let link = if offered {

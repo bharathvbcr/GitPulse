@@ -10,12 +10,14 @@
 //! row that can't be read and everything that wasn't recorded is a gap of the trace.
 
 use super::analyze::{self, ErrorClass, Outcome, Standing, Step, Trace};
-use super::inputs::{InputKind, InputSet};
+use super::inputs::{InForce, InputKind, InputSet, ShownBy};
 use super::links::{self, Link, LinkKind};
 use super::trials::{self, Trial};
 use crate::campaigns::dag::{
     load_supervisor, CampaignDagSupervisor, CampaignNode, NodeRole, NodeStatus,
 };
+use crate::campaigns::evidence::STEP_ACTION;
+use crate::campaigns::{FailureStage, NodeEvidence, NodeToolCall, ToolCallOutcome};
 use crate::ledger::{self, EventQuery, LedgerEvent};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -24,11 +26,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 const PAGE_ROWS: u32 = 1000;
 /// Most pages one question reads, and all of them together.
 const PAGES_PER_READ: usize = 8;
-const PAGES_IN_ALL: usize = 96;
+const PAGES_IN_ALL: usize = 192;
 /// Most rows of one action that are kept for one session.
 const ROWS_PER_ACTION: usize = 1000;
 /// Most sessions whose steps are read.
-const MAX_SESSIONS: usize = 8;
+const MAX_SESSIONS: usize = 16;
 /// Most links that are looked up.
 const MAX_LOOKUPS: usize = 512;
 /// Longest label, in bytes.
@@ -153,6 +155,12 @@ pub(crate) fn collect(repo: &str, target: Target) -> Result<Collected, String> {
     };
     let mut trace = reader.trace(failure)?;
     let trials = reader.trials(&mut trace)?;
+    if reader.dated_after > 0 {
+        reader.gaps.insert(format!(
+            "{} steps of this agent were recorded before the failure and are dated after it, so they were not examined: they ran at the same time, or its clock was set back",
+            reader.dated_after
+        ));
+    }
     trace.gaps = reader.gaps.into_iter().collect();
     Ok(Collected::Failure {
         trace,
@@ -230,6 +238,8 @@ struct Reader {
     sessions: HashMap<String, String>,
     /// Every `agent.*` row that was read.
     agent_rows: Vec<Row>,
+    /// Steps of a session that were recorded before the failure and are dated after it.
+    dated_after: usize,
     campaigns: BTreeMap<String, Option<CampaignDagSupervisor>>,
 }
 
@@ -245,6 +255,7 @@ impl Reader {
             gaps: caveat.map(str::to_string).into_iter().collect(),
             sessions: HashMap::new(),
             agent_rows: Vec::new(),
+            dated_after: 0,
             campaigns: BTreeMap::new(),
         };
         if reader.anchor.is_none() {
@@ -422,8 +433,14 @@ impl Reader {
         }
     }
 
-    /// The failure a row stands for: itself, or the handoff, statement or message it is about.
+    /// The failure a row stands for: itself, or the handoff, statement, message or campaign step it
+    /// is about.
     fn failure_of(&mut self, row: Row) -> Result<Failure, String> {
+        if row.event.action == STEP_ACTION {
+            if let Some(step) = self.campaign_row(&row) {
+                return Ok(Failure::Step(Box::new(step)));
+            }
+        }
         if row.event.action.starts_with("agent.") {
             if let Some(link) = row.link() {
                 let steps = self.agents(row.at_ms);
@@ -499,7 +516,8 @@ impl Reader {
         let Some(handoff) = self.agent_step(&link, u64::MAX)? else {
             return Err(format!("the ledger has no record of handoff {id}"));
         };
-        let receiver = handoff.delivered.first().cloned();
+        let declined = handoff.outcome == Outcome::Failed && handoff.standing.is_none();
+        let receiver = handoff.delivered.first().filter(|_| !declined).cloned();
         if let Some((receiver, from)) = receiver {
             let until = handoff
                 .made_by
@@ -525,7 +543,16 @@ impl Reader {
     ) -> Result<Result<Failure, String>, String> {
         let Some(supervisor) = load_supervisor(&self.repo, campaign).map_err(|e| e.to_string())?
         else {
-            return Err(format!("there is no campaign {campaign}"));
+            // The record may be gone and its rows not.
+            let row = self
+                .campaign_rows(campaign, node)?
+                .into_iter()
+                .min_by_key(Row::order);
+            let step = row.and_then(|row| self.campaign_row(&row));
+            return match step {
+                Some(step) => Ok(Ok(Failure::Step(Box::new(step)))),
+                None => Err(format!("there is no campaign {campaign}")),
+            };
         };
         let nodes = &supervisor.dag.nodes;
         let node = match node {
@@ -540,17 +567,50 @@ impl Reader {
                 .find(|node| node.status == NodeStatus::Failed)
                 .or_else(|| nodes.iter().find(|node| node.status == NodeStatus::Blocked)),
         };
-        let step = node.and_then(|node| campaign_step(&supervisor, node));
+        let id = node.map(|node| format!("{campaign}/{}", node.id));
         self.campaigns
             .insert(campaign.to_string(), Some(supervisor));
-        Ok(match step {
+        Ok(match id.and_then(|id| self.campaign_node(&id)) {
             Some(step) => Ok(Failure::Step(Box::new(step))),
             None => Err("no step of this campaign is recorded as failed".into()),
         })
     }
 
+    /// The rows of the failed steps of `campaign`, or of its step `node` however it ended.
+    fn campaign_rows(&mut self, campaign: &str, node: Option<&str>) -> Result<Vec<Row>, String> {
+        let query = EventQuery {
+            object: node.map(|node| format!("{campaign}/{node}")),
+            ..action_query(STEP_ACTION)
+        };
+        self.rows(&query, ROWS_PER_ACTION, STEP_ACTION, |row| {
+            row.text("campaign_id") == Some(campaign) && (node.is_some() || row.failed())
+        })
+    }
+
+    /// The campaign step that a `campaign.step` row is about: from the campaign's record, or from
+    /// the row when there is none.
+    fn campaign_row(&mut self, row: &Row) -> Option<Step> {
+        let id = row.event.object.as_deref()?;
+        let mut step = match self.campaign_node(id) {
+            Some(step) => step,
+            None => {
+                self.gaps.insert(format!(
+                    "the record of campaign:{id} can't be read, so its tool calls and its error are not known"
+                ));
+                row_of_a_step(row, &mut self.gaps)?
+            }
+        };
+        step.session = step.session.map(|session| self.session(&session));
+        step.aliases.extend(row.link());
+        Some(step)
+    }
+
     /// Everything behind `failure`.
     fn trace(&mut self, failure: Failure) -> Result<Trace, String> {
+        let failed_row = match &failure {
+            Failure::Row(row) => Some(row.event.id),
+            Failure::Step(_) => None,
+        };
         let (link, until) = match &failure {
             Failure::Row(row) => (
                 row.link().ok_or("the event's ulid can't be read")?,
@@ -607,7 +667,7 @@ impl Reader {
                         continue;
                     }
                     read.insert(session.clone(), at);
-                    for step in self.session_steps(&session, at, extra.take())? {
+                    for step in self.session_steps(&session, at, extra.take(), failed_row)? {
                         queue.extend(
                             step.causes
                                 .iter()
@@ -650,6 +710,11 @@ impl Reader {
             }
         }
 
+        for call in self.campaign_calls(&link, &steps) {
+            steps.entry(call.id.clone()).or_insert(call);
+        }
+        self.drop_kickoffs(&mut steps);
+        self.note_unnamed_sessions(&agents, &steps, until);
         // A row that became part of another step is that step.
         let merged: HashSet<Link> = steps
             .values()
@@ -661,6 +726,7 @@ impl Reader {
                 cause.id = self.session(&cause.id);
             }
         }
+        taint(&mut steps);
         let mut trace = Trace {
             failure: link.clone(),
             steps: steps.into_values().collect(),
@@ -686,9 +752,19 @@ impl Reader {
                     }))
             }
             LinkKind::Handoff | LinkKind::Statement | LinkKind::Message => {
-                self.agent_step(link, until)
+                self.older_agent_step(link, until)
             }
-            LinkKind::CampaignNode => Ok(self.campaign_node(&link.id)),
+            LinkKind::CampaignNode => match self.campaign_node(&link.id) {
+                Some(step) => Ok(Some(step)),
+                None => {
+                    let Some((campaign, node)) = link.id.split_once('/') else {
+                        return Ok(None);
+                    };
+                    let rows = self.campaign_rows(campaign, Some(node))?;
+                    let row = rows.into_iter().max_by_key(Row::order);
+                    Ok(row.and_then(|row| self.campaign_row(&row)))
+                }
+            },
             // A turn or a call is named by a step of its own session, or by nothing.
             LinkKind::Session | LinkKind::Prompt | LinkKind::ToolCall => Ok(None),
         }
@@ -708,7 +784,110 @@ impl Reader {
         }
         let supervisor = self.campaigns.get(campaign)?.as_ref()?;
         let node = supervisor.dag.nodes.iter().find(|n| n.id == node)?;
-        campaign_step(supervisor, node)
+        let mut step = campaign_step(supervisor, node, &mut self.gaps)?;
+        step.session = step.session.map(|session| self.session(&session));
+        for (session, _) in &mut step.made_by {
+            *session = self.session(session);
+        }
+        Some(step)
+    }
+
+    /// The tool calls that the campaign kept of the agent of its step `link`, when that is what
+    /// failed. The ledger's own row of a call says more and takes its place.
+    fn campaign_calls(&mut self, link: &Link, steps: &BTreeMap<Link, Step>) -> Vec<Step> {
+        let Some(failed) = steps
+            .get(link)
+            .filter(|_| link.kind == LinkKind::CampaignNode)
+        else {
+            return Vec::new();
+        };
+        let evidence = link.id.split_once('/').and_then(|(campaign, node)| {
+            evidence_of(self.campaigns.get(campaign)?.as_ref()?, node)
+        });
+        let (Some(evidence), Some(session)) = (evidence, &failed.session) else {
+            return Vec::new();
+        };
+        if evidence.tools_dropped > 0 {
+            self.cut = true;
+            self.gaps.insert(format!(
+                "{} tool calls of {link} were not kept: only the first and the last ones are",
+                evidence.tools_dropped
+            ));
+        }
+        evidence
+            .tools
+            .iter()
+            .filter_map(|call| call_step(call, session, link))
+            .collect()
+    }
+
+    /// A kickoff has a handoff's thread and no record, so the thread's name is no lost cause. A
+    /// handoff that its sender worked under had a record, and stays one.
+    fn drop_kickoffs(&self, steps: &mut BTreeMap<Link, Step>) {
+        let worked_under: HashSet<Link> = self
+            .agent_rows
+            .iter()
+            .filter(|row| row.event.action == MESSAGE)
+            .flat_map(|row| links::read(&row.detail).0)
+            .collect();
+        let known: HashSet<Link> = steps.keys().cloned().collect();
+        for step in steps.values_mut() {
+            if matches!(step.id.kind, LinkKind::Message | LinkKind::Statement) {
+                step.causes.retain(|cause| {
+                    cause.kind != LinkKind::Handoff
+                        || known.contains(cause)
+                        || worked_under.contains(cause)
+                });
+            }
+        }
+    }
+
+    /// Counts what was sent between agents and does not say which session it came from or went to:
+    /// neither end can then be followed.
+    fn note_unnamed_sessions(
+        &mut self,
+        agents: &BTreeMap<Link, Step>,
+        steps: &BTreeMap<Link, Step>,
+        until: u64,
+    ) {
+        let between = |step: &&Step| {
+            matches!(
+                step.id.kind,
+                LinkKind::Message | LinkKind::Handoff | LinkKind::Statement
+            )
+        };
+        // A person has no session.
+        let by_an_agent: HashSet<Link> = self
+            .agent_rows
+            .iter()
+            .filter(|row| row.event.actor_kind == "agent")
+            .filter_map(Row::link)
+            .collect();
+        let unsent = steps
+            .values()
+            .filter(between)
+            .filter(|step| step.made_by.is_empty())
+            .filter(|step| {
+                step.aliases
+                    .first()
+                    .is_some_and(|row| by_an_agent.contains(row))
+            })
+            .count();
+        if unsent > 0 {
+            self.gaps.insert(format!(
+                "{unsent} messages, handoffs or statements behind this failure don't say which session made them, so what that agent did is not known"
+            ));
+        }
+        let adrift = agents
+            .values()
+            .filter(|step| matches!(step.id.kind, LinkKind::Message | LinkKind::Handoff))
+            .filter(|step| step.at_ms <= until && step.delivered.is_empty())
+            .count();
+        if adrift > 0 {
+            self.gaps.insert(format!(
+                "{adrift} messages or handoffs before this failure don't say which session they went to, so whether this agent got them is not known"
+            ));
+        }
     }
 
     /// The steps `session` took up to `until`, each with the inputs in force when it ran. `extra`
@@ -718,7 +897,21 @@ impl Reader {
         session: &str,
         until: u64,
         extra: Option<Row>,
+        failed_row: Option<i64>,
     ) -> Result<Vec<Step>, String> {
+        let own = extra
+            .as_ref()
+            .map(|row| row.text("subagent_id").map(str::to_string));
+        let late = std::cell::Cell::new(0usize);
+        let in_time = |row: &Row| {
+            let after = row.at_ms > until;
+            // Lines of one transcript are recorded in the order they were written.
+            let before = failed_row.is_some_and(|failed| row.event.id < failed);
+            if after && before && own == Some(row.text("subagent_id").map(str::to_string)) {
+                late.set(late.get() + 1);
+            }
+            !after
+        };
         let mut rows: BTreeMap<String, Row> = BTreeMap::new();
         let mut add = |found: Vec<Row>| {
             for row in found {
@@ -726,12 +919,15 @@ impl Reader {
             }
         };
         for action in SESSION_ACTIONS {
+            // A terminal's own rows are not written in a transcript's order.
             add(
-                self.session_rows(session, action_query(action), action, |row| {
-                    row.at_ms <= until
+                self.session_rows(session, action_query(action), action, |row| match action {
+                    STATE => row.at_ms <= until,
+                    _ => in_time(row),
                 })?,
             );
         }
+        self.dated_after += late.get();
         add(extra.into_iter().collect());
         // An error is dated when the result came, which can be after the call it belongs to.
         let calls: HashSet<String> = rows
@@ -802,6 +998,11 @@ impl Reader {
         if let Some(step) = self.agents(until).remove(link) {
             return Ok(Some(step));
         }
+        self.older_agent_step(link, until)
+    }
+
+    /// The same when it is known not to be among the rows that were read.
+    fn older_agent_step(&mut self, link: &Link, until: u64) -> Result<Option<Step>, String> {
         let action = match link.kind {
             LinkKind::Handoff => HANDOFF,
             LinkKind::Statement => STATEMENT,
@@ -955,7 +1156,8 @@ fn plain_step(row: &Row, gaps: &mut BTreeSet<String>) -> Option<Step> {
             .extend(prompt.and_then(|id| Link::new(LinkKind::Prompt, id)));
     }
     if let Some(inputs) = row.detail.get("inputs") {
-        step.inputs = InputSet::from_json(inputs);
+        let by = ShownBy::parse(row.text("shown_by").unwrap_or_default());
+        step.inputs = InForce::of(by, &InputSet::from_json(inputs));
     }
     Some(step)
 }
@@ -972,7 +1174,7 @@ fn steps_of(session: &str, rows: &[Row], gaps: &mut BTreeSet<String>) -> Vec<Ste
         .filter(|row| row.detail.pointer("/inputs/seen/model").is_some())
         .map(agent)
         .collect();
-    let mut in_force: HashMap<Option<String>, InputSet> = HashMap::new();
+    let mut in_force: HashMap<Option<String>, InForce> = HashMap::new();
     let mut calls: HashMap<String, usize> = HashMap::new();
     let mut steps: Vec<Step> = Vec::new();
     for row in rows {
@@ -988,18 +1190,26 @@ fn steps_of(session: &str, rows: &[Row], gaps: &mut BTreeSet<String>) -> Vec<Ste
                 continue;
             };
             let before = inputs.get(InputKind::Model).map(str::to_string);
-            inputs.plain(InputKind::Model, model);
+            let mut named = InputSet::default();
+            named.plain(InputKind::Model, model);
+            inputs.show(ShownBy::Response, &named);
             if before.is_none() || before.as_deref() == inputs.get(InputKind::Model) {
                 continue;
             }
             step.label = one_line(&format!("model in use: {model}"));
         }
-        inputs.update(&step.inputs);
+        if let Some(shown) = row.detail.get("inputs") {
+            let by = ShownBy::parse(row.text("shown_by").unwrap_or_default());
+            inputs.show(by, &InputSet::from_json(shown));
+        }
         if row.event.action == CONTEXT {
-            let seen: Vec<&str> = InputKind::ALL
-                .into_iter()
-                .filter(|kind| step.inputs.get(*kind).is_some())
-                .map(InputKind::as_str)
+            let seen: Vec<String> = step
+                .inputs
+                .sources()
+                .map(|(kind, by)| match (kind.as_str(), by.as_str()) {
+                    (kind, by) if kind == by => kind.to_string(),
+                    (kind, by) => format!("{kind} ({by})"),
+                })
                 .collect();
             step.label = format!("inputs seen: {}", seen.join(", "));
         }
@@ -1035,6 +1245,8 @@ fn agent_steps(
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by_key(|row| row.order());
     let mut steps: BTreeMap<Link, Step> = BTreeMap::new();
+    // Statements of which only a review was read, and whether a result made them.
+    let mut undated: Vec<(Link, bool)> = Vec::new();
     for row in sorted {
         let (kind, key) = match row.event.action.as_str() {
             HANDOFF => (LinkKind::Handoff, "handoff_id"),
@@ -1072,23 +1284,39 @@ fn agent_steps(
         }
         match kind {
             LinkKind::Handoff => {
-                // The offer names who gave it; whoever else appears later is the receiver.
+                // Every row names both ends. The offerer's session may be known only later, and
+                // the session that accepted is not always the one the offer was sent to.
+                if step.made_by.is_empty() {
+                    step.session.clone_from(&from);
+                    step.made_by
+                        .extend(from.map(|session| (session, step.at_ms)));
+                }
                 let offerer = step.session.clone();
-                if step.delivered.is_empty() {
-                    let receiver = [to, from]
-                        .into_iter()
-                        .flatten()
-                        .find(|s| Some(s) != offerer.as_ref());
-                    step.delivered
-                        .extend(receiver.map(|session| (session, step.at_ms)));
+                let known = step.delivered.first().map(|(session, _)| session);
+                if let Some(receiver) = to.filter(|to| known != Some(to)) {
+                    if known.is_none() {
+                        step.delivered.push((receiver, step.at_ms));
+                    } else if row.at_ms <= until && matches!(status, "accepted" | "in_progress") {
+                        step.delivered = vec![(receiver, row.at_ms)];
+                    }
                 }
                 if row.at_ms > until {
                     continue;
                 }
+                step.label = one_line(&format!("handoff {}: {status}", step.id.id));
                 step.causes.extend(causes_of(row, gaps));
                 let ended = match status {
                     "completed" => Outcome::Ok,
                     "failed" => Outcome::Failed,
+                    "declined" => {
+                        // Its receiver took nothing of it; its offerer goes on without the work.
+                        step.outcome = Outcome::Failed;
+                        step.delivered = offerer
+                            .map(|session| (session, row.at_ms))
+                            .into_iter()
+                            .collect();
+                        continue;
+                    }
                     _ => continue,
                 };
                 step.outcome = ended;
@@ -1112,6 +1340,10 @@ fn agent_steps(
                 if !is_new {
                     continue;
                 }
+                if row.text("event") == Some("reviewed") {
+                    let of_result = row.text("side") == Some("result");
+                    undated.push((step.id.clone(), of_result));
+                }
                 step.causes = causes_of(row, gaps);
                 let derived = row.detail.get("derived_from").and_then(Value::as_array);
                 for id in derived.into_iter().flatten().filter_map(Value::as_str) {
@@ -1119,13 +1351,9 @@ fn agent_steps(
                     step.causes
                         .extend(source.filter(|source| !step.causes.contains(source)));
                 }
-                match row.text("handoff_id") {
-                    // It travels with its handoff, attached below.
-                    Some(_) => {}
-                    None => step
-                        .delivered
-                        .extend(to.map(|session| (session, row.at_ms))),
-                }
+                // It also travels with its handoff, below, whose receiver may be known later.
+                step.delivered
+                    .extend(to.map(|session| (session, row.at_ms)));
             }
             _ => {
                 step.causes.extend(causes_of(row, gaps));
@@ -1134,6 +1362,26 @@ fn agent_steps(
                     .extend(handoff.and_then(|id| Link::new(LinkKind::Handoff, id)));
                 step.delivered
                     .extend(to.map(|session| (session, row.at_ms)));
+            }
+        }
+    }
+    for (statement, of_result) in undated {
+        // The row of when it was made is older than the ones that were read, or gone. It was made
+        // when its handoff was, or the result of that.
+        let handoff = steps.get(&statement).and_then(|step| {
+            let of = step.causes.iter().find(|c| c.kind == LinkKind::Handoff)?;
+            steps.get(of)
+        });
+        let Some(at) = handoff.map(|handoff| match handoff.made_by.last() {
+            Some((_, ended)) if of_result => *ended,
+            _ => handoff.at_ms,
+        }) else {
+            continue;
+        };
+        if let Some(step) = steps.get_mut(&statement) {
+            step.at_ms = at;
+            for (_, when) in step.made_by.iter_mut().chain(&mut step.delivered) {
+                *when = at;
             }
         }
     }
@@ -1167,36 +1415,119 @@ fn agent_steps(
     steps
 }
 
-/// A campaign's step, as a step of the trace.
-///
-/// ADAPTER: the one place that reads a campaign record for the analyzer. When the record gains
-/// evidence of a run (its inputs, the stage it failed at, its tool calls), put the inputs in
-/// `inputs`, the stage in `error_class` and the agent's session in `made_by`, here and nowhere else.
-/// Until then the error is free text, which is shown and never classified.
-fn campaign_step(supervisor: &CampaignDagSupervisor, node: &CampaignNode) -> Option<Step> {
+/// Marks every statement that rests on a refuted one, through any number of steps. The ledger says
+/// of each only what was found of that one.
+fn taint(steps: &mut BTreeMap<Link, Step>) {
+    let mut children: HashMap<Link, Vec<Link>> = HashMap::new();
+    let mut from: Vec<Link> = Vec::new();
+    for (id, step) in steps
+        .iter()
+        .filter(|(id, _)| id.kind == LinkKind::Statement)
+    {
+        if step.standing == Some(Standing::Refuted) {
+            from.push(id.clone());
+        }
+        for source in step.causes.iter().filter(|c| c.kind == LinkKind::Statement) {
+            children.entry(source.clone()).or_default().push(id.clone());
+        }
+    }
+    while let Some(source) = from.pop() {
+        for child in children.remove(&source).unwrap_or_default() {
+            if let Some(step) = steps.get_mut(&child) {
+                if step.standing != Some(Standing::Refuted) {
+                    step.standing = Some(Standing::Tainted);
+                    from.push(child);
+                }
+            }
+        }
+    }
+}
+
+/// What the campaign recorded of its step `node`. What an imported record says an agent did is the
+/// record's word, and an agent could have written it.
+fn evidence_of<'a>(supervisor: &'a CampaignDagSupervisor, node: &str) -> Option<&'a NodeEvidence> {
+    supervisor
+        .node_evidence(node)
+        .filter(|_| !supervisor.run.imported)
+}
+
+/// A campaign's step, as a step of the trace. Its error is free text: it is shown, redacted, and
+/// what kind of failure it is comes only from the stage that was recorded.
+fn campaign_step(
+    supervisor: &CampaignDagSupervisor,
+    node: &CampaignNode,
+    gaps: &mut BTreeSet<String>,
+) -> Option<Step> {
     let campaign = &supervisor.dag.id;
     let link = |node: &str| Link::new(LinkKind::CampaignNode, &format!("{campaign}/{node}"));
-    let at = node
-        .finished_at_ms
-        .or(node.started_at_ms)
-        .unwrap_or(supervisor.dag.created_at_ms);
-    let mut step = Step::new(link(&node.id)?, at);
+    let id = link(&node.id)?;
+    let evidence = evidence_of(supervisor, &node.id);
+    let ended = |node: &CampaignNode| {
+        node.finished_at_ms
+            .or(node.started_at_ms)
+            .unwrap_or(supervisor.dag.created_at_ms)
+    };
+    let mut step = Step::new(id, ended(node));
     step.worktree.clone_from(&node.worktree_path);
     step.outcome = match node.status {
         NodeStatus::Passed => Outcome::Ok,
-        // A blocked step did not run because one it depends on failed, which its links show.
         NodeStatus::Failed | NodeStatus::Blocked => Outcome::Failed,
         NodeStatus::Pending | NodeStatus::Running | NodeStatus::Cancelled => Outcome::Unknown,
     };
-    step.causes = node.depends_on.iter().filter_map(|id| link(id)).collect();
-    // The commit it started from: what the step before it left, or the campaign's base.
-    let started_from = match node.depends_on.as_slice() {
-        [] => Some(&supervisor.dag.base_oid),
-        [only] => supervisor.run.commits.get(only),
-        _ => None,
-    };
-    if let Some(commit) = started_from {
-        step.inputs.plain(InputKind::CodeState, commit);
+    step.error_class = evidence
+        .and_then(|evidence| evidence.failure_stage)
+        .map(ErrorClass::Stage);
+    step.never_ran = node.status == NodeStatus::Blocked;
+    if step.never_ran {
+        // It was blocked along with the steps between: what matters is the one that did not pass.
+        let stopped_by = what_blocked(supervisor, node);
+        step.at_ms = stopped_by
+            .iter()
+            .map(|n| ended(n))
+            .fold(step.at_ms, u64::max);
+        step.causes = stopped_by.iter().filter_map(|n| link(&n.id)).collect();
+    } else {
+        step.causes = node.depends_on.iter().filter_map(|id| link(id)).collect();
+    }
+
+    if supervisor.run.imported {
+        gaps.insert(format!(
+            "campaign {campaign} was recorded inside the repository, where an agent could have changed the record, so what it says its steps ran on is not used"
+        ));
+    } else if let Some(evidence) = evidence {
+        step.inputs = inputs_of_a_step(node, &InputSet::from_json(&evidence.inputs));
+        if let Some(session) = &evidence.session_id {
+            step.session = Some(session.clone());
+            step.made_by.push((session.clone(), step.at_ms));
+        }
+        if node.status != NodeStatus::Passed {
+            let what = &step.id;
+            gaps.extend(
+                evidence
+                    .gaps
+                    .iter()
+                    .map(|gap| format!("{what}: {}", one_line(&ledger::redact::full_text(gap)))),
+            );
+            if !evidence.trace_recorded {
+                gaps.insert(format!("{what}: what its agent did was not recorded"));
+            }
+        }
+    } else if !step.never_ran {
+        // The commit it started from: what the step before it left, or the campaign's base.
+        let started_from = match node.depends_on.as_slice() {
+            [] => Some(&supervisor.dag.base_oid),
+            [only] => supervisor.run.commits.get(only),
+            _ => None,
+        };
+        let mut commit = InputSet::default();
+        if let Some(started_from) = started_from {
+            commit.plain(InputKind::CodeState, started_from);
+        }
+        step.inputs = InForce::of(ShownBy::CampaignStep, &commit);
+        gaps.insert(format!(
+            "{}: what it ran on and did was not recorded",
+            step.id
+        ));
     }
     let role = match node.role {
         NodeRole::Author => "author",
@@ -1207,7 +1538,101 @@ fn campaign_step(supervisor: &CampaignDagSupervisor, node: &CampaignNode) -> Opt
         .as_deref()
         .map(|error| format!(": {}", ledger::redact::full_text(error)))
         .unwrap_or_default();
-    step.label = one_line(&format!("campaign {role} step {}{error}", node.title));
+    step.label = one_line(&format!("campaign {role} step {}{error}", node.id));
+    Some(step)
+}
+
+/// The steps that did not pass and for which `node` was blocked, through any that were blocked too.
+fn what_blocked<'a>(
+    supervisor: &'a CampaignDagSupervisor,
+    node: &'a CampaignNode,
+) -> Vec<&'a CampaignNode> {
+    let mut found: BTreeMap<&str, &CampaignNode> = BTreeMap::new();
+    let mut seen: HashSet<&str> = HashSet::from([node.id.as_str()]);
+    let mut from = vec![node];
+    while let Some(blocked) = from.pop() {
+        for before in &supervisor.dag.nodes {
+            if !blocked.depends_on.contains(&before.id) || !seen.insert(&before.id) {
+                continue;
+            }
+            match before.status {
+                NodeStatus::Passed => {}
+                NodeStatus::Blocked => from.push(before),
+                _ => {
+                    found.insert(&before.id, before);
+                }
+            }
+        }
+    }
+    found.into_values().collect()
+}
+
+/// The inputs a campaign recorded, each with what it may be compared with.
+fn inputs_of_a_step(node: &CampaignNode, recorded: &InputSet) -> InForce {
+    let agent = ShownBy::CampaignAgent {
+        verifier: node.role == NodeRole::Verifier,
+        codex: node.launcher == "codex",
+    };
+    inputs_by_kind(recorded, agent)
+}
+
+fn inputs_by_kind(recorded: &InputSet, agent: ShownBy) -> InForce {
+    let mut inputs = InForce::default();
+    for kind in InputKind::ALL {
+        let by = match kind {
+            InputKind::Memory => ShownBy::CampaignFiles,
+            InputKind::Prompt | InputKind::CodeState => ShownBy::CampaignStep,
+            _ => agent,
+        };
+        inputs.show(by, &recorded.only(kind));
+    }
+    inputs
+}
+
+/// A tool call a campaign kept. Its arguments can hold a prompt for another agent, so only the
+/// command or the file is shown, and its error is left to the campaign's own record.
+fn call_step(call: &NodeToolCall, session: &str, of: &Link) -> Option<Step> {
+    let id = Link::new(LinkKind::ToolCall, &call.id)?;
+    let mut step = Step::new(id, call.started_at_ms);
+    step.seq = i64::try_from(call.seq).unwrap_or(i64::MAX);
+    step.session = Some(session.to_string());
+    step.outcome = match call.outcome {
+        ToolCallOutcome::Ok => Outcome::Ok,
+        ToolCallOutcome::Failed => Outcome::Failed,
+        ToolCallOutcome::Unfinished | ToolCallOutcome::Unknown => Outcome::Unknown,
+    };
+    let args: Value = serde_json::from_str(&call.args).unwrap_or(Value::Null);
+    let on = ["command", "file_path"]
+        .into_iter()
+        .find_map(|key| args.get(key)?.as_str());
+    step.label = one_line(&match on {
+        Some(on) => format!("{}: {on}", call.tool),
+        None => format!("{}: call {} of {of}", call.tool, call.seq),
+    });
+    Some(step)
+}
+
+/// A campaign step from its ledger row alone.
+fn row_of_a_step(row: &Row, gaps: &mut BTreeSet<String>) -> Option<Step> {
+    let id = Link::new(LinkKind::CampaignNode, row.event.object.as_deref()?)?;
+    let mut step = Step::new(id, row.at_ms);
+    step.seq = row.event.id;
+    step.worktree.clone_from(&row.event.worktree_path);
+    step.outcome = outcome_of(row);
+    let stage = row.detail.get("failure_stage").cloned();
+    step.error_class = stage
+        .and_then(|stage| serde_json::from_value::<Option<FailureStage>>(stage).ok()?)
+        .map(ErrorClass::Stage);
+    step.causes = causes_of(row, gaps);
+    if let Some(session) = row.text("session_id") {
+        step.session = Some(session.to_string());
+        step.made_by.push((session.to_string(), step.at_ms));
+    }
+    if let Some(inputs) = row.detail.get("inputs") {
+        // The row does not say which program and role it was.
+        step.inputs = inputs_by_kind(&InputSet::from_json(inputs), ShownBy::Unknown);
+    }
+    step.label = one_line(&format!("campaign step {}", step.id.id));
     Some(step)
 }
 

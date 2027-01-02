@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The inputs of a step, as digests.
+//! The inputs of a step, as digests, and which kind of record showed each.
 
 use super::digest::{is_digest, TraceKey};
 use serde_json::{json, Value};
@@ -110,6 +110,20 @@ impl InputSet {
         self.seen.is_empty()
     }
 
+    /// What it holds of `kind` alone.
+    #[must_use]
+    pub fn only(&self, kind: InputKind) -> Self {
+        Self {
+            seen: self
+                .seen
+                .get(&kind)
+                .map(|value| (kind, value.clone()))
+                .into_iter()
+                .collect(),
+            key_id: self.key_id.clone(),
+        }
+    }
+
     /// The kinds nobody observed.
     #[must_use]
     pub fn missing(&self) -> Vec<InputKind> {
@@ -176,9 +190,212 @@ impl InputSet {
     }
 }
 
+/// The kind of record that showed an input. Each makes its digest in its own way or of its own
+/// part of the input, so two values compare only when the same kind of record showed both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShownBy {
+    /// A prompt's line in a transcript.
+    Prompt,
+    /// The instruction files (`CLAUDE.md` and the like) a transcript shows.
+    Instructions,
+    /// The saved memory a transcript shows.
+    SavedMemory,
+    /// The tools a host loaded on demand. It is incremental: another one can mean that other tools
+    /// were loaded, and not that a schema changed.
+    LoadedTools,
+    PromptSnapshot,
+    /// The model the host was asked for.
+    Model,
+    TurnContext,
+    /// The model a response names.
+    Response,
+    /// The memory files at the top of a campaign step's worktree.
+    CampaignFiles,
+    /// What the agent of a campaign step said of itself. Another role or program differs by design.
+    CampaignAgent {
+        verifier: bool,
+        codex: bool,
+    },
+    /// What each campaign step has of its own: its prompt and its commit.
+    CampaignStep,
+    /// A row that does not say, or says what this build does not know.
+    Unknown,
+}
+
+impl ShownBy {
+    /// The word a `session.context` row has in `shown_by`.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "prompt" => Self::Prompt,
+            "instructions" => Self::Instructions,
+            "cowork_memory_context" => Self::SavedMemory,
+            "deferred_tools_record" => Self::LoadedTools,
+            "prompt_snapshot" => Self::PromptSnapshot,
+            "model" => Self::Model,
+            "turn_context" => Self::TurnContext,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Instructions => "instructions",
+            Self::SavedMemory => "cowork_memory_context",
+            Self::LoadedTools => "deferred_tools_record",
+            Self::PromptSnapshot => "prompt_snapshot",
+            Self::Model => "model",
+            Self::TurnContext => "turn_context",
+            Self::Response => "response",
+            Self::CampaignFiles => "campaign_files",
+            Self::CampaignAgent { .. } => "campaign_agent",
+            Self::CampaignStep => "campaign_step",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether a difference between two of them says anything.
+    fn compares(self) -> bool {
+        !matches!(self, Self::CampaignStep | Self::Unknown)
+    }
+}
+
+/// The inputs in force at a step, each kept apart by the kind of record that showed it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InForce {
+    seen: BTreeMap<(InputKind, ShownBy), String>,
+    /// Which record showed each kind last.
+    last: BTreeMap<InputKind, ShownBy>,
+    key_id: Option<String>,
+}
+
+impl InForce {
+    #[must_use]
+    pub fn of(by: ShownBy, set: &InputSet) -> Self {
+        let mut all = Self::default();
+        all.show(by, set);
+        all
+    }
+
+    /// Takes what a later record showed over what the same kind of record showed before.
+    pub fn show(&mut self, by: ShownBy, later: &InputSet) {
+        if later.seen.keys().any(|kind| !kind.is_plain()) && later.key_id != self.key_id {
+            // Digests of two keys cannot be compared, so the older ones are no longer evidence.
+            self.seen.retain(|(kind, _), _| kind.is_plain());
+            self.last.retain(|kind, _| kind.is_plain());
+            self.key_id.clone_from(&later.key_id);
+        }
+        for (kind, value) in &later.seen {
+            self.seen.insert((*kind, by), value.clone());
+            self.last.insert(*kind, by);
+        }
+    }
+
+    /// The value of `kind` that was shown last.
+    #[must_use]
+    pub fn get(&self, kind: InputKind) -> Option<&str> {
+        let by = *self.last.get(&kind)?;
+        self.seen.get(&(kind, by)).map(String::as_str)
+    }
+
+    /// Every input and the kind of record that showed it.
+    pub fn sources(&self) -> impl Iterator<Item = (InputKind, ShownBy)> + '_ {
+        self.seen.keys().copied()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    #[must_use]
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
+    /// How `kind` compares between two steps as far as `by` shows it; `None` when that can't be
+    /// said.
+    #[must_use]
+    pub fn same_by(&self, other: &Self, kind: InputKind, by: ShownBy) -> Option<bool> {
+        let (a, b) = (self.seen.get(&(kind, by))?, other.seen.get(&(kind, by))?);
+        (by.compares() && (kind.is_plain() || self.key_id == other.key_id)).then_some(a == b)
+    }
+
+    /// The same over all that showed it: changed when one kind of record shows a change, `None`
+    /// when none showed it at both steps.
+    #[must_use]
+    pub fn same(&self, other: &Self, kind: InputKind) -> Option<bool> {
+        self.seen
+            .range((kind, ShownBy::Prompt)..=(kind, ShownBy::Unknown))
+            .filter_map(|((_, by), _)| self.same_by(other, kind, *by))
+            .reduce(|all, one| all && one)
+    }
+
+    /// [`InputSet::to_json`] of the values that were shown last, with `shown_by: {kind: record}`.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let seen = InputKind::ALL
+            .into_iter()
+            .filter_map(|kind| Some((kind, self.get(kind)?.to_string())))
+            .collect();
+        let set = InputSet {
+            seen,
+            key_id: self.key_id.clone(),
+        };
+        let shown_by: BTreeMap<&str, &str> = self
+            .last
+            .iter()
+            .map(|(kind, by)| (kind.as_str(), by.as_str()))
+            .collect();
+        let mut value = set.to_json();
+        value["shown_by"] = json!(shown_by);
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_compare_only_when_one_kind_of_record_showed_both() {
+        let key = TraceKey::fixed(1);
+        let memory = |text: &str| {
+            let mut set = InputSet::default();
+            set.digest(&key, InputKind::Memory, &[text.as_bytes()]);
+            set
+        };
+        let kind = InputKind::Memory;
+        let rules = InForce::of(ShownBy::Instructions, &memory("rules"));
+        let saved = InForce::of(ShownBy::SavedMemory, &memory("saved"));
+        assert_eq!(rules.same(&saved, kind), None);
+
+        // Both are in force at once, and each is compared with its own kind.
+        let mut both = rules.clone();
+        both.show(ShownBy::SavedMemory, &memory("saved"));
+        assert_eq!(rules.same(&both, kind), Some(true));
+        let mut later = both.clone();
+        later.show(ShownBy::Instructions, &memory("other rules"));
+        assert_eq!(both.same(&later, kind), Some(false));
+        assert_eq!(both.same_by(&later, kind, ShownBy::SavedMemory), Some(true));
+        assert_eq!(later.to_json()["shown_by"]["memory"], "instructions");
+        assert_eq!(
+            later.to_json()["seen"]["memory"],
+            memory("other rules").to_json()["seen"]["memory"]
+        );
+
+        // Equal or not, what nobody can place is no evidence.
+        for by in [ShownBy::Unknown, ShownBy::CampaignStep] {
+            let one = InForce::of(by, &memory("a"));
+            assert_eq!(one.same(&one, kind), None);
+        }
+        let mut rekeyed = InputSet::default();
+        rekeyed.digest(&TraceKey::fixed(2), InputKind::Prompt, &[b"x"]);
+        later.show(ShownBy::Prompt, &rekeyed);
+        assert_eq!(later.get(kind), None, "a digest of the old key");
+    }
 
     #[test]
     fn a_set_survives_json_and_names_what_is_missing() {

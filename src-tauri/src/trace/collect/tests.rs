@@ -86,16 +86,26 @@ impl Repo {
         self.row(second + 1, Some(session), TOOL_ERROR, &call, true, detail)
     }
 
+    /// One row for each input, as a transcript shows them. Returns the last one's ulid.
     pub(crate) fn sees(&self, second: u64, session: &str, kinds: &[(InputKind, &str)]) -> String {
         let key = TraceKey::fixed(1);
-        let mut inputs = InputSet::default();
+        let mut last = String::new();
         for (kind, value) in kinds {
+            let mut inputs = InputSet::default();
             inputs.digest(&key, *kind, &[value.as_bytes()]);
             inputs.plain(*kind, value);
+            let by = match kind {
+                InputKind::Memory => ShownBy::Instructions,
+                InputKind::ToolSchema => ShownBy::LoadedTools,
+                InputKind::SystemPrompt => ShownBy::PromptSnapshot,
+                InputKind::Model => ShownBy::Model,
+                _ => ShownBy::Prompt,
+            };
+            let detail = json!({ "inputs": inputs.to_json(), "shown_by": by.as_str() });
+            let object = format!("line-{second}-{}", kind.as_str());
+            last = self.row(second, Some(session), CONTEXT, &object, false, detail);
         }
-        let detail = json!({ "inputs": inputs.to_json() });
-        let object = format!("line-{second}");
-        self.row(second, Some(session), CONTEXT, &object, false, detail)
+        last
     }
 
     fn read(&self, selectors: Selectors) -> (Trace, Vec<Trial>, bool) {
@@ -271,17 +281,16 @@ fn a_response_names_the_model_only_for_an_agent_whose_rows_never_show_it() {
 #[test]
 fn a_handoff_leads_to_the_offerers_session_and_its_result_back_to_the_receivers() {
     let repo = Repo::new();
-    let between = |second, status: &str, from: &str, to: &str| {
-        let detail = json!({
-            "handoff_id": "ho-1", "status": status, "from_session": from, "to_session": to
-        });
-        repo.row(second, Some(from), HANDOFF, "ho-1", false, detail)
+    // Each row names the offerer and the receiver, whoever moved it.
+    let between = |second, status: &str, by: &str| {
+        let detail = json!({ "status": status, "from_session": "B", "to_session": "A" });
+        repo.row(second, Some(by), HANDOFF, "ho-1", false, detail)
     };
     repo.command(1, "B", "in B", true);
-    between(2, "offered", "B", "A");
-    between(3, "accepted", "A", "B");
+    between(2, "offered", "B");
+    between(3, "accepted", "A");
     let in_a = repo.command(4, "A", "in A", false);
-    between(5, "completed", "A", "B");
+    between(5, "completed", "A");
     let in_b = repo.command(6, "B", "b after the result", false);
 
     let (trace, _, _) = repo.read(of_event(&in_a));
@@ -351,7 +360,7 @@ fn links_that_form_a_cycle_end_and_many_sessions_are_cut_and_said_to_be() {
     assert!(trace
         .gaps
         .iter()
-        .any(|gap| gap.starts_with("more than 8 sessions")));
+        .any(|gap| gap.starts_with(&format!("more than {MAX_SESSIONS} sessions"))));
     assert!(analyze::analyze(&trace, &[]).failure.is_some());
 }
 
@@ -400,13 +409,142 @@ fn a_read_that_runs_out_of_pages_is_a_gap() {
 }
 
 #[test]
-fn a_campaign_step_is_read_with_the_steps_it_depends_on() {
+fn a_handoff_is_its_accepters_and_a_declined_one_went_back() {
     let repo = Repo::new();
+    let moved = |second, id: &str, status: &str, to: Option<&str>| {
+        let detail = json!({ "status": status, "from_session": "B", "to_session": to });
+        repo.row(second, Some("B"), HANDOFF, id, false, detail);
+    };
+    // Sent to a role nobody is known to hold, and accepted by a session that is known.
+    moved(1, "role", "offered", None);
+    moved(2, "role", "accepted", Some("A"));
+    // Sent to one session, and accepted by the one that came after it.
+    moved(1, "after-clear", "offered", Some("old"));
+    moved(2, "after-clear", "accepted", Some("A"));
+    moved(1, "no", "offered", Some("A"));
+    moved(2, "no", "declined", Some("A"));
+    let in_a = repo.command(4, "A", "in A", false);
+    let in_b = repo.command(4, "B", "in B", false);
+    let (trace, _, _) = repo.read(of_event(&in_a));
+    for id in ["handoff:role", "handoff:after-clear"] {
+        assert!(find(&trace, id).is_some(), "{id}");
+    }
+    assert!(find(&trace, "handoff:no").is_none());
+    let (trace, _, _) = repo.read(of_event(&in_b));
+    let declined = find(&trace, "handoff:no").expect("the declined one");
+    assert_eq!(declined.outcome, Outcome::Failed);
+    assert_eq!(declined.label, "handoff no: declined");
+}
+
+#[test]
+fn a_statement_of_which_only_the_review_is_left_dates_from_its_handoff() {
+    let repo = Repo::new();
+    let handoff = json!({ "status": "offered", "from_session": "B", "to_session": "A" });
+    repo.row(1, Some("B"), HANDOFF, "ho", false, handoff);
+    let failed = repo.command(2, "A", "make", false);
+    let review = json!({
+        "event": "reviewed", "status": "refuted", "handoff_id": "ho", "side": "offer",
+        "from_session": "B", "to_session": "A", "caused_by": ["handoff:ho"],
+    });
+    repo.row(9, Some("C"), STATEMENT, "ho.o1", false, review);
+    let (trace, _, _) = repo.read(of_event(&failed));
+    let statement = find(&trace, "statement:ho.o1").expect("the statement");
+    assert_eq!(statement.at_ms, START + 1000);
+    assert_eq!(statement.standing, Some(Standing::Refuted));
+}
+
+#[test]
+fn a_kickoffs_thread_is_no_lost_handoff_and_a_sender_without_a_session_is_a_gap() {
+    let repo = Repo::new();
+    let message = |id: &str, from: Option<&str>, to: Option<&str>, links: &[&str]| {
+        let detail = json!({
+            "kind": "note", "from_session": from, "to_session": to,
+            "handoff_id": "kicked-off", "caused_by": links,
+        });
+        repo.row(1, from, MESSAGE, id, false, detail);
+    };
+    message("m1", None, Some("A"), &[]);
+    message("m2", Some("B"), None, &[]);
+    let failed = repo.command(2, "A", "make", false);
+    let gaps = || analyze::analyze(&repo.read(of_event(&failed)).0, &[]).gaps;
+    let said = gaps().join("; ");
+    assert!(!said.contains("kicked-off"), "{said}");
+    assert!(
+        said.contains("1 messages, handoffs or statements behind"),
+        "{said}"
+    );
+    assert!(
+        said.contains("1 messages or handoffs before this failure"),
+        "{said}"
+    );
+    // One that its sender is recorded to have worked under did exist.
+    message("m3", Some("B"), Some("A"), &["handoff:kicked-off"]);
+    assert!(gaps()
+        .join("; ")
+        .contains("handoff:kicked-off is named as a cause"));
+}
+
+#[test]
+fn an_input_whose_row_does_not_say_what_showed_it_is_compared_with_nothing() {
+    let repo = Repo::new();
+    let shown = |second: u64, value: &str| {
+        let mut inputs = InputSet::default();
+        inputs.digest(&TraceKey::fixed(1), InputKind::Memory, &[value.as_bytes()]);
+        let detail = json!({ "inputs": inputs.to_json() });
+        repo.row(second, Some("A"), CONTEXT, value, false, detail);
+    };
+    shown(1, "one");
+    repo.command(2, "A", "a", true);
+    shown(3, "two");
+    let failed = repo.command(4, "A", "b", false);
+    let analysis = analyze::analyze(&repo.read(of_event(&failed)).0, &[]);
+    assert!(analysis.suspects.is_empty());
+    let said = analysis.gaps.join("; ");
+    assert!(said.contains("recorded in different ways"), "{said}");
+}
+
+/// A record an agent could have written says what its steps did, and is not believed.
+#[test]
+fn the_evidence_of_an_imported_campaign_is_not_used() {
+    let repo = Repo::new();
+    let mut supervisor = two_steps(&repo);
+    supervisor.dag.nodes[1].status = NodeStatus::Failed;
+    supervisor.dag.nodes[1].error = Some("it is the model".into());
+    let mut inputs = InputSet::default();
+    inputs.plain(InputKind::Model, "forged");
+    let evidence = NodeEvidence {
+        inputs: inputs.to_json(),
+        session_id: Some("forged-session".into()),
+        failure_stage: Some(FailureStage::Timeout),
+        ..NodeEvidence::default()
+    };
+    supervisor.run.evidence.insert("verify".into(), evidence);
+    let dir = crate::campaigns::dag::old_campaign_dir(std::path::Path::new(&repo.path))
+        .expect("a folder");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let text = serde_json::to_string(&supervisor).expect("json");
+    std::fs::write(dir.join("camp-1.json"), text).expect("write");
+    let (trace, _, _) = repo.read(Selectors {
+        campaign_id: Some("camp-1".into()),
+        ..Selectors::default()
+    });
+    let verify = find(&trace, "campaign:camp-1/verify").expect("the step");
+    assert!(verify.inputs.is_empty() && verify.session.is_none());
+    assert_eq!(verify.error_class, None);
+    assert!(
+        verify.label.ends_with("it is the model"),
+        "{}",
+        verify.label
+    );
+    assert!(trace.gaps.iter().any(|gap| gap.contains("is not used")));
+}
+
+fn two_steps(repo: &Repo) -> CampaignDagSupervisor {
     let node = |id: &str, after: &[&str], role| {
         let after = after.iter().map(ToString::to_string).collect();
         CampaignNode::new(id, id, after, "claude", role)
     };
-    let mut supervisor = CampaignDagSupervisor::new(CampaignDag {
+    CampaignDagSupervisor::new(CampaignDag {
         id: "camp-1".into(),
         title: "t".into(),
         repo_path: repo.path.clone(),
@@ -419,7 +557,13 @@ fn a_campaign_step_is_read_with_the_steps_it_depends_on() {
         created_at_ms: 1,
         updated_at_ms: 1,
     })
-    .expect("a campaign");
+    .expect("a campaign")
+}
+
+#[test]
+fn a_campaign_step_is_read_with_the_steps_it_depends_on() {
+    let repo = Repo::new();
+    let mut supervisor = two_steps(&repo);
     let commit = "b".repeat(40);
     supervisor.dag.nodes[0].status = NodeStatus::Passed;
     supervisor.dag.nodes[0].finished_at_ms = Some(5);

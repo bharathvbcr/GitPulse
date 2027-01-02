@@ -5,7 +5,8 @@
 //!
 //! - [`digest`]: keyed digests of inputs. No prompt, memory file or tool schema is ever stored by
 //!   this module, only a digest that says whether two steps ran on the same one.
-//! - [`inputs`]: the kinds of input a step has, and the set of digests recorded for it.
+//! - [`inputs`]: the kinds of input a step has, the set of digests recorded for it, and what kind
+//!   of record showed each.
 //! - [`links`]: the `caused_by` member of a ledger event's `detail_json`.
 //! - [`collect`]: reads the steps behind a failure from the ledger and the campaign records.
 //! - [`analyze`]: ranks what may have made a step fail. Pure.
@@ -30,3 +31,6 @@ pub mod inputs;
 pub mod links;
 pub mod report;
 pub mod trials;
+
+#[cfg(test)]
+mod story_tests;
