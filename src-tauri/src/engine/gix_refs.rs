@@ -723,6 +723,11 @@ pub(crate) fn list_tags_payload(
     let Ok(iter) = platform.prefixed("refs/tags/") else {
         return Ok(GixRead::Fallback("prefixed_iter"));
     };
+    #[cfg(test)]
+    {
+        use crate::engine::worktree::read_log;
+        read_log::record(read_log::Kind::TagListing, repo, read_log::Route::InProcess);
+    }
 
     struct TagRow {
         refname: String,

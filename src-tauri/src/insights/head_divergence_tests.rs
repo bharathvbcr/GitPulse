@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The snapshot's per-HEAD divergence read is cached by the immutable
-//! `(head, base)` pair: a steady-state snapshot spawns no `rev-list`, one moved
-//! HEAD costs exactly one, and a cold cache past the per-pass cap is reported
+//! `(head, base)` pair: a steady-state snapshot walks nothing, one moved HEAD
+//! costs exactly one walk, and a cold cache past the per-pass cap is reported
 //! as unmeasured, never as `ahead: 0, behind: 0`.
 
 use super::*;
+use crate::engine::worktree::read_log;
 use crate::test_support::{git_in, repo_with_worktrees, write};
 use std::path::PathBuf;
 
@@ -23,12 +24,14 @@ fn is_batched_head_read(argv: &[String]) -> bool {
         && argv.iter().any(|arg| arg.contains("ahead-behind:"))
 }
 
-/// How many per-HEAD `rev-list` reads have been spawned from `repo` so far.
+/// How many per-HEAD reads `repo` has had so far: walks in this process, and
+/// the `rev-list` children that answer where those decline.
 fn head_reads(repo: &std::path::Path) -> usize {
-    crate::engine::process::spawn_log::spawns_in(repo)
+    let children = crate::engine::process::spawn_log::spawns_in(repo)
         .iter()
         .filter(|argv| is_head_read(argv))
-        .count()
+        .count();
+    children + read_log::reads_of(read_log::Kind::AheadBehind, repo)
 }
 
 /// How many batched `for-each-ref` divergence reads have been spawned from `repo`.
@@ -160,7 +163,7 @@ fn a_cold_cache_past_the_per_pass_cap_is_unmeasured_never_zero() {
 
     let measured = worktree::measure_head_divergence_capped(&root, &heads, &clock, 2);
 
-    assert_eq!(head_reads(&root), 2, "the cap is on rev-list spawns");
+    assert_eq!(head_reads(&root), 2, "the cap is on per-HEAD reads");
     assert_eq!(measured.by_head.len(), 2, "{measured:?}");
     let reason = measured.unread.as_deref().expect("a reason");
     assert!(reason.starts_with("unmeasured:"), "{reason}");
@@ -192,7 +195,7 @@ fn a_miss_after_the_deadline_is_unmeasured_and_a_hit_still_answers() {
 
     let measured = worktree::measure_head_divergence_capped(&root, &heads, &passed, 8);
 
-    assert_eq!(head_reads(&root), before, "an expired deadline spawned");
+    assert_eq!(head_reads(&root), before, "an expired deadline read");
     assert_eq!(measured.by_head.len(), heads.len(), "hits cost nothing");
 }
 

@@ -897,6 +897,9 @@ pub(crate) mod read_log {
         /// (`gix_refs::list_branches_payload`). Only the in-process route is
         /// recorded: a fallback is a `for-each-ref` child in the spawn log.
         BranchListing,
+        /// The tag list (`gix_refs::list_tags_payload`). Only the in-process
+        /// route is recorded: a fallback is a `tag` child in the spawn log.
+        TagListing,
         /// One tip counted against a base (`gix_pool::ahead_behind_revs`).
         /// Only the in-process route is recorded: a fallback is a `rev-list`
         /// child in the spawn log.
@@ -17863,16 +17866,17 @@ some-future-field whatever
             "--format=%(refname)%00%(ahead-behind:{})",
             rev(&root, "main")
         );
-        let before = spawned_with(std::slice::from_ref(&root), "rev-list");
+        // A walk is in-process, or a `rev-list` child where that one declines.
+        let walks = || {
+            spawned_with(std::slice::from_ref(&root), "rev-list")
+                + read_log::reads_of(read_log::Kind::AheadBehind, &root)
+        };
+        assert_eq!(walks(), 0, "the batch answered, so nothing was walked");
         let walked = crate::engine::process::with_forced_spawn_failure_of(&format, || {
             list_worktrees(root.to_str().unwrap())
         })
         .expect("list");
-        assert_eq!(
-            spawned_with(std::slice::from_ref(&root), "rev-list") - before,
-            3,
-            "one walk per agent worktree"
-        );
+        assert_eq!(walks(), 3, "one walk per agent worktree");
         let counts = |list: &[WorktreeInfo]| -> Vec<Option<WorktreeDivergence>> {
             list.iter().map(|w| w.main_divergence.clone()).collect()
         };

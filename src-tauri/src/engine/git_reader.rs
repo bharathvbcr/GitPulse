@@ -1276,6 +1276,10 @@ impl GitReader {
         let ns_refs: Vec<&str> = ns_owned.iter().map(String::as_str).collect();
         let stamp = ref_cache::stamp(&repo, &ns_refs);
         let stash = std::cell::RefCell::new(HashMap::new());
+        let in_process = revision.is_none()
+            && spec.is_none()
+            && walk_refs.is_none()
+            && *walk_filter == HistoryWalkFilter::default();
         let mut commits = if walk_filter.has_pickaxe() || count <= wire {
             let run = ChunkRun {
                 stamp: stamp.as_ref(),
@@ -1283,6 +1287,7 @@ impl GitReader {
                 chunk,
                 last_start: skipped,
                 ahead_tried: std::cell::Cell::new(false),
+                in_process: std::cell::Cell::new(in_process),
             };
             Self::history_chunk(
                 &repo,
@@ -1314,6 +1319,7 @@ impl GitReader {
                 // The loop below reads chunks while `start + 1 < end`.
                 last_start: first + ((end - 2 - first) / chunk) * chunk,
                 ahead_tried: std::cell::Cell::new(false),
+                in_process: std::cell::Cell::new(in_process),
             };
             let mut start = first;
             let mut taken_to = skipped;
@@ -1416,10 +1422,21 @@ impl GitReader {
     ) -> Result<Vec<RawCommitNode>, CommandError> {
         let argv = history_log_args(skip, count, revision, spec, walk_filter, scope, walk_refs)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let in_process_eligible = revision.is_none()
-            && spec.is_none()
-            && walk_refs.is_none()
-            && *walk_filter == HistoryWalkFilter::default();
+        let in_process =
+            |skip: usize, count: usize, max_bytes: usize| -> Result<Option<String>, CommandError> {
+                if !run.in_process.get() {
+                    return Ok(None);
+                }
+                match crate::engine::gix_history::topo_history_payload(
+                    repo, skip, count, scope, max_bytes,
+                )? {
+                    crate::engine::gix_refs::GixRead::Value(text) => Ok(Some(text)),
+                    crate::engine::gix_refs::GixRead::Fallback(_) => {
+                        run.in_process.set(false);
+                        Ok(None)
+                    }
+                }
+            };
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
         // The walk is a function of the refs it starts from and of objects,
@@ -1454,18 +1471,14 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                if in_process_eligible {
-                    if let crate::engine::gix_refs::GixRead::Value(text) =
-                        crate::engine::gix_history::topo_history_payload(repo, skip, rows, scope)?
-                    {
-                        let mut pieces =
-                            slice_history_walk(&text, skip, run.chunk, wire, run.last_start, true)
-                                .into_iter();
-                        if let Some((start, first)) = pieces.next() {
-                            debug_assert_eq!(start, skip);
-                            run.stash.borrow_mut().extend(pieces);
-                            return Ok((first, true));
-                        }
+                if let Some(text) = in_process(skip, rows, history_walk_cap())? {
+                    let mut pieces =
+                        slice_history_walk(&text, skip, run.chunk, wire, run.last_start, true)
+                            .into_iter();
+                    if let Some((start, first)) = pieces.next() {
+                        debug_assert_eq!(start, skip);
+                        run.stash.borrow_mut().extend(pieces);
+                        return Ok((first, true));
                     }
                 }
                 let long =
@@ -1483,12 +1496,8 @@ impl GitReader {
                     return Ok((first, true));
                 }
             }
-            if in_process_eligible {
-                if let crate::engine::gix_refs::GixRead::Value(text) =
-                    crate::engine::gix_history::topo_history_payload(repo, skip, count, scope)?
-                {
-                    return Ok((text, true));
-                }
+            if let Some(text) = in_process(skip, count, process::MAX_OUTPUT_BYTES)? {
+                return Ok((text, true));
             }
             git_cli::git_text_shared(repo, &args).map(|text| (text, true))
         })?;
@@ -6603,6 +6612,11 @@ struct ChunkRun<'a> {
     /// own rows, because a second walk to the same last chunk would be cut the
     /// same way and cost the same deadline again for every chunk after it.
     ahead_tried: std::cell::Cell<bool>,
+    /// Whether the in-process walk may be asked for this window. It is off for
+    /// a filtered window, and from the first walk that declined: the history
+    /// past its commit cap, or the refs it cannot read, are the same for every
+    /// later chunk, which would walk as far again only to fall back to git.
+    in_process: std::cell::Cell<bool>,
 }
 
 /// The refs a history walk starts from, as a ref listing is stamped: a single
@@ -6885,7 +6899,7 @@ pub(crate) fn with_history_chunk<T>(size: usize, body: impl FnOnce() -> T) -> T 
 }
 
 /// Output bytes one read-ahead walk of a history window may print before it is
-/// cut: the engine's own backstop.
+/// cut: the engine's own backstop. An in-process walk past it is left to git.
 #[cfg(not(test))]
 fn history_walk_cap() -> usize {
     process::MAX_OUTPUT_BYTES
@@ -15874,115 +15888,165 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         assert!(fine.warnings.is_empty(), "{:?}", fine.warnings);
     }
 
+    /// Which reader answers a history window in a test: the in-process walk, or
+    /// `git log`, by making the in-process one decline as it does on a history
+    /// past its commit cap. What the chunks guarantee holds for both.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HistoryRoute {
+        InProcess,
+        Git,
+    }
+
+    /// The `(skip, rows)` of every walk one read started, by reader.
+    #[derive(Debug)]
+    struct HistoryWalks {
+        in_process: Vec<(usize, usize)>,
+        git: Vec<(usize, usize)>,
+    }
+
+    fn history_walks_during<T>(repo: &Path, body: impl FnOnce() -> T) -> (T, HistoryWalks) {
+        use crate::engine::gix_history::walk_log;
+        let (spawned, walked) = (
+            process::spawn_log::spawns_in(repo).len(),
+            walk_log::walks_in(repo).len(),
+        );
+        let out = body();
+        let number = |argv: &[String], flag: &str| -> usize {
+            argv.iter()
+                .find_map(|arg| arg.strip_prefix(flag))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("no {flag} in {argv:?}"))
+        };
+        let git = process::spawn_log::spawns_in(repo)[spawned..]
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "log"))
+            .map(|argv| (number(argv, "--skip="), number(argv, "-n")))
+            .collect();
+        let in_process = walk_log::walks_in(repo)[walked..].to_vec();
+        (out, HistoryWalks { in_process, git })
+    }
+
+    impl HistoryRoute {
+        const BOTH: [Self; 2] = [Self::InProcess, Self::Git];
+
+        fn run<T>(self, body: impl FnOnce() -> T) -> T {
+            match self {
+                Self::InProcess => body(),
+                Self::Git => crate::engine::gix_history::with_max_walk_commits(0, body),
+            }
+        }
+
+        /// Runs `read`, which reads ONE window, on this route and returns the
+        /// walks that answered it. Nothing else may have walked: no `git log`
+        /// beside an in-process answer, and no more than the one attempt that
+        /// declined before git was asked.
+        fn walks_of_one_read<T>(
+            self,
+            repo: &Path,
+            read: impl FnOnce() -> T,
+        ) -> (T, Vec<(usize, usize)>) {
+            let (out, walks) = history_walks_during(repo, || self.run(read));
+            let answered = match self {
+                Self::InProcess => {
+                    assert!(walks.git.is_empty(), "read twice: {walks:?}");
+                    walks.in_process
+                }
+                Self::Git => {
+                    assert!(
+                        walks.in_process.len() <= 1,
+                        "a declined walk was asked again: {walks:?}"
+                    );
+                    walks.git
+                }
+            };
+            (out, answered)
+        }
+    }
+
+    /// A fixture of `commits` empty commits over its seed, and its path.
+    fn linear_history(commits: usize) -> (tempfile::TempDir, PathBuf) {
+        let dir = init_repo_with_remotes(&[], "main");
+        for n in 0..commits {
+            git_in(
+                dir.path(),
+                &["commit", "--allow-empty", "-m", &format!("c{n}")],
+            );
+        }
+        let repo = dir.path().canonicalize().unwrap();
+        (dir, repo)
+    }
+
+    fn history_ids(rows: &[RawCommitNode]) -> Vec<String> {
+        rows.iter().map(|r| r.id.clone()).collect()
+    }
+
     /// Growing the window reads only the chunks it has not seen, and the
     /// result is the window a single walk would have produced.
     #[test]
     fn growing_the_history_window_reads_only_the_new_chunk() {
         let _held = ref_cache::retention();
-        let dir = init_repo_with_remotes(&[], "main");
-        for n in 0..40 {
-            git_in(
-                dir.path(),
-                &["commit", "--allow-empty", "-m", &format!("c{n}")],
+        for route in HistoryRoute::BOTH {
+            let (_dir, repo) = linear_history(40);
+            let path = repo.to_str().unwrap();
+            let page = |skip, count| {
+                GitReader::read_commit_history_paged(path, skip, count, None, None, RefScope::Named)
+                    .unwrap()
+            };
+
+            let whole = with_history_chunk(usize::MAX, || route.run(|| page(0, 30)));
+            assert_eq!(whole.len(), 30);
+
+            let (first, (second, walks)) = with_history_chunk(10, || {
+                eager_unhurried(|| {
+                    let first = route.run(|| page(0, 20));
+                    (first, route.walks_of_one_read(&repo, || page(0, 30)))
+                })
+            });
+            assert_eq!(history_ids(&first), history_ids(&whole[..20]));
+            assert_eq!(
+                history_ids(&second),
+                history_ids(&whole),
+                "{route:?}: chunked read differs from one walk"
             );
+            assert_eq!(
+                walks,
+                [(20, 11)],
+                "{route:?}: the larger window re-read chunks it already held"
+            );
+            // A page that starts mid-chunk is still exact.
+            let mid = with_history_chunk(10, || route.run(|| page(7, 18)));
+            let direct = with_history_chunk(usize::MAX, || route.run(|| page(7, 18)));
+            assert_eq!(history_ids(&mid), history_ids(&direct));
+            assert_eq!(mid.len(), 18);
         }
-        let repo = dir.path().canonicalize().unwrap();
-        let path = repo.to_str().unwrap();
-        let log_skips = |since: usize| -> Vec<String> {
-            process::spawn_log::spawns_in(&repo)[since..]
-                .iter()
-                .filter(|argv| argv.iter().any(|a| a == "log"))
-                .filter_map(|argv| argv.iter().find(|a| a.starts_with("--skip=")).cloned())
-                .collect()
-        };
-        let ids = |rows: &[RawCommitNode]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-
-        let whole = with_history_chunk(usize::MAX, || {
-            GitReader::read_commit_history_paged(path, 0, 30, None, None, RefScope::Named)
-        })
-        .unwrap();
-        assert_eq!(whole.len(), 30);
-
-        let (first, second, before, middle) = with_history_chunk(10, || {
-            eager_unhurried(|| {
-                let first =
-                    GitReader::read_commit_history_paged(path, 0, 20, None, None, RefScope::Named)
-                        .unwrap();
-                let before = process::spawn_log::spawns_in(&repo).len();
-                let second =
-                    GitReader::read_commit_history_paged(path, 0, 30, None, None, RefScope::Named)
-                        .unwrap();
-                let middle = process::spawn_log::spawns_in(&repo).len();
-                (first, second, before, middle)
-            })
-        });
-        assert_eq!(ids(&first), ids(&whole[..20]));
-        assert_eq!(
-            ids(&second),
-            ids(&whole),
-            "chunked read differs from one walk"
-        );
-        assert_eq!(
-            log_skips(before),
-            vec!["--skip=20".to_string()],
-            "the larger window re-read chunks it already held (spawns {before}..{middle})"
-        );
-        // A page that starts mid-chunk is still exact.
-        let mid = with_history_chunk(10, || {
-            GitReader::read_commit_history_paged(path, 7, 18, None, None, RefScope::Named)
-        })
-        .unwrap();
-        let direct = with_history_chunk(usize::MAX, || {
-            GitReader::read_commit_history_paged(path, 7, 18, None, None, RefScope::Named)
-        })
-        .unwrap();
-        assert_eq!(ids(&mid), ids(&direct));
-        assert_eq!(mid.len(), 18);
     }
 
     /// The graph asks for cap + 1 rows (the has_more probe). A window of one
-    /// chunk plus that row must be ONE `git log`, not a second walk for a
-    /// single row (S4-04): the default page is 5,000 rows plus the probe over a
-    /// 5,000-row chunk.
+    /// chunk plus that row must be ONE walk, not a second walk for a single row
+    /// (S4-04): the default page is 5,000 rows plus the probe over a 5,000-row
+    /// chunk.
     #[test]
     fn a_window_of_one_chunk_plus_the_probe_row_is_one_log() {
         let _held = ref_cache::retention();
-        let dir = init_repo_with_remotes(&[], "main");
-        for n in 0..30 {
-            git_in(
-                dir.path(),
-                &["commit", "--allow-empty", "-m", &format!("c{n}")],
+        for route in HistoryRoute::BOTH {
+            let (_dir, repo) = linear_history(30);
+            let path = repo.to_str().unwrap();
+            let page = || {
+                GitReader::read_commit_history_paged(path, 0, 11, None, None, RefScope::Named)
+                    .unwrap()
+            };
+            let whole = with_history_chunk(usize::MAX, || route.run(page));
+            let (rows, walks) = with_history_chunk(10, || {
+                eager_unhurried(|| route.walks_of_one_read(&repo, page))
+            });
+            assert_eq!(rows.len(), 11);
+            assert_eq!(history_ids(&rows), history_ids(&whole));
+            assert_eq!(
+                walks,
+                [(0, 11)],
+                "{route:?}: chunk + 1 rows was read as more than one walk"
             );
         }
-        let repo = dir.path().canonicalize().unwrap();
-        let path = repo.to_str().unwrap();
-        let logs = || -> usize {
-            process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|a| a == "log"))
-                .count()
-        };
-        let whole = with_history_chunk(usize::MAX, || {
-            GitReader::read_commit_history_paged(path, 0, 11, None, None, RefScope::Named)
-        })
-        .unwrap();
-        let before = logs();
-        let rows = with_history_chunk(10, || {
-            eager_unhurried(|| {
-                GitReader::read_commit_history_paged(path, 0, 11, None, None, RefScope::Named)
-            })
-        })
-        .unwrap();
-        assert_eq!(rows.len(), 11);
-        assert_eq!(
-            rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
-            whole.iter().map(|r| &r.id).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            logs() - before,
-            1,
-            "chunk + 1 rows was read as more than one walk"
-        );
     }
 
     /// Windows of c, c+1, 2c, 2c+1, 2c+2 and 3c+2 rows, grown one after the
@@ -15991,164 +16055,104 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     #[test]
     fn chunk_windows_around_every_boundary_read_the_fewest_walks() {
         let _held = ref_cache::retention();
-        let dir = init_repo_with_remotes(&[], "main");
-        for n in 0..44 {
-            git_in(
-                dir.path(),
-                &["commit", "--allow-empty", "-m", &format!("c{n}")],
-            );
+        for route in HistoryRoute::BOTH {
+            let (_dir, repo) = linear_history(44);
+            let path = repo.to_str().unwrap();
+            let page = |skip, count| {
+                GitReader::read_commit_history_paged(path, skip, count, None, None, RefScope::Named)
+                    .unwrap()
+            };
+            let whole = with_history_chunk(usize::MAX, || route.run(|| page(0, 45)));
+            assert_eq!(whole.len(), 45);
+            let expected = [
+                (10, 1),
+                (11, 1),
+                (20, 1),
+                (21, 0),
+                (22, 1),
+                (32, 1),
+                (45, 1),
+            ];
+            let mut seen = Vec::new();
+            with_history_chunk(10, || {
+                eager_unhurried(|| {
+                    for (window, _) in expected {
+                        let (rows, walks) = route.walks_of_one_read(&repo, || page(0, window));
+                        assert_eq!(
+                            history_ids(&rows),
+                            history_ids(&whole[..window]),
+                            "{route:?}: window {window}"
+                        );
+                        seen.push((window, walks.len()));
+                    }
+                })
+            });
+            assert_eq!(seen, expected, "{route:?}: (window, new walks) per step");
+            // A window that ends exactly on a chunk, and one past the end of
+            // history, are both exact.
+            for window in [40, 41, 44, 45, 46, 60] {
+                let rows = with_history_chunk(10, || route.run(|| page(0, window)));
+                assert_eq!(
+                    history_ids(&rows),
+                    history_ids(&whole[..window.min(45)]),
+                    "{route:?}: window {window}"
+                );
+            }
+            // Paging from the middle of a chunk across the overlap row.
+            let mid = with_history_chunk(10, || route.run(|| page(9, 13)));
+            assert_eq!(history_ids(&mid), history_ids(&whole[9..22]));
         }
-        let repo = dir.path().canonicalize().unwrap();
-        let path = repo.to_str().unwrap();
-        let logs = || -> usize {
-            process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|a| a == "log"))
-                .count()
-        };
-        let ids = |rows: &[RawCommitNode]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-        let whole = with_history_chunk(usize::MAX, || {
-            GitReader::read_commit_history_paged(path, 0, 45, None, None, RefScope::Named)
-        })
-        .unwrap();
-        assert_eq!(whole.len(), 45);
-        let expected = [
-            (10, 1),
-            (11, 1),
-            (20, 1),
-            (21, 0),
-            (22, 1),
-            (32, 1),
-            (45, 1),
-        ];
-        let mut seen = Vec::new();
-        with_history_chunk(10, || {
-            eager_unhurried(|| {
-                for (window, _) in expected {
-                    let before = logs();
-                    let rows = GitReader::read_commit_history_paged(
-                        path,
-                        0,
-                        window,
-                        None,
-                        None,
-                        RefScope::Named,
-                    )
-                    .unwrap();
-                    assert_eq!(ids(&rows), ids(&whole[..window]), "window {window}");
-                    seen.push((window, logs() - before));
-                }
-            })
-        });
-        assert_eq!(seen, expected.to_vec(), "(window, new log walks) per step");
-        // A window that ends exactly on a chunk, and one past the end of
-        // history, are both exact.
-        for window in [40, 41, 44, 45, 46, 60] {
-            let rows = with_history_chunk(10, || {
-                GitReader::read_commit_history_paged(path, 0, window, None, None, RefScope::Named)
-            })
-            .unwrap();
-            assert_eq!(ids(&rows), ids(&whole[..window.min(45)]), "window {window}");
-        }
-        // Paging from the middle of a chunk across the overlap row.
-        let mid = with_history_chunk(10, || {
-            GitReader::read_commit_history_paged(path, 9, 13, None, None, RefScope::Named)
-        })
-        .unwrap();
-        assert_eq!(ids(&mid), ids(&whole[9..22]));
     }
 
-    /// A cold window of several chunks is ONE `git log`, not one `--skip` walk
-    /// per chunk (each of which re-walks every commit before its skip), and
-    /// every chunk it filled is kept, so reading the same window again spawns
-    /// nothing. Every row equals a single unchunked walk's.
+    /// A cold window of several chunks is ONE walk, not one `--skip` walk per
+    /// chunk (each of which re-walks every commit before its skip), and every
+    /// chunk it filled is kept, so reading the same window again walks nothing.
+    /// Every row equals a single unchunked walk's.
     #[test]
     fn a_cold_multi_chunk_window_is_one_log_and_fills_every_chunk() {
         let _held = ref_cache::retention();
-        let dir = init_repo_with_remotes(&[], "main");
-        for n in 0..44 {
-            git_in(
-                dir.path(),
-                &["commit", "--allow-empty", "-m", &format!("c{n}")],
-            );
-        }
-        let repo = dir.path().canonicalize().unwrap();
-        let path = repo.to_str().unwrap();
-        let log_argvs = |since: usize| -> Vec<Vec<String>> {
-            process::spawn_log::spawns_in(&repo)[since..]
-                .iter()
-                .filter(|argv| argv.iter().any(|a| a == "log"))
-                .cloned()
-                .collect()
-        };
-        let spawned = || process::spawn_log::spawns_in(&repo).len();
-        let ids = |rows: &[RawCommitNode]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-        let whole = with_history_chunk(usize::MAX, || {
-            GitReader::read_commit_history_paged(path, 0, 45, None, None, RefScope::Named)
-        })
-        .unwrap();
-        assert_eq!(whole.len(), 45);
+        for route in HistoryRoute::BOTH {
+            let (_dir, repo) = linear_history(44);
+            let path = repo.to_str().unwrap();
+            let page = |revision: Option<&str>| {
+                GitReader::read_commit_history_paged(path, 0, 45, revision, None, RefScope::Named)
+                    .unwrap()
+            };
+            let whole = with_history_chunk(usize::MAX, || route.run(|| page(None)));
+            assert_eq!(whole.len(), 45);
 
-        // Cold: 45 rows over chunks of 10 are five chunks (starts 0..=40).
-        let (cold, warm, grown, walks_cold, walks_warm, walks_grown) =
-            with_history_chunk(10, || {
-                eager_unhurried(|| {
-                    let before = spawned();
-                    let cold = GitReader::read_commit_history_paged(
-                        path,
-                        0,
-                        45,
-                        None,
-                        None,
-                        RefScope::Named,
-                    )
-                    .unwrap();
-                    let walks_cold = log_argvs(before);
-                    let before = spawned();
-                    let warm = GitReader::read_commit_history_paged(
-                        path,
-                        0,
-                        45,
-                        None,
-                        None,
-                        RefScope::Named,
-                    )
-                    .unwrap();
-                    let walks_warm = log_argvs(before);
-                    // A named revision is a different question: cold again.
-                    let before = spawned();
-                    let grown = GitReader::read_commit_history_paged(
-                        path,
-                        0,
-                        45,
-                        Some("main"),
-                        None,
-                        RefScope::Named,
-                    )
-                    .unwrap();
-                    let walks_grown = log_argvs(before);
-                    (cold, warm, grown, walks_cold, walks_warm, walks_grown)
-                })
-            });
-        assert_eq!(
-            ids(&cold),
-            ids(&whole),
-            "the cold window differs from one walk"
-        );
-        assert_eq!(ids(&warm), ids(&whole));
-        assert_eq!(ids(&grown), ids(&whole));
-        assert_eq!(
-            walks_cold.len(),
-            1,
-            "a cold window of five chunks must be one log, got {walks_cold:?}"
-        );
-        assert_eq!(
-            walks_warm.len(),
-            0,
-            "kept chunks are not read again: {walks_warm:?}"
-        );
-        // A different revision is a different question: its own single walk.
-        assert_eq!(walks_grown.len(), 1, "{walks_grown:?}");
+            // Cold: 45 rows over chunks of 10 are five chunks (starts 0..=40).
+            let ((cold, walks_cold), (warm, walks_warm), (named, walks_named)) =
+                with_history_chunk(10, || {
+                    eager_unhurried(|| {
+                        (
+                            route.walks_of_one_read(&repo, || page(None)),
+                            route.walks_of_one_read(&repo, || page(None)),
+                            // A named revision is a different question: cold
+                            // again, and git's on either route.
+                            HistoryRoute::Git.walks_of_one_read(&repo, || page(Some("main"))),
+                        )
+                    })
+                });
+            assert_eq!(
+                history_ids(&cold),
+                history_ids(&whole),
+                "{route:?}: the cold window differs from one walk"
+            );
+            assert_eq!(history_ids(&warm), history_ids(&whole));
+            assert_eq!(history_ids(&named), history_ids(&whole));
+            assert_eq!(
+                walks_cold,
+                [(0, 51)],
+                "{route:?}: a cold window of five chunks must be one walk"
+            );
+            assert!(
+                walks_warm.is_empty(),
+                "{route:?}: kept chunks are not read again: {walks_warm:?}"
+            );
+            // A different revision is a different question: its own single walk.
+            assert_eq!(walks_named, [(0, 51)]);
+        }
     }
 
     /// A window that grows past kept chunks walks once from the first chunk it
@@ -16156,40 +16160,28 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     #[test]
     fn growing_over_several_missing_chunks_is_one_log_from_the_first_missing() {
         let _held = ref_cache::retention();
-        let dir = init_repo_with_remotes(&[], "main");
-        for n in 0..44 {
-            git_in(
-                dir.path(),
-                &["commit", "--allow-empty", "-m", &format!("c{n}")],
+        for route in HistoryRoute::BOTH {
+            let (_dir, repo) = linear_history(44);
+            let path = repo.to_str().unwrap();
+            let page = |count| {
+                GitReader::read_commit_history_paged(path, 0, count, None, None, RefScope::Named)
+                    .unwrap()
+            };
+            let (held, (rows, walks)) = with_history_chunk(10, || {
+                eager_unhurried(|| {
+                    // Starts 0, 10, 20 are held after this.
+                    let (_, held) = route.walks_of_one_read(&repo, || page(22));
+                    (held, route.walks_of_one_read(&repo, || page(45)))
+                })
+            });
+            assert_eq!(held, [(0, 31)], "{route:?}: the first window walked once");
+            assert_eq!(rows.len(), 45);
+            assert_eq!(
+                walks,
+                [(30, 21)],
+                "{route:?}: starts 30 and 40 are one walk from the first missing chunk"
             );
         }
-        let repo = dir.path().canonicalize().unwrap();
-        let path = repo.to_str().unwrap();
-        let before = process::spawn_log::spawns_in(&repo).len();
-        let (rows, argvs) = with_history_chunk(10, || {
-            eager_unhurried(|| {
-                // Starts 0, 10, 20 are held after this.
-                GitReader::read_commit_history_paged(path, 0, 22, None, None, RefScope::Named)
-                    .unwrap();
-                let mid = process::spawn_log::spawns_in(&repo).len();
-                let rows =
-                    GitReader::read_commit_history_paged(path, 0, 45, None, None, RefScope::Named)
-                        .unwrap();
-                let argvs: Vec<Vec<String>> = process::spawn_log::spawns_in(&repo)[mid..]
-                    .iter()
-                    .filter(|argv| argv.iter().any(|a| a == "log"))
-                    .cloned()
-                    .collect();
-                (rows, argvs)
-            })
-        });
-        assert!(process::spawn_log::spawns_in(&repo).len() > before);
-        assert_eq!(rows.len(), 45);
-        assert_eq!(argvs.len(), 1, "starts 30 and 40 are one walk: {argvs:?}");
-        assert!(
-            argvs[0].iter().any(|a| a == "--skip=30"),
-            "the walk starts at the first missing chunk: {argvs:?}"
-        );
     }
 
     /// The cut of one long walk into chunks is exactly what a walk of each
@@ -16281,78 +16273,65 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     /// A read-ahead walk cut at its output cap (or its deadline) is not
     /// repeated: every chunk after it reads only its own rows, as the code did
     /// before it read ahead, so a window costs one cut walk plus one read per
-    /// chunk, not a cut walk per chunk.
+    /// chunk, not a cut walk per chunk. The in-process walk declines at the
+    /// same cap, and once it has (there or at its commit cap) the rest of the
+    /// window does not ask it again.
     #[test]
     fn a_cut_read_ahead_walk_is_not_repeated_for_every_later_chunk() {
         let _held = ref_cache::retention();
-        let dir = init_repo_with_remotes(&[], "main");
-        for n in 0..44 {
-            git_in(
-                dir.path(),
-                &["commit", "--allow-empty", "-m", &format!("c{n}")],
+        for route in HistoryRoute::BOTH {
+            let (_dir, repo) = linear_history(44);
+            let path = repo.to_str().unwrap();
+            let page = || {
+                GitReader::read_commit_history_paged(path, 0, 45, None, None, RefScope::Named)
+                    .unwrap()
+            };
+            let whole = with_history_chunk(usize::MAX, || route.run(page));
+            // 400 bytes is three records: the walk covers no whole chunk of ten.
+            let (rows, walks) = with_history_walk_cap(400, || {
+                with_history_chunk(10, || {
+                    eager_unhurried(|| history_walks_during(&repo, || route.run(page)))
+                })
+            });
+            assert_eq!(
+                history_ids(&rows),
+                history_ids(&whole),
+                "{route:?}: a cut walk changed the window"
+            );
+            assert_eq!(
+                walks.in_process,
+                [(0, 51)],
+                "{route:?}: one in-process attempt, which declined: {walks:?}"
+            );
+            assert_eq!(
+                walks.git,
+                [(0, 51), (0, 11), (10, 11), (20, 11), (30, 11), (40, 11)],
+                "{route:?}: the cut walk plus one read for each of the five chunks"
             );
         }
-        let repo = dir.path().canonicalize().unwrap();
-        let path = repo.to_str().unwrap();
-        let whole = with_history_chunk(usize::MAX, || {
-            GitReader::read_commit_history_paged(path, 0, 45, None, None, RefScope::Named)
-        })
-        .unwrap();
-        let before = process::spawn_log::spawns_in(&repo).len();
-        // 400 bytes is three records: the walk covers no whole chunk of ten.
-        let rows = with_history_walk_cap(400, || {
-            with_history_chunk(10, || {
-                eager_unhurried(|| {
-                    GitReader::read_commit_history_paged(path, 0, 45, None, None, RefScope::Named)
-                })
-            })
-        })
-        .unwrap();
-        assert_eq!(
-            rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
-            whole.iter().map(|r| &r.id).collect::<Vec<_>>(),
-            "a cut walk changed the window"
-        );
-        let logs: Vec<Vec<String>> = process::spawn_log::spawns_in(&repo)[before..]
-            .iter()
-            .filter(|argv| argv.iter().any(|a| a == "log"))
-            .cloned()
-            .collect();
-        let long = logs
-            .iter()
-            .filter(|argv| argv.iter().any(|a| a == "-n51"))
-            .count();
-        assert_eq!(long, 1, "one read-ahead walk, however it ended: {logs:?}");
-        assert_eq!(
-            logs.len(),
-            6,
-            "the cut walk plus one read for each of the five chunks: {logs:?}"
-        );
     }
 
-    /// One page that fits a chunk (and its probe row) is one process in total:
-    /// the `git log` and nothing else, root commit and all.
+    /// One page that fits a chunk (and its probe row) is one walk in total and
+    /// nothing else, root commit and all: no process when it is read
+    /// in-process, and exactly one, the `git log`, when it is not.
     #[test]
     fn one_history_page_spawns_exactly_one_process() {
         let _held = ref_cache::retention();
-        let dir = init_repo_with_remotes(&[], "main");
-        for n in 0..9 {
-            git_in(
-                dir.path(),
-                &["commit", "--allow-empty", "-m", &format!("c{n}")],
-            );
+        for (route, processes) in [(HistoryRoute::InProcess, 0), (HistoryRoute::Git, 1)] {
+            let (_dir, repo) = linear_history(9);
+            let path = repo.to_str().unwrap();
+            let before = process::spawn_log::spawns_in(&repo).len();
+            let (rows, walks) = eager_unhurried(|| {
+                route.walks_of_one_read(&repo, || {
+                    GitReader::read_commit_history_paged(path, 0, 10, None, None, RefScope::Named)
+                        .unwrap()
+                })
+            });
+            assert_eq!(rows.len(), 10, "the page reaches the root commit");
+            assert_eq!(walks, [(0, 10)], "{route:?}: one page, one walk");
+            let spawned: Vec<Vec<String>> = process::spawn_log::spawns_in(&repo)[before..].to_vec();
+            assert_eq!(spawned.len(), processes, "{route:?}: {spawned:?}");
         }
-        let repo = dir.path().canonicalize().unwrap();
-        let path = repo.to_str().unwrap();
-        let before = process::spawn_log::spawns_in(&repo).len();
-        let rows = eager_unhurried(|| {
-            GitReader::read_commit_history_paged(path, 0, 10, None, None, RefScope::Named)
-        })
-        .unwrap();
-        assert_eq!(rows.len(), 10, "the page reaches the root commit");
-        let spawned: Vec<Vec<String>> = process::spawn_log::spawns_in(&repo)[before..].to_vec();
-        assert_eq!(spawned.len(), 1, "one page, one process: {spawned:?}");
-        assert!(spawned[0].iter().any(|a| a == "log"), "{spawned:?}");
     }
 
     /// Every (chunk size, history length, skip, count) over a small repository
@@ -21782,12 +21761,15 @@ mod relocated_cli_cycle_tests {
     }
 
     /// A history window is read as one long walk cut into chunks. Cancelled at that
-    /// walk, it keeps nothing in `ref_cache` and leaves no state for the next
-    /// call: a later call walks again and returns the whole window.
+    /// walk, in-process or as a `git log`, it keeps nothing in `ref_cache` and
+    /// leaves no state for the next call: a later call walks again and returns the
+    /// whole window.
     #[cfg(unix)]
     #[test]
     fn a_cancelled_history_read_ahead_keeps_nothing_and_leaks_nothing_into_the_next_call() {
         use super::{with_history_chunk, GitReader};
+        use crate::engine::gix_history::walk_log;
+        use crate::engine::process::read_cancel;
         use crate::graph::RefScope;
         let repo = crate::test_support::git_repo();
         for n in 0..12 {
@@ -21800,17 +21782,45 @@ mod relocated_cli_cycle_tests {
         let window = |path: &str| {
             GitReader::read_commit_history_paged(path, 0, 10, None, None, RefScope::Named)
         };
+        // The walks of one call by either route: `git log` children, and
+        // in-process walks.
+        let walks_of = |path: &str| {
+            let before = walk_log::walks_in(repo.path()).len();
+            let (rows, labels) = crate::engine::process::spawn_labels_during(|| window(path));
+            let logs = labels.iter().filter(|label| *label == "git log").count();
+            let in_process = walk_log::walks_in(repo.path()).len() - before;
+            (rows, in_process, logs)
+        };
         crate::engine::ref_cache::eager(|| {
             with_history_chunk(3, || {
-                // The window's first walk is cancelled as it starts, by the caller
-                // leaving: the hook is the caller's abort landing at that spawn.
-                let scope =
-                    crate::engine::process::read_cancel::ReadScope::open(Some("rc-readahead"));
+                // The caller leaves as the window's first walk starts in this
+                // process: the walk stops, and no `git log` is started for it.
+                let scope = read_cancel::ReadScope::open(Some("rc-readahead-gix"));
+                let (outcome, in_process, logs) = {
+                    let _in = scope.enter();
+                    walk_log::with_hook(
+                        || {
+                            read_cancel::cancel("rc-readahead-gix");
+                        },
+                        || walks_of(&path),
+                    )
+                };
+                assert!(
+                    outcome.is_err_and(|err| read_cancel::is_cancelled_error(&err)),
+                    "the cancelled window must not return rows"
+                );
+                assert_eq!((in_process, logs), (1, 0), "one walk, then nothing");
+                drop(scope);
+
+                // The same at the `git log` that answers where the in-process
+                // walk declines: the hook is the caller's abort landing at that
+                // spawn.
+                let scope = read_cancel::ReadScope::open(Some("rc-readahead"));
                 let outcome = {
                     let _in = scope.enter();
                     crate::engine::process::with_forced_spawn_failure_then(
                         || {
-                            crate::engine::process::read_cancel::cancel("rc-readahead");
+                            read_cancel::cancel("rc-readahead");
                         },
                         || window(&path),
                     )
@@ -21822,20 +21832,22 @@ mod relocated_cli_cycle_tests {
                 drop(scope);
 
                 // Nothing was kept: the same window, asked again, walks.
-                let (again, walks) = crate::engine::process::spawn_labels_during(|| window(&path));
+                let (again, in_process, logs) = walks_of(&path);
                 let rows = again.expect("a later call is a fresh read");
                 assert_eq!(rows.len(), 10, "the whole window comes back");
-                assert!(
-                    walks.iter().any(|label| label == "git log"),
-                    "an answer was kept from the cancelled read: {walks:?}"
+                assert_eq!(
+                    in_process + logs,
+                    1,
+                    "an answer was kept from a cancelled read"
                 );
 
                 // And what that call kept is whole: asked a third time, it is served.
-                let (third, walks) = crate::engine::process::spawn_labels_during(|| window(&path));
+                let (third, in_process, logs) = walks_of(&path);
                 assert_eq!(third.unwrap().len(), rows.len());
-                assert!(
-                    !walks.iter().any(|label| label == "git log"),
-                    "the control: a complete window is kept ({walks:?})"
+                assert_eq!(
+                    in_process + logs,
+                    0,
+                    "the control: a complete window is kept"
                 );
             })
         });

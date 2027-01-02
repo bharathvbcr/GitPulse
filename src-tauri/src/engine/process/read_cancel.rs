@@ -94,6 +94,16 @@ pub(crate) fn current() -> Option<ReadCancel> {
     CURRENT.with(|slot| slot.borrow().clone())
 }
 
+/// Refuses when the request this thread serves has been cancelled: what a `git`
+/// child's runner asks before it starts anything more, for a read answered in
+/// this process.
+pub(crate) fn check() -> Result<(), CommandError> {
+    if current().is_some_and(|cancel| cancel.is_cancelled()) {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
 /// Puts `cancel` in force on this thread until dropped, then restores what was
 /// there, so a pooled thread never carries one request's flag into the next.
 pub(crate) struct ScopeGuard(Option<ReadCancel>);
@@ -341,6 +351,19 @@ mod tests {
         // The duplicate's drop must not remove the first's registration.
         drop(second);
         assert!(cancel("rc-test-live"));
+    }
+
+    #[test]
+    fn a_check_refuses_only_inside_a_cancelled_scope() {
+        assert!(check().is_ok());
+        let scope = ReadScope::open(Some("rc-test-check"));
+        {
+            let _in = scope.enter();
+            assert!(check().is_ok());
+            assert!(cancel("rc-test-check"));
+            assert!(is_cancelled_error(&check().unwrap_err()));
+        }
+        assert!(check().is_ok(), "the flag left with its scope");
     }
 
     #[test]
