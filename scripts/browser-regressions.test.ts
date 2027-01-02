@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, pageOf, readBrowserVerdict, requestLog, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, pageOf, readBrowserVerdict, requestLog, resolveEngine, SWIFT_COLD_START_MS, verdictRowFloor, waitForProcessClose, warmSwiftToolchain } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
@@ -146,6 +146,36 @@ describe("browser regression gate", () => {
   });
   it("accepts the completed real-browser assertion set", () => {
     expect(readBrowserVerdict(html(Array.from({ length: 24 }, () => ({ pass: true }))))).toBe("24/24 browser regressions passed");
+  });
+});
+
+describe("the first start of the Swift tools", () => {
+  it("gets its own, longer limit than a page allows, and only for WebKit", async () => {
+    const calls: { file: string; args: string[]; timeout: number }[] = [];
+    const start = async (file: string, args: string[], options: { timeout: number }) => {
+      calls.push({ file, args, timeout: options.timeout });
+    };
+    await warmSwiftToolchain("chrome", start);
+    await warmSwiftToolchain("webview", start);
+    expect(calls).toEqual([]);
+    await warmSwiftToolchain("webkit", start);
+    expect(calls).toEqual([{ file: "xcrun", args: ["swift", "--version"], timeout: SWIFT_COLD_START_MS }]);
+    expect(SWIFT_COLD_START_MS).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it("still fails the run when the tools are missing or never answer", async () => {
+    await expect(warmSwiftToolchain("webkit", async () => { throw new Error("spawn xcrun ENOENT"); }))
+      .rejects.toThrow("The Swift tools did not start: spawn xcrun ENOENT");
+    await expect(warmSwiftToolchain("webkit", async () => { throw Object.assign(new Error("Command failed"), { killed: true }); }))
+      .rejects.toThrow(`no answer within ${SWIFT_COLD_START_MS / 1000} seconds`);
+  });
+
+  it("happens before the first page of a run", () => {
+    const source = readFileSync(new URL("./browser-regressions.mjs", import.meta.url), "utf8");
+    const main = source.slice(source.indexOf("async function main()"));
+    const warm = main.indexOf("await warmSwiftToolchain(engine)");
+    expect(warm).toBeGreaterThan(0);
+    expect(warm).toBeLessThan(main.indexOf("runHarness("));
   });
 });
 

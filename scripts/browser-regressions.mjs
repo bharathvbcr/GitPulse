@@ -513,6 +513,27 @@ async function removeTempDirSafe(targetPath) {
   }
 }
 
+/** How long the first start of the Swift tools on a machine may take. */
+export const SWIFT_COLD_START_MS = 120_000;
+
+/** Starts the Swift tools once, before any page's deadline runs. Their first
+ * start on a fresh machine reads the whole toolchain from disk: it took more
+ * than the 10 seconds a page allows for it, and the first page of a sweep
+ * failed without being opened.
+ * @param {BrowserEngine} engine
+ * @param {(file: string, args: string[], options: { timeout: number }) => Promise<unknown>} [start]
+ */
+export async function warmSwiftToolchain(engine, start = run) {
+  if (engine !== "webkit") return;
+  try {
+    await start("xcrun", ["swift", "--version"], { timeout: SWIFT_COLD_START_MS });
+  } catch (error) {
+    const killed = /** @type {any} */ (error)?.killed === true;
+    const reason = killed ? `no answer within ${SWIFT_COLD_START_MS / 1000} seconds` : error instanceof Error ? error.message : String(error);
+    throw new Error(`The Swift tools did not start: ${reason}`, { cause: error });
+  }
+}
+
 /** @param {string} harness @param {BrowserEngine} engine @param {string | null} [nativeBinary] @param {string | null} [sharedViteCacheDir] */
 async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheDir = null) {
   const seconds = harnessDeadlineSeconds(harness);
@@ -735,6 +756,7 @@ export function annotation(title, message) {
 async function main() {
   const engine = resolveEngine(process.argv.slice(2));
   const nativeBinary = engine === "webview" ? await ensureNativeRunner(process.argv.includes("--rebuild-native")) : null;
+  await warmSwiftToolchain(engine);
   const label = engineDisplayName(engine);
   const harnessIndex = process.argv.indexOf("--harness");
   if (process.argv.includes("--all")) {
