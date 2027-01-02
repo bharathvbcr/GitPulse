@@ -166,6 +166,23 @@
     return [...head, ...extra, ...tail].map(l => JSON.stringify(l));
   }
 
+  function virtual3800Lines() {
+    const out = [];
+    let turn = 0;
+    while (out.length < 3800) {
+      turn += 1;
+      out.push(JSON.stringify({ type: "mavi_user", text: `Turn ${turn}: verify virtualized timeline row ${turn}`, turn, at: Date.now() - (4_000_000 - turn * 1000) }));
+      if (out.length >= 3800) break;
+      const answer = turn === 5
+        ? "Found **NEEDLE_EARLY_TURN_MATCH** in `src/charge.ts` during early turn inspection.\n\n- Verified retry backoff bounds\n- Preserved idempotency key handling"
+        : `Completed turn ${turn} review of \`src/mod_${turn % 25}.ts\`.\n\n- Verified incremental row derivation\n- Confirmed bounded DOM mounting`;
+      out.push(JSON.stringify({ type: "assistant", message: { id: `va-${turn}`, role: "assistant", content: [{ type: "text", text: answer }] } }));
+      if (out.length >= 3800) break;
+      out.push(JSON.stringify({ type: "result", subtype: "success", duration_ms: 420, total_cost_usd: Number((turn * 0.01).toFixed(2)), usage: {} }));
+    }
+    return out;
+  }
+
   localStorage.setItem("gitpulse.mavi.threads.v1", JSON.stringify(scenario === "empty" ? [] : [
     { key: "k-main", sessionId: MAIN_SESSION, title: "Back off retries when the gateway times out", target: { kind: "local", root: ROOT }, mode: delegating ? "edit" : "ask", model: null, conversationId: scenario === "moved" ? "7c0e6c1a-4d1f-4c55-9b0e-2f8f5a1d3b21" : null, createdAt: 1, lastActivityAt: Date.now() - 20_000, seenAt: 0, movedToTerminalAt: scenario === "moved" ? Date.now() - 5_000 : null },
     { key: "k-done", sessionId: DONE_SESSION, title: "Why is the nightly build slow?", target: { kind: "local", root: ROOT }, mode: "inspect", model: null, conversationId: null, createdAt: 1, lastActivityAt: Date.now() - 3_500_000, seenAt: 0 },
@@ -303,8 +320,8 @@
           // A finished turn, then results handed to the agent.
           return { entries: entries([...doneLines(), deliveredResultsLine()]), next_seq: 99, summary: sessionSummary(MAIN_SESSION) };
         }
-        const rawMain = isLong ? longMainLines() : mainLines();
-        if (args.id === MAIN_SESSION) return { entries: entries(scenario === "moved" ? [...rawMain, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] })] : rawMain), next_seq: 999, summary: sessionSummary(MAIN_SESSION) };
+        const rawMain = scenario === "virtual3800" ? virtual3800Lines() : isLong ? longMainLines() : mainLines();
+        if (args.id === MAIN_SESSION) return { entries: entries(scenario === "moved" ? [...rawMain, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] })] : rawMain), next_seq: rawMain.length + 10, summary: sessionSummary(MAIN_SESSION) };
         return { entries: entries(doneLines()), next_seq: 99, summary: sessionSummary(DONE_SESSION) };
       }
       case "cmd_mavi_stop": {

@@ -329,10 +329,11 @@ function measureSize(targetItems: number, runs: number, iters: number): SizeRepo
 function main() {
   const { runs, iters, jsonPath } = parseArgs(process.argv.slice(2));
   const sizes = TARGET_SIZES.map((target) => measureSize(target, runs, iters));
+  const bunVersion = (globalThis as { Bun?: { version?: string } }).Bun?.version;
   const report = {
     schema_version: 1,
     benchmark: "mavi-timeline-derivation",
-    runtime: typeof Bun !== "undefined" ? `bun ${Bun.version}` : `node ${process.version}`,
+    runtime: bunVersion ? `bun ${bunVersion}` : `node ${process.version}`,
     platform: process.platform,
     arch: process.arch,
     runs_per_size: runs,

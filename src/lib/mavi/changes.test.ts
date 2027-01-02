@@ -154,4 +154,51 @@ describe("allTurnTotals over a thread it has counted before", () => {
     tool.name = "Write";
     expect(allTurnTotals(state, null).get(1)).toEqual({ files: 1, added: 3, removed: 0 });
   });
+
+  it("reuses immutable prefix without re-scanning older settled edit tools on tail append", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "turn 1", turn: 1 }));
+    applyLine(state, edit("e1"));
+    applyLine(state, result("e1", ["-a", "+b", "+c"]));
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", duration_ms: 10, total_cost_usd: 0.01 }));
+
+    const before = allTurnTotals(state, "/r");
+    expect(before.get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+
+    const settledTool = state.items.find((i) => i.kind === "tool")!;
+    if (settledTool.kind !== "tool") throw new Error("expected tool");
+    let statusReads = 0;
+    const origStatus = settledTool.status;
+    Object.defineProperty(settledTool, "status", {
+      get() {
+        statusReads += 1;
+        return origStatus;
+      },
+      configurable: true,
+    });
+
+    // Append a new turn at the tail
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "turn 2", turn: 2 }));
+    applyLine(state, edit("e2"));
+    const after = allTurnTotals(state, "/r");
+    expect(after.get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+    expect(after.get(2)).toEqual({ files: 1, added: 2, removed: 1 });
+    expect(statusReads).toBe(0);
+  });
+
+  it("matches fresh full-scan allTurnTotals across tail appends, turnFiles, and TRIM_CHUNK splices", () => {
+    const state = emptyThread();
+    for (let i = 0; i < 1020; i++) {
+      const turn = i + 1;
+      applyLine(state, JSON.stringify({ type: "mavi_user", text: `u${i}`, turn }));
+      applyLine(state, edit(`e${i}`));
+      applyLine(state, result(`e${i}`, ["-a", "+b"]));
+      applyLine(state, JSON.stringify({ type: "assistant", message: { id: `a${i}`, content: [{ type: "text", text: "ok" }] } }));
+      if (i % 250 === 0 || i === 1019) {
+        const inc = allTurnTotals(state, "/r");
+        const full = allTurnTotals({ ...state, items: [...state.items] }, "/r");
+        expect(inc).toEqual(full);
+      }
+    }
+  });
 });
