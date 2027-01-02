@@ -10,7 +10,7 @@
  * agent), so those differences live here once instead of in each form.
  */
 import type { ThreadRecord } from "./threads";
-import type { MaviBackend } from "./types";
+import type { MaviBackend, MaviCapabilities } from "./types";
 
 /** One agent to start a thread with. */
 export interface ProviderChoice {
@@ -66,8 +66,9 @@ export function providerOf(record: Pick<ThreadRecord, "backend" | "launcherId">)
  */
 export const newThreadProviders = new Map<string, ProviderChoice & { readonly model: string }>();
 
-/** Claude Code and Codex keep their conversations; another agent's ends with its process. */
-export function canResumeConversation(backend: MaviBackend): boolean {
+/** Claude Code, Codex, and loadSession-capable ACP agents can resume conversations. */
+export function canResumeConversation(backend: MaviBackend, capabilities?: MaviCapabilities | null): boolean {
+  if (capabilities) return capabilities.resume;
   return backend === "claude" || backend === "codex";
 }
 
@@ -79,9 +80,22 @@ export function runsOverSsh(agent: MaviBackend | "agy"): boolean {
   return agent === "claude" || agent === "codex" || agent === "acp";
 }
 
-/** Only Claude Code takes files and images; the host refuses them for the others. */
-export function takesAttachments(backend: MaviBackend): boolean {
-  return backend === "claude";
+/** Claude Code, Codex, and ACP agents accept attachments; Manvi does not. */
+export function takesAttachments(backend: MaviBackend, capabilities?: MaviCapabilities | null): boolean {
+  if (capabilities) return capabilities.attachments;
+  return backend === "claude" || backend === "codex" || backend === "acp";
+}
+
+/** Whether a running thread can switch permission mode live. */
+export function canSwitchModeLive(backend: MaviBackend, capabilities?: MaviCapabilities | null): boolean {
+  if (capabilities) return capabilities.live_mode;
+  return backend === "claude" || backend === "codex";
+}
+
+/** Whether a running thread can switch model live. */
+export function canSwitchModelLive(backend: MaviBackend, capabilities?: MaviCapabilities | null): boolean {
+  if (capabilities) return capabilities.live_model;
+  return backend === "claude" || backend === "codex";
 }
 
 export function attachmentsNote(label: string): string {
@@ -93,7 +107,7 @@ export function noResumeNote(label: string): string {
 }
 
 /** What keeps the conversation when a thread leaves the list, in a sentence for the confirmation. */
-export function conversationKeptBy(record: Pick<ThreadRecord, "backend" | "conversationId">): string {
+export function conversationKeptBy(record: Pick<ThreadRecord, "backend" | "conversationId" | "capabilities">): string {
   switch (record.backend ?? "claude") {
     case "claude":
       return (
@@ -102,6 +116,14 @@ export function conversationKeptBy(record: Pick<ThreadRecord, "backend" | "conve
       );
     case "codex":
       return "Codex keeps its own record of the conversation" + (record.conversationId ? ` under the id ${record.conversationId}.` : ".");
+    case "acp":
+      if (record.capabilities?.resume) {
+        return (
+          "This ACP agent keeps its own record of the conversation" +
+          (record.conversationId ? ` under the id ${record.conversationId}.` : ".")
+        );
+      }
+      return "This agent keeps no conversation to come back to.";
     default:
       return "This agent keeps no conversation to come back to.";
   }

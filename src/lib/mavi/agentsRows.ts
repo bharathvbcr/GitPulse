@@ -80,7 +80,9 @@ function presenceOf(record: ThreadRecord, summary: Pick<MaviSummary, "phase"> | 
     case "ready":
       return "Running, idle";
     default:
-      return record.conversationId && canResumeConversation(backendOf(record)) ? "Not running (can resume)" : "Not running";
+      return record.conversationId && canResumeConversation(backendOf(record), record.capabilities)
+        ? "Not running (can resume)"
+        : "Not running";
   }
 }
 

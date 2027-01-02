@@ -117,7 +117,7 @@ describe("Claude-only controls", () => {
     maviStore.panes = [{ id: "p1", key: "c1" }];
     const codex = render(MaviView).body;
     expect(codex).not.toContain('aria-label="Continue in terminal"');
-    expect(codex).toContain("Codex threads can't take attached files");
+    expect(codex).not.toContain("Codex threads can't take attached files");
     maviStore.panes = [{ id: "p1", key: "p" }];
     expect(render(MaviView).body).toContain('aria-label="Continue in terminal"');
   });

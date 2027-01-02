@@ -614,6 +614,45 @@ pub(crate) enum HostFile {
 /// stops the turn.
 pub(crate) type CopyToHost<'a> = dyn FnMut(&MaviAttachmentInput) -> Result<HostFile, String> + 'a;
 
+/// Validated, normalized attachment ready for protocol-native delivery on
+/// Codex or ACP backends (respecting the same 5 MiB / 20 MiB / 256 KiB caps
+/// and SSH upload staging as Claude Code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PreparedAttachment {
+    /// Validated image with canonical base64 bytes and magic-verified MIME type.
+    Image {
+        name: String,
+        mime_type: String,
+        data_base64: String,
+        /// Original local filesystem path when the session is local and backed by a file.
+        local_path: Option<String>,
+    },
+    /// Validated file or directory reference (local path, or SSH-staged remote path).
+    File {
+        name: String,
+        /// Local path (on local sessions) or staged remote path (on SSH sessions),
+        /// or `None` when not available on the target machine.
+        path: Option<String>,
+        /// Whether this path refers to a file on the local machine (readable for
+        /// ACP `ContentBlock::Resource` embedding).
+        is_local: bool,
+        is_directory: bool,
+        mime_type: Option<String>,
+    },
+}
+
+/// Result of preparing a user turn with optional attachments for any backend.
+pub(crate) struct PreparedUserMessage {
+    /// Serialized Claude Code `stream-json` line.
+    pub wire_line: String,
+    /// Normalized prompt text (user text + file reference block, or image fallback).
+    pub prompt_text: String,
+    /// Lightweight timeline metadata (`preview_data_url` is always `None`).
+    pub timeline: Vec<MaviAttachmentInfo>,
+    /// Protocol-native normalized attachments for Codex / ACP backends.
+    pub attachments: Vec<PreparedAttachment>,
+}
+
 // Each argument is one independent field of the reference line and its timeline
 // entry, set differently at every call site; a params struct would only move
 // the same names into a literal built beside each call.
@@ -622,6 +661,7 @@ fn push_file_reference(
     copy: &mut Option<&mut CopyToHost<'_>>,
     ref_lines: &mut Vec<String>,
     timeline: &mut Vec<MaviAttachmentInfo>,
+    prepared: &mut Vec<PreparedAttachment>,
     att: &MaviAttachmentInput,
     local_root: Option<&str>,
     kind: &str,
@@ -629,13 +669,17 @@ fn push_file_reference(
     size_bytes: Option<u64>,
     mut warning: Option<String>,
 ) -> Result<(), String> {
-    let shown = match copy.as_mut() {
-        None => Some(display_attachment_path(att, local_root)),
+    let is_local = copy.is_none();
+    let (shown, resolved_path) = match copy.as_mut() {
+        None => (
+            Some(display_attachment_path(att, local_root)),
+            att.path.clone(),
+        ),
         Some(copy) => match copy(att)? {
-            HostFile::At(path) => Some(path),
+            HostFile::At(path) => (Some(path.clone()), Some(path)),
             HostFile::NotCopied(why) => {
                 warning = Some(why);
-                None
+                (None, None)
             }
         },
     };
@@ -657,6 +701,13 @@ fn push_file_reference(
         }
         Some(shown) => ref_lines.push(format!("- {shown} (file)")),
     }
+    prepared.push(PreparedAttachment::File {
+        name: att.name.clone(),
+        path: resolved_path,
+        is_local,
+        is_directory: kind == "directory",
+        mime_type: mime_type.clone(),
+    });
     timeline.push(MaviAttachmentInfo {
         path: att.path.clone(),
         name: att.name.clone(),
@@ -679,17 +730,38 @@ pub(crate) fn user_message_with_attachments(
     attachments: &[MaviAttachmentInput],
     local_root: Option<&str>,
 ) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    let prepared = prepare_user_message_with_attachments(text, attachments, local_root)?;
+    Ok((prepared.wire_line, prepared.timeline))
+}
+
+/// Prepares a local user turn with validated attachments for any backend.
+pub(crate) fn prepare_user_message_with_attachments(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    local_root: Option<&str>,
+) -> Result<PreparedUserMessage, String> {
     build_user_message(text, attachments, local_root, None)
 }
 
 /// [`user_message_with_attachments`] for an agent on another machine: every
 /// attachment that is not sent inline goes through `copy`, and the prompt names
 /// the path it has there, never one on this computer.
+#[allow(dead_code)]
 pub(crate) fn user_message_for_host(
     text: &str,
     attachments: &[MaviAttachmentInput],
     copy: &mut CopyToHost<'_>,
 ) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    let prepared = prepare_user_message_for_host(text, attachments, copy)?;
+    Ok((prepared.wire_line, prepared.timeline))
+}
+
+/// Prepares an SSH-hosted user turn with validated and staged attachments for any backend.
+pub(crate) fn prepare_user_message_for_host(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    copy: &mut CopyToHost<'_>,
+) -> Result<PreparedUserMessage, String> {
     build_user_message(text, attachments, None, Some(copy))
 }
 
@@ -698,7 +770,7 @@ fn build_user_message(
     attachments: &[MaviAttachmentInput],
     local_root: Option<&str>,
     mut copy: Option<&mut CopyToHost<'_>>,
-) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+) -> Result<PreparedUserMessage, String> {
     let text = text.trim_end();
     if text.trim().is_empty() && attachments.is_empty() {
         return Err("Write a message first.".into());
@@ -724,6 +796,7 @@ fn build_user_message(
     let mut image_blocks: Vec<Value> = Vec::new();
     let mut ref_lines: Vec<String> = Vec::new();
     let mut timeline: Vec<MaviAttachmentInfo> = Vec::with_capacity(attachments.len());
+    let mut prepared: Vec<PreparedAttachment> = Vec::with_capacity(attachments.len());
     let mut total_image_bytes: usize = 0;
 
     for att in attachments {
@@ -739,6 +812,7 @@ fn build_user_message(
                     &mut copy,
                     &mut ref_lines,
                     &mut timeline,
+                    &mut prepared,
                     att,
                     local_root,
                     "directory",
@@ -758,6 +832,7 @@ fn build_user_message(
                     &mut copy,
                     &mut ref_lines,
                     &mut timeline,
+                    &mut prepared,
                     att,
                     local_root,
                     "file",
@@ -778,6 +853,7 @@ fn build_user_message(
                                 &mut copy,
                                 &mut ref_lines,
                                 &mut timeline,
+                                &mut prepared,
                                 att,
                                 local_root,
                                 "image",
@@ -801,6 +877,7 @@ fn build_user_message(
                                 &mut copy,
                                 &mut ref_lines,
                                 &mut timeline,
+                                &mut prepared,
                                 att,
                                 local_root,
                                 "image",
@@ -821,6 +898,7 @@ fn build_user_message(
                                 &mut copy,
                                 &mut ref_lines,
                                 &mut timeline,
+                                &mut prepared,
                                 att,
                                 local_root,
                                 "file",
@@ -844,6 +922,7 @@ fn build_user_message(
                                 &mut copy,
                                 &mut ref_lines,
                                 &mut timeline,
+                                &mut prepared,
                                 att,
                                 local_root,
                                 "image",
@@ -870,6 +949,12 @@ fn build_user_message(
                             "data": canonical_b64,
                         }
                     }));
+                    prepared.push(PreparedAttachment::Image {
+                        name: att.name.clone(),
+                        mime_type: mime.into(),
+                        data_base64: canonical_b64,
+                        local_path: (!on_host).then(|| att.path.clone()).flatten(),
+                    });
                     if att.path.is_some() {
                         let shown = shown_inline(att);
                         ref_lines.push(format!("- {shown} (image, attached inline)"));
@@ -905,6 +990,7 @@ fn build_user_message(
                             &mut copy,
                             &mut ref_lines,
                             &mut timeline,
+                            &mut prepared,
                             att,
                             local_root,
                             "image",
@@ -932,6 +1018,7 @@ fn build_user_message(
                             &mut copy,
                             &mut ref_lines,
                             &mut timeline,
+                            &mut prepared,
                             att,
                             local_root,
                             "image",
@@ -949,6 +1036,7 @@ fn build_user_message(
                             &mut copy,
                             &mut ref_lines,
                             &mut timeline,
+                            &mut prepared,
                             att,
                             local_root,
                             "file",
@@ -966,6 +1054,7 @@ fn build_user_message(
                             &mut copy,
                             &mut ref_lines,
                             &mut timeline,
+                            &mut prepared,
                             att,
                             local_root,
                             "image",
@@ -988,6 +1077,12 @@ fn build_user_message(
                             "data": b64,
                         }
                     }));
+                    prepared.push(PreparedAttachment::Image {
+                        name: att.name.clone(),
+                        mime_type: mime.into(),
+                        data_base64: b64,
+                        local_path: (!on_host).then(|| path.to_owned()),
+                    });
                     let shown = shown_inline(att);
                     ref_lines.push(format!("- {shown} (image, attached inline)"));
                     timeline.push(MaviAttachmentInfo {
@@ -1034,7 +1129,12 @@ fn build_user_message(
         json!({"type":"user","message":{"role":"user","content":image_blocks}}).to_string()
     };
 
-    Ok((wire_line, timeline))
+    Ok(PreparedUserMessage {
+        wire_line,
+        prompt_text,
+        timeline,
+        attachments: prepared,
+    })
 }
 
 /// A user turn.
