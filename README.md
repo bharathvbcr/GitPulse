@@ -19,7 +19,7 @@ the same view of your work over MCP.
 It is a native Rust and Tauri 2 app, free and open source.
 
 <!-- BEGIN GENERATED: gitpulse-readme-download-link -->
-[Download v0.2.0-beta.1](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) ·
+[Download v0.2.0-beta.1](https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.0-beta.1) ·
 <!-- END GENERATED: gitpulse-readme-download-link -->
 [Getting started](docs/GETTING_STARTED.md) ·
 [Documentation](docs/README.md) ·
@@ -59,7 +59,7 @@ details and limits, and [Why Waylode](docs/WHY_WAYLODE.md) compares it with othe
 ## Install
 
 <!-- BEGIN GENERATED: gitpulse-readme-release-status -->
-The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) (macos only). `v0.2.0-beta.2` (adding macos, windows, linux installers) is not yet published on GitHub Releases; see [Releases](https://github.com/bharathvbcr/GitPulse/releases) for current downloads.
+The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.0-beta.1) (macos only). `v0.2.0-beta.2` (adding macos, windows, linux installers) is not yet published on GitHub Releases; see [Releases](https://github.com/bharathvbcr/WayLode/releases) for current downloads.
 <!-- END GENERATED: gitpulse-readme-release-status -->
 
 | Platform | Status |
