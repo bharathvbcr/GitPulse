@@ -24,6 +24,12 @@
    * the content by `currentPath` is what stops those leaking into the next
    * repository. Untangling a leaf so it can survive a switch too is a
    * per-leaf decision; until it is made, the leaf is rebuilt.
+   *
+   * It has no `tabindex`. A click gives focus to the nearest focusable
+   * ancestor, and the arrows, Page Down and End scroll from whatever holds
+   * focus: a focusable panel takes both from the diff or file inside it, and
+   * the panel itself never scrolls. Left alone, the browser scrolls what was
+   * clicked, and a viewer's own keys see that nothing else holds focus.
    */
   let {
     view,
@@ -47,8 +53,7 @@
   role="tabpanel"
   id={section ? panelId(view, section) : undefined}
   aria-labelledby={section ? tabId(view, section) : undefined}
-  tabindex="0"
-  class="flex-1 flex flex-col min-h-0 focus:outline-hidden {className}"
+  class="flex-1 flex flex-col min-h-0 {className}"
 >
   {#key $repoStore.currentPath}
     {@render children()}

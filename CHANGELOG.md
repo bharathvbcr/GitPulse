@@ -11,6 +11,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Fixed
+
+- **Page Down, End and the arrow keys scroll a diff after you click into it** in the main
+  window, as they do in the diff's own window. The same goes for the other lists and
+  files in a view.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade
