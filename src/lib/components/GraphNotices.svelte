@@ -159,6 +159,13 @@
           This runs the command below. It writes derived data under the repository's
           <code class="font-mono">objects/info</code> and changes no git config.
         </p>
+        <p class="text-meta text-textMuted" data-testid="graph-notice-commit-graph-lasting">
+          Lasting effect: the graph keeps changed-path filters. Git's documentation says that once
+          <code class="font-mono">--changed-paths</code> is given, "future commit-graph writes will
+          automatically assume that this option was intended", so later writes, including git's own
+          maintenance, keep the filters until someone runs
+          <code class="font-mono">git commit-graph write --no-changed-paths</code>.
+        </p>
         <code
           class="block select-all font-mono text-meta text-textPrimary"
           data-testid="graph-notice-commit-graph-argv">{writeStep.plan.argv.join(" ")}</code
