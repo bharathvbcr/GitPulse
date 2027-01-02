@@ -12,6 +12,34 @@ export const DEVMAP_TOOLS_PATH = path.join(PACKAGE_DIR, "devmap-tools.json");
 
 const CANONICAL_RELEASE_ORDER = ["DevCouncil", "Manvi", "GitPulse", "Jarvis"];
 
+/**
+ * Single canonical owner repository for each file bundled in `@bharathvbcr/shared-contracts`.
+ * Non-owner repositories may only update foreign-owned files when syncing to an immutable
+ * published version whose digest is pinned in `PUBLISHED_VERSION_DIGESTS`.
+ */
+export const CONTRACT_FILE_OWNERS = Object.freeze({
+  "devmap-tools.json": "DevCouncil",
+  "release-train/v1.json": "DevCouncil",
+  "schema-versions/v1.json": "DevCouncil",
+  "serve.ops.schema.json": "Manvi",
+});
+
+/**
+ * Retired package versions whose digests collided across repositories and must never be reused.
+ */
+export const RETIRED_COLLIDED_VERSIONS = Object.freeze({
+  "1.2.0": "retired due to 3-way digest collision across DevCouncil, Manvi, and GitPulse; upgrade to >= 1.3.0",
+});
+
+/**
+ * Immutable ledger of published `@bharathvbcr/shared-contracts` versions and their canonical
+ * SHA-256 manifest digests. Mutating any file under a published version without a semver bump
+ * is rejected by CI.
+ */
+export const PUBLISHED_VERSION_DIGESTS = Object.freeze({
+  "1.3.0": "2a3ad12c4a07b2166ead666bd6eb0ce222c6fe51b18895cd85b98ef4d2833573",
+});
+
 /** @param {Buffer | string} content */
 export function sha256Hex(content) {
   return createHash("sha256").update(content).digest("hex");
@@ -148,8 +176,14 @@ export function verifyReleaseTrainManifest(pkgDirOrOpts = PACKAGE_DIR, extraOpts
       errors.push(`missing ${opts.repoReleaseTrainPath}`);
     } else if (!existsSync(pkgTrainPath)) {
       errors.push(`missing ${pkgTrainPath}`);
-    } else if (readFileSync(opts.repoReleaseTrainPath, "utf8") !== readFileSync(pkgTrainPath, "utf8")) {
-      errors.push("protocols/release-train/v1.json differs from packages/shared-contracts/release-train/v1.json");
+    } else {
+      try {
+        if (readFileSync(opts.repoReleaseTrainPath, "utf8") !== readFileSync(pkgTrainPath, "utf8")) {
+          errors.push("protocols/release-train/v1.json differs from packages/shared-contracts/release-train/v1.json");
+        }
+      } catch (err) {
+        errors.push(`release-train/v1.json copies could not be compared (${err instanceof Error ? err.message : String(err)})`);
+      }
     }
   }
 
@@ -299,4 +333,101 @@ export function verifyReleaseTrainManifest(pkgDirOrOpts = PACKAGE_DIR, extraOpts
     expectedSchemas,
     resolvedSchemas,
   };
+}
+
+/**
+ * Enforces contract file ownership and semver immutability for `@bharathvbcr/shared-contracts`.
+ *
+ * Rejects:
+ * 1. Any retired/collided version (such as `1.2.0`).
+ * 2. Any mismatch between `package.json` `version` and `manifest.json` `version`.
+ * 3. Any file in `manifest.files` lacking a declared owner in `CONTRACT_FILE_OWNERS`.
+ * 4. Any digest change under a published version in `PUBLISHED_VERSION_DIGESTS` without a semver bump.
+ * 5. When `baseManifest` is supplied, any digest change under the same version, or any edit to a
+ *    foreign-owned file unless syncing to an immutable published digest in `PUBLISHED_VERSION_DIGESTS`.
+ *
+ * @param {string} [pkgDir]
+ * @param {{
+ *   repoName?: string,
+ *   manifest?: { package?: string, version?: string, digest?: string, files?: Record<string, string> },
+ *   packageVersion?: string,
+ *   baseManifest?: { package?: string, version?: string, digest?: string, files?: Record<string, string> } | null,
+ * }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function verifyContractGovernance(pkgDir = PACKAGE_DIR, options = {}) {
+  const errors = [];
+  const manifest = options.manifest ?? readManifest(pkgDir);
+  const version = typeof manifest?.version === "string" ? manifest.version.trim() : "";
+  const digest = typeof manifest?.digest === "string" ? manifest.digest.trim() : "";
+
+  if (!version) {
+    errors.push("manifest.json missing version");
+    return { ok: false, errors };
+  }
+
+  if (Object.hasOwn(RETIRED_COLLIDED_VERSIONS, version)) {
+    errors.push(
+      `semver immutability violation: @bharathvbcr/shared-contracts@${version} is ${RETIRED_COLLIDED_VERSIONS[version]}`,
+    );
+  }
+
+  let pkgVersion = options.packageVersion;
+  if (pkgVersion === undefined) {
+    const pkgJsonPath = path.join(pkgDir, "package.json");
+    if (existsSync(pkgJsonPath)) {
+      try {
+        pkgVersion = JSON.parse(readFileSync(pkgJsonPath, "utf8")).version;
+      } catch (err) {
+        errors.push(`packages/shared-contracts/package.json unreadable (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
+  }
+  if (pkgVersion !== undefined && pkgVersion !== version) {
+    errors.push(`packages/shared-contracts/package.json version (${pkgVersion}) differs from manifest.json version (${version})`);
+  }
+
+  const files = manifest?.files && typeof manifest.files === "object" ? manifest.files : {};
+  for (const rel of Object.keys(files).sort()) {
+    if (!Object.hasOwn(CONTRACT_FILE_OWNERS, rel)) {
+      errors.push(`ownership violation: contract file ${rel} has no declared owner in CONTRACT_FILE_OWNERS`);
+    }
+  }
+
+  const isPublishedMatch =
+    Object.hasOwn(PUBLISHED_VERSION_DIGESTS, version) &&
+    digest === PUBLISHED_VERSION_DIGESTS[version];
+
+  if (Object.hasOwn(PUBLISHED_VERSION_DIGESTS, version) && !isPublishedMatch) {
+    errors.push(
+      `semver immutability violation: @bharathvbcr/shared-contracts@${version} is immutable with published digest ${PUBLISHED_VERSION_DIGESTS[version].slice(0, 12)}, got ${digest.slice(0, 12)}; bump semver version for any contract change`,
+    );
+  }
+
+  const base = options.baseManifest ?? null;
+  if (base && typeof base === "object") {
+    const baseVersion = typeof base.version === "string" ? base.version.trim() : "";
+    const baseDigest = typeof base.digest === "string" ? base.digest.trim() : "";
+    if (baseVersion && baseVersion === version && baseDigest && digest !== baseDigest) {
+      errors.push(
+        `semver immutability violation: version ${version} digest changed from ${baseDigest.slice(0, 12)} to ${digest.slice(0, 12)} without a semver bump`,
+      );
+    }
+    const repoName = options.repoName;
+    if (repoName) {
+      const baseFiles = base.files && typeof base.files === "object" ? base.files : {};
+      for (const [rel, sha] of Object.entries(files).sort(([a], [b]) => a.localeCompare(b))) {
+        if (baseFiles[rel] !== undefined && baseFiles[rel] !== sha) {
+          const owner = CONTRACT_FILE_OWNERS[rel];
+          if (owner && owner !== repoName && !isPublishedMatch) {
+            errors.push(
+              `ownership violation: ${repoName} modified foreign-owned contract file ${rel} (owned by ${owner}) without syncing to a published @bharathvbcr/shared-contracts release`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
 }
