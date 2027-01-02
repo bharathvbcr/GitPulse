@@ -1273,7 +1273,9 @@ fn generate_csprng_key() -> Result<[u8; CAMPAIGN_KEY_LEN], String> {
     Ok(key)
 }
 
-fn create_campaign_key_exclusive(key_path: &Path) -> Result<[u8; CAMPAIGN_KEY_LEN], String> {
+pub(crate) fn create_campaign_key_exclusive(
+    key_path: &Path,
+) -> Result<[u8; CAMPAIGN_KEY_LEN], String> {
     ensure_campaign_parent_dir(key_path)?;
     let key = generate_csprng_key()?;
     use std::io::Write;
@@ -1314,7 +1316,9 @@ fn create_campaign_key_exclusive(key_path: &Path) -> Result<[u8; CAMPAIGN_KEY_LE
     Ok(key)
 }
 
-fn load_verified_campaign_key(key_path: &Path) -> Result<[u8; CAMPAIGN_KEY_LEN], String> {
+pub(crate) fn load_verified_campaign_key(
+    key_path: &Path,
+) -> Result<[u8; CAMPAIGN_KEY_LEN], String> {
     verify_parent_dir_not_symlink(key_path)?;
     let sym_meta = std::fs::symlink_metadata(key_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

@@ -1,0 +1,84 @@
+# Feature: 007 - Causal Trace and Safe Handoffs
+
+> **Target**: 0.2.0-beta.3. Open work is listed in `tasks.md`.
+
+## Why
+
+Ten agents share a repository and one fails on its fiftieth step. Waylode records what was done and by whom, but not what each step ran on, what caused it, or which earlier step is the likely reason. It also has no check for agents that wait on each other, a handoff passes work but not a bounded right to do it, and a wrong statement in a handoff reaches every agent downstream without a trace.
+
+## User stories
+
+- **US1 - Ask why.** A person or an agent names a failed step and gets the earliest suspects, ranked, with the evidence for each and a list of what could not be seen.
+- **US2 - Confirm it.** The answer says which single input to change in a replay. Recording how the replays went supports or refutes the suspect.
+- **US3 - No silent deadlock.** Agents that wait on each other are told so, with the cycle, instead of timing out one after another.
+- **US4 - Hand over a bounded right.** A handoff can carry limits (paths, read-only, an end time). They hold while the work is open, end when it closes or the time passes, and can only get narrower when the work is handed on.
+- **US5 - Stop a wrong statement.** Statements made in a handoff or a result are marked unverified until somebody else checks them. Refuting one flags everything that was built on it.
+- **US6 - See a stuck agent.** Stalls and retry loops are visible in the default build, read-only.
+
+## Rules
+
+1. **An input that was not seen is named as missing.** It is never read as unchanged.
+2. **No text of a prompt, memory file, system prompt or tool schema is stored for tracing.** The ledger gets keyed digests (`trace/digest.rs`). The one exception is a campaign's own record, which keeps the bounded, redacted prompt Waylode itself wrote.
+3. **A link is provenance, not authority.** Server code builds links; an agent can't supply one as a finished object.
+4. **A trace narrows, it does not prove.** A suspect found by reading is `suspected` at most. Only replays that change one input make it `supported` or `refuted`.
+5. **Older builds keep working.** No schema version is raised. New fields are optional, and an absent limit means no limit.
+6. **Every list is bounded, and says when it was cut.**
+
+## Inputs of a step
+
+`prompt`, `tool_schema`, `memory`, `system_prompt`, `model`, `permission_mode`, `code_state` (`trace/inputs.rs`). Model, permission mode and commit are recorded as they are; the rest as digests.
+
+Transcript ingest writes two new ledger actions. Each row is a function of one transcript line, so nothing is held between lines and a re-read never makes a second copy.
+
+| Action | One row per | `object` | `detail_json` |
+| --- | --- | --- | --- |
+| `session.context` | line that shows an input: a human prompt, an instructions, memory, tool-record or system-prompt attachment | the line's `uuid` | `inputs` (`InputSet::to_json`), `prompt_id`, `subagent_id` |
+| `session.tool_error` | tool result flagged as an error, of any tool | the `tool_use_id` | `tool` when known, `error_class`, `prompt_id`, `subagent_id` |
+
+`error_class` is one of `schema_validation`, `unknown_tool`, `permission_denied`, `timeout`, `not_found`, `rate_limited`, `context_limit`, `command_failed`, `other`. The error's text is read to choose it and is not kept.
+
+Messages, handoffs and statements get ledger rows of their own, because the bus keeps 256 messages: `agent.message`, `agent.handoff`, `agent.statement`. They hold ids, kinds and states, never a body.
+
+## Failure analysis
+
+`waylode_failure_analysis` takes a ledger event, session, handoff or campaign step (or finds the newest failure), collects the steps behind it along `caused_by` links, session order, handoffs and campaign dependencies, and returns:
+
+- `failure`: the step that was examined;
+- `suspects`: `{category, step, confidence, status, evidence[], swap}`, best first. Category is one of `prompt`, `tool_schema`, `tool_call`, `memory`, `model`, `permission`, `handoff`, `statement`, `code`, `environment`. Status is `suspected`, `supported` or `refuted`;
+- `first_divergence`: the earliest step where a tracked input changed or an error began before the failure;
+- `gaps`: inputs not observed, links that no longer resolve, reads that were cut.
+
+Ranking is deterministic and uses fixed rules, never a model. Replays are recorded with `waylode_replay_outcome` (one changed input, passed or failed, which run). At least 3 replays with the change and 3 without are needed, and the pass rates must differ clearly, before a suspect is `supported`. An equal number with no difference makes it `refuted`. Model output varies, so a single replay settles nothing.
+
+## Waiting
+
+`waits/waits.json` beside the lanes folder holds who is waiting now. `waylode_wait_graph` joins it with open asks and handoffs. A cycle is a `deadlock` only when every agent on it is waiting right now and could not be released by anyone outside it; otherwise it is `potential`. `waylode_agent_wait` returns early with the cycle to one agent of it, the one that began to wait last, so the others keep waiting for its answer. Only a caller whose identity is proven can add itself.
+
+## Authority
+
+A handoff may carry `authority`: `paths` (globs the receiver may edit), `read_only`, and `expires_at_ms`. It is a limit, not a grant: it never lets an agent do what its own host refuses.
+
+- **Narrowing.** Somebody who works under a limited handoff can only hand on a narrower one: paths inside its own, an end no later.
+- **Validity is derived, never stored**: the record exists, is accepted or in progress, the time has not passed, and the actor is the session that accepted.
+- **Enforced** on file edits through the edit guard of Claude Code, Codex and Cursor sessions, and for the Waylode tools that write files for an agent. **Not enforced** on shell commands, in Antigravity, or by an older Waylode build; the offer's answer says so.
+- **Claims are returned.** Claims moved by a handoff with authority go back to the offerer, if it is still there, when the handoff closes or its time passes.
+- **Results are bound.** A result is authorized against the handoff record and the session that accepted it, under the bus lock. When a handoff carries authority, a closer that can't be proven is refused.
+
+## Statements
+
+A handoff or a result may carry up to 16 `statements`: text, evidence, and the ids of statements it was derived from. They are stored apart from the bus. Each starts `unverified`, whoever wrote it. `waylode_statement_review` lets a different, proven session mark one `verified` or `refuted` with evidence. Everything derived from a refuted statement, through any number of steps, reads as `tainted`; the agents that received it are told. `waylode_statements` lists them.
+
+## Stuck agents
+
+`waylode_watchdog_status` is part of the default build and reads only. It reports stalls only for agents with a recorded heartbeat and retry loops from the ledger's own command rows. Detectors that have no data say `no_data`. Advisories pushed to agents, pausing and the soak writers stay behind the research feature and its environment switch: study 008's 20-campaign trial has not been run.
+
+## Replay bundle
+
+A campaign step records the prompt it was sent, the reply, its tool calls with measured times, its inputs, and the stage it failed at. The bundle (`waylode-replay-bundle/v2`) holds those, and names what it does not have. It no longer presents a title as the prompt or campaign log lines as tool calls.
+
+## Not in this feature
+
+- **Running replays automatically.** They cost money and change files, so a person or agent starts them.
+- **Limits on shell commands.** What a command will write can't be known from its text.
+- **Statements and authority between hosts.** Packets carry neither.
+- **Judging whether a statement is true.** Waylode tracks who checked what; it does not check facts.

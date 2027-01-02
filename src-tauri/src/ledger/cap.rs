@@ -65,13 +65,16 @@ const MARKER_KEYS: usize = 32;
 /// Longest a cut member's name is listed, in bytes.
 const MARKER_KEY_BYTES: usize = 48;
 
-/// The `detail_json` members that carry event time and the append cut. They
-/// are small, server-built and read by consumers, so a page never drops them.
-const KEPT_MEMBERS: [&str; 4] = [
+/// The `detail_json` members that carry event time, the append cut and what
+/// caused the event ([`crate::trace::links`], at most
+/// [`crate::trace::links::MAX_LINKS_BYTES`]). They are small, server-built and
+/// read by consumers, so a page never drops them.
+const KEPT_MEMBERS: [&str; 5] = [
     "occurred_at",
     "occurred_at_basis",
     "task_basis",
     OBJECT_TRUNCATED_KEY,
+    crate::trace::links::CAUSED_BY_KEY,
 ];
 
 /// The record of a cut `object`: where it was cut, how long it was, and the
@@ -231,14 +234,29 @@ pub(crate) fn bound_json_text(text: &str, cap: usize) -> String {
     };
     let room = cap.saturating_sub(MARKER_RESERVE_BYTES);
     let mut kept = Map::new();
-    let mut used = 0;
+    let size_of = |key: &str, value: &Value| key.len() + value.to_string().len() + 4;
+    // The links are longer than the other kept members, so they take their room before anything
+    // else does, and the marker's reserve stays whole.
+    let links = crate::trace::links::CAUSED_BY_KEY;
+    let longest = |key: &str| {
+        if key == links {
+            crate::trace::links::MAX_LINKS_BYTES + key.len() + 4
+        } else {
+            MEMBER_CAP_BYTES
+        }
+    };
+    let mut used = members
+        .get(links)
+        .map_or(0, |value| size_of(links, value).min(longest(links)));
     let mut cut_keys: Vec<String> = Vec::new();
     let mut cut_bytes = 0;
     for (key, value) in members {
-        let size = key.len() + value.to_string().len() + 4;
+        let size = size_of(&key, &value);
         let essential = KEPT_MEMBERS.contains(&key.as_str());
-        if size <= MEMBER_CAP_BYTES && (essential || used + size <= room) {
-            used += size;
+        if size <= longest(&key) && (essential || used + size <= room) {
+            if key != links {
+                used += size;
+            }
             kept.insert(key, value);
         } else {
             cut_bytes += size;
@@ -661,6 +679,7 @@ mod tests {
                 "source": "transcript",
                 "payload": big,
                 "object_truncated": { "at": 1, "bytes": 9, "hash": "fnv1a64:0000000000000000" },
+                "caused_by": ["x".repeat(crate::trace::links::MAX_LINKS_BYTES - 4)],
             })
             .to_string(),
         );

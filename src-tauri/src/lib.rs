@@ -137,6 +137,7 @@ pub(crate) mod tls;
 pub mod tool_capability;
 pub mod tool_config;
 pub mod tool_install;
+pub mod trace;
 // The CLI grant path exists only where there is no desktop to grant: the
 // headless build ships it, and the desktop build compiles it for its tests
 // alone, so the shipped app carries no second way to grant trust.
