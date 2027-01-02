@@ -37,6 +37,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const ARMS = Object.freeze(["gpui", "xterm-webgl"]);
 /** @type {readonly ("redraw" | "flood" | "idle")[]} */
 export const MODES = Object.freeze(["redraw", "flood", "idle"]);
+/** @type {readonly ("host" | "renderer" | "gpu" | "network")[]} */
+export const PROCESS_ROLES = Object.freeze(["host", "renderer", "gpu", "network"]);
 export const MIN_RUNS = 7;
 export const MIN_DSR_SAMPLES = 5;
 export const FLOOD_YIELD_CHUNK_BYTES = 64 * 1024;
@@ -44,6 +46,18 @@ export const MAX_CADENCE_RATIO = 1.25;
 export const PTYD_PROTOCOL = 6;
 export const PTYD_SOCKET_NAME = `ptyd-v${PTYD_PROTOCOL}.sock`;
 export const FRAME_PROBE_OSC = 7700;
+export const AGENT_SCROLLBACK_ROWS = 4_000;
+export const SHELL_SCROLLBACK_ROWS = 10_000;
+
+/**
+ * Returns the scrollback row capacity shared across all Stage 1 arms:
+ * 4,000 rows in default agent mode and 10,000 rows when `--no-agent` is set.
+ * @param {boolean} agentMode
+ * @returns {number}
+ */
+export function resolveStage1Scrollback(agentMode) {
+  return agentMode ? AGENT_SCROLLBACK_ROWS : SHELL_SCROLLBACK_ROWS;
+}
 
 const MAX_HEADER_BYTES = 512 * 1024;
 const MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -100,17 +114,30 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  *   arm: "gpui" | "xterm-webgl",
  * }} ScheduleEntry
  *
+ * @typedef {"host" | "renderer" | "gpu" | "network"} ProcessRole
+ *
+ * @typedef {{
+ *   pids: number[],
+ *   main_thread_cpu_s: number,
+ *   process_cpu_s: number,
+ *   rss_mib: number | null,
+ *   idle_cpu_pct?: number | null,
+ * }} RoleTelemetryMetrics
+ *
  * @typedef {{
  *   at: string,
  *   iteration: number,
  *   mode: "redraw" | "flood" | "idle",
  *   arm: "gpui" | "xterm-webgl",
  *   renderer_pid: number,
+ *   process_pids?: number[],
  *   wall_s: number,
  *   main_thread_cpu_s: number,
  *   process_cpu_s: number,
  *   rss_mib: number | null,
  *   idle_cpu_pct?: number | null,
+ *   renderer_only?: RoleTelemetryMetrics,
+ *   process_breakdown?: Record<ProcessRole, RoleTelemetryMetrics>,
  *   dsr_n?: number,
  *   dsr_lost?: number,
  *   dsr_p50_ms?: number | null,
@@ -170,6 +197,8 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  *   modes: string[],
  *   arms: string[],
  *   summary: Record<string, Record<string, SpreadStats | null>>,
+ *   renderer_only: Record<string, Record<string, SpreadStats | null>>,
+ *   process_breakdown: Record<string, Record<ProcessRole, Record<string, SpreadStats | null>>>,
  *   verdict: Stage1Verdict,
  *   gpui_tradeoffs: { strengths: readonly string[], weaknesses: readonly string[] },
  *   runs: AbRunRecord[],
@@ -824,6 +853,242 @@ export function parseLinuxProcStatmRssMib(text, pageSizeBytes = 4096) {
 }
 
 /**
+ * Parses `ps -eo pid=,ppid=,comm=,args=` lines into structured entries.
+ * @param {string} psOutput
+ * @returns {{ pid: number, ppid: number, comm: string, args: string }[]}
+ */
+function parsePsEntries(psOutput) {
+  /** @type {{ pid: number, ppid: number, comm: string, args: string }[]} */
+  const entries = [];
+  for (const rawLine of psOutput.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+    if (!match) continue;
+    entries.push({
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      comm: match[3],
+      args: match[4] || match[3],
+    });
+  }
+  return entries;
+}
+
+/**
+ * Returns true for benchmark infrastructure processes shared by both arms
+ * (`waylode-ptyd` and the `--workload-child` Node process) that must never
+ * be attributed to either engine's process tree.
+ * @param {{ comm: string, args: string }} e
+ */
+function isSharedBenchProcess(e) {
+  return (
+    e.comm.includes("waylode-ptyd") ||
+    e.args.includes("waylode-ptyd") ||
+    e.args.includes("--workload-child")
+  );
+}
+
+/** @param {{ comm: string, args: string }} e */
+function isWebKitRendererProcess(e) {
+  return (
+    e.args.includes("WebKit.WebContent") ||
+    e.comm.includes("WebKitWebProces") ||
+    e.args.includes("WebKitWebProcess")
+  );
+}
+
+/** @param {{ comm: string, args: string }} e */
+function isWebKitGpuProcess(e) {
+  return (
+    e.args.includes("WebKit.GPU") ||
+    e.comm.includes("WebKitGPUProces") ||
+    e.args.includes("WebKitGPUProcess")
+  );
+}
+
+/** @param {{ comm: string, args: string }} e */
+function isWebKitNetworkProcess(e) {
+  return (
+    e.args.includes("WebKit.Networking") ||
+    e.comm.includes("WebKitNetworkPr") ||
+    e.args.includes("WebKitNetworkProcess")
+  );
+}
+
+/** @param {{ comm: string, args: string }} e */
+function isChromiumRendererProcess(e) {
+  return e.args.includes("--type=renderer");
+}
+
+/** @param {{ comm: string, args: string }} e */
+function isChromiumGpuProcess(e) {
+  return e.args.includes("--type=gpu-process");
+}
+
+/** @param {{ comm: string, args: string }} e */
+function isChromiumNetworkProcess(e) {
+  return (
+    e.args.includes("--type=utility") &&
+    (e.args.includes("network.mojom.NetworkService") || e.args.includes("NetworkService"))
+  );
+}
+
+/**
+ * Classifies a WebKit or Chromium helper process into its telemetry role.
+ * @param {{ comm: string, args: string }} e
+ * @returns {"renderer" | "gpu" | "network" | null}
+ */
+function classifyXtermHelperRole(e) {
+  if (isWebKitRendererProcess(e) || isChromiumRendererProcess(e)) return "renderer";
+  if (isWebKitGpuProcess(e) || isChromiumGpuProcess(e)) return "gpu";
+  if (isWebKitNetworkProcess(e) || isChromiumNetworkProcess(e)) return "network";
+  return null;
+}
+
+/**
+ * Classifies a macOS/Linux WebKit helper process into its telemetry role.
+ * @param {{ comm: string, args: string }} e
+ * @returns {"renderer" | "gpu" | "network" | null}
+ */
+function classifyWebKitHelperRole(e) {
+  if (isWebKitRendererProcess(e)) return "renderer";
+  if (isWebKitGpuProcess(e)) return "gpu";
+  if (isWebKitNetworkProcess(e)) return "network";
+  return null;
+}
+
+/**
+ * Discovers the full process tree for an arm from `ps -eo pid=,ppid=,comm=,args=`
+ * output, partitioned by role (`host`, `renderer`, `gpu`, `network`).
+ *
+ * - For `gpui`, returns the single `waylode-gpui-term` process under `renderer`.
+ * - For `xterm-webgl`, includes the Tauri or Chromium host (`parentPid`) plus
+ *   descendant renderer, GPU, and network helpers on Linux WebKitGTK and
+ *   Chromium, and newly spawned unparented `WebKit.WebContent`, `WebKit.GPU`,
+ *   and `WebKit.Networking` XPC services on macOS when `allowUnparentedWebKit`
+ *   is set (excluding pre-existing PIDs in `excludePids`).
+ * - Always excludes shared `waylode-ptyd` and `--workload-child` processes.
+ *
+ * @param {"gpui" | "xterm-webgl"} arm
+ * @param {string} psOutput
+ * @param {{
+ *   parentPid?: number,
+ *   sessionHint?: string,
+ *   preferredPid?: number,
+ *   excludePids?: Iterable<number>,
+ *   allowUnparentedWebKit?: boolean,
+ * }} [options]
+ * @returns {{
+ *   rendererPid: number | null,
+ *   processes: { pid: number, role: ProcessRole, comm: string, args: string }[],
+ *   byRole: Record<ProcessRole, number[]>,
+ * }}
+ */
+export function discoverProcessTree(arm, psOutput, options = {}) {
+  const entries = parsePsEntries(psOutput).filter((e) => !isSharedBenchProcess(e));
+  const excluded = new Set(options.excludePids ?? []);
+
+  /** @type {{ pid: number, role: ProcessRole, comm: string, args: string }[]} */
+  const processes = [];
+  /** @type {Set<number>} */
+  const seenPids = new Set();
+  /** @type {Record<ProcessRole, number[]>} */
+  const byRole = { host: [], renderer: [], gpu: [], network: [] };
+
+  /**
+   * @param {{ pid: number, comm: string, args: string }} entry
+   * @param {ProcessRole} role
+   */
+  const addProcess = (entry, role) => {
+    if (seenPids.has(entry.pid)) return;
+    seenPids.add(entry.pid);
+    processes.push({ pid: entry.pid, role, comm: entry.comm, args: entry.args });
+    byRole[role].push(entry.pid);
+  };
+
+  if (arm === "gpui") {
+    if (options.preferredPid) {
+      const found = entries.find((e) => e.pid === options.preferredPid);
+      if (found) {
+        addProcess(found, "renderer");
+        return { rendererPid: found.pid, processes, byRole };
+      }
+    }
+    const candidates = entries.filter(
+      (e) =>
+        !excluded.has(e.pid) &&
+        (e.comm.includes("waylode-gpui-term") || e.args.includes("waylode-gpui-term")),
+    );
+    const chosen =
+      (options.sessionHint
+        ? candidates.find((e) => e.args.includes(options.sessionHint ?? ""))
+        : undefined) ??
+      (candidates.length > 0 ? candidates[candidates.length - 1] : undefined);
+    if (chosen) {
+      addProcess(chosen, "renderer");
+      return { rendererPid: chosen.pid, processes, byRole };
+    }
+    return { rendererPid: null, processes, byRole };
+  }
+
+  // xterm-webgl with explicit --xterm-pid and no parentPid: track that PID as renderer.
+  if (options.preferredPid && !options.parentPid) {
+    const found = entries.find((e) => e.pid === options.preferredPid);
+    if (found) {
+      addProcess(found, "renderer");
+      return { rendererPid: found.pid, processes, byRole };
+    }
+  }
+
+  if (options.parentPid) {
+    const hostEntry = entries.find((e) => e.pid === options.parentPid && !excluded.has(e.pid));
+    if (hostEntry) {
+      addProcess(hostEntry, "host");
+    }
+
+    const descendants = new Set([options.parentPid]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const e of entries) {
+        if (descendants.has(e.ppid) && !descendants.has(e.pid)) {
+          descendants.add(e.pid);
+          grew = true;
+        }
+      }
+    }
+
+    for (const e of entries) {
+      if (e.pid === options.parentPid || excluded.has(e.pid) || !descendants.has(e.pid)) continue;
+      const role = classifyXtermHelperRole(e);
+      if (role) addProcess(e, role);
+    }
+
+    if (options.allowUnparentedWebKit) {
+      for (const e of entries) {
+        if (e.pid === options.parentPid || excluded.has(e.pid)) continue;
+        const role = classifyWebKitHelperRole(e);
+        if (role) addProcess(e, role);
+      }
+    }
+
+    const rendererPid =
+      byRole.renderer.length > 0 ? byRole.renderer[byRole.renderer.length - 1] : null;
+    return { rendererPid, processes, byRole };
+  }
+
+  for (const e of entries) {
+    if (excluded.has(e.pid)) continue;
+    const role = classifyXtermHelperRole(e);
+    if (role) addProcess(e, role);
+  }
+  const rendererPid =
+    byRole.renderer.length > 0 ? byRole.renderer[byRole.renderer.length - 1] : null;
+  return { rendererPid, processes, byRole };
+}
+
+/**
  * Discovers a renderer PID from `ps -eo pid=,ppid=,comm=,args=` output.
  *
  * For `xterm-webgl`, enforces strict renderer process discovery: when
@@ -847,82 +1112,7 @@ export function parseLinuxProcStatmRssMib(text, pageSizeBytes = 4096) {
  * @returns {number | null}
  */
 export function discoverRendererPid(arm, psOutput, options = {}) {
-  /** @type {{ pid: number, ppid: number, comm: string, args: string }[]} */
-  const entries = [];
-  for (const rawLine of psOutput.split("\n")) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const match = /^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
-    if (!match) continue;
-    entries.push({
-      pid: Number(match[1]),
-      ppid: Number(match[2]),
-      comm: match[3],
-      args: match[4] || match[3],
-    });
-  }
-
-  const excluded = new Set(options.excludePids ?? []);
-
-  if (options.preferredPid) {
-    const found = entries.find((e) => e.pid === options.preferredPid);
-    if (found) return found.pid;
-  }
-
-  if (arm === "gpui") {
-    const candidates = entries.filter(
-      (e) =>
-        !excluded.has(e.pid) &&
-        (e.comm.includes("waylode-gpui-term") || e.args.includes("waylode-gpui-term")),
-    );
-    if (options.sessionHint) {
-      const exact = candidates.find((e) => e.args.includes(options.sessionHint ?? ""));
-      if (exact) return exact.pid;
-    }
-    return candidates.length > 0 ? candidates[candidates.length - 1].pid : null;
-  }
-
-  // xterm-webgl: strictly require a WebKit WebContent/WebProcess (macOS WKWebView
-  // or Linux WebKitGTK) or Chromium renderer process; never fall back to parentPid.
-  const isWebKitRenderer = (/** @type {{ comm: string, args: string }} */ e) =>
-    e.args.includes("WebKit.WebContent") ||
-    e.comm.includes("WebKitWebProcess") ||
-    e.args.includes("WebKitWebProcess");
-
-  const isRenderer = (/** @type {{ comm: string, args: string }} */ e) =>
-    isWebKitRenderer(e) || e.args.includes("--type=renderer");
-
-  if (options.parentPid) {
-    const descendants = new Set([options.parentPid]);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const e of entries) {
-        if (descendants.has(e.ppid) && !descendants.has(e.pid)) {
-          descendants.add(e.pid);
-          grew = true;
-        }
-      }
-    }
-    const childRenderers = entries.filter(
-      (e) =>
-        e.pid !== options.parentPid &&
-        !excluded.has(e.pid) &&
-        descendants.has(e.pid) &&
-        isRenderer(e),
-    );
-    if (childRenderers.length > 0) return childRenderers[childRenderers.length - 1].pid;
-    if (options.allowUnparentedWebKit) {
-      const unparented = entries.filter(
-        (e) => e.pid !== options.parentPid && !excluded.has(e.pid) && isWebKitRenderer(e),
-      );
-      if (unparented.length > 0) return unparented[unparented.length - 1].pid;
-    }
-    return null;
-  }
-
-  const allRenderers = entries.filter((e) => !excluded.has(e.pid) && isRenderer(e));
-  return allRenderers.length > 0 ? allRenderers[allRenderers.length - 1].pid : null;
+  return discoverProcessTree(arm, psOutput, options).rendererPid;
 }
 
 /**
@@ -971,6 +1161,230 @@ export function sampleProcessTelemetry(pid, targetPlatform = process.platform) {
     return { mainCpuS, totalCpuS, rssMib };
   }
   throw new Error(`Unsupported platform for telemetry sampling: ${targetPlatform}`);
+}
+
+/**
+ * Samples CPU and RSS telemetry across every process in `processTree`,
+ * returning full-tree sums, per-role subtotals (`host`, `renderer`, `gpu`,
+ * `network`), and per-PID snapshots for delta calculation.
+ *
+ * If a transient helper process exits before sampling completes, it is
+ * recorded in `missingPids` without failing the run. Failure to sample the
+ * primary `rendererPid` is still propagated.
+ *
+ * @param {{
+ *   rendererPid: number | null,
+ *   processes: { pid: number, role: ProcessRole }[],
+ * }} processTree
+ * @param {{
+ *   targetPlatform?: string,
+ *   sampler?: (pid: number, targetPlatform?: string) => { mainCpuS: number, totalCpuS: number, rssMib: number | null },
+ * }} [options]
+ */
+export function sampleProcessTreeTelemetry(processTree, options = {}) {
+  const targetPlatform = options.targetPlatform ?? process.platform;
+  const sampler = options.sampler ?? sampleProcessTelemetry;
+
+  /** @type {Record<number, { pid: number, role: ProcessRole, mainCpuS: number, totalCpuS: number, rssMib: number | null }>} */
+  const byPid = {};
+  /** @type {number[]} */
+  const missingPids = [];
+  /** @type {Set<number>} */
+  const seen = new Set();
+
+  /** @type {Record<ProcessRole, { pids: number[], mainCpuS: number, totalCpuS: number, rssMib: number | null, rssCount: number }>} */
+  const roleAcc = {
+    host: { pids: [], mainCpuS: 0, totalCpuS: 0, rssMib: null, rssCount: 0 },
+    renderer: { pids: [], mainCpuS: 0, totalCpuS: 0, rssMib: null, rssCount: 0 },
+    gpu: { pids: [], mainCpuS: 0, totalCpuS: 0, rssMib: null, rssCount: 0 },
+    network: { pids: [], mainCpuS: 0, totalCpuS: 0, rssMib: null, rssCount: 0 },
+  };
+
+  let totalMainCpuS = 0;
+  let totalCpuS = 0;
+  let totalRssMib = 0;
+  let totalRssCount = 0;
+  /** @type {number[]} */
+  const sampledPids = [];
+
+  for (const proc of processTree.processes) {
+    if (seen.has(proc.pid)) continue;
+    seen.add(proc.pid);
+    /** @type {{ mainCpuS: number, totalCpuS: number, rssMib: number | null }} */
+    let sample;
+    try {
+      sample = sampler(proc.pid, targetPlatform);
+    } catch (err) {
+      if (processTree.rendererPid !== null && proc.pid === processTree.rendererPid) {
+        throw err;
+      }
+      missingPids.push(proc.pid);
+      continue;
+    }
+
+    byPid[proc.pid] = {
+      pid: proc.pid,
+      role: proc.role,
+      mainCpuS: sample.mainCpuS,
+      totalCpuS: sample.totalCpuS,
+      rssMib: sample.rssMib,
+    };
+    sampledPids.push(proc.pid);
+    totalMainCpuS += sample.mainCpuS;
+    totalCpuS += sample.totalCpuS;
+    if (typeof sample.rssMib === "number" && Number.isFinite(sample.rssMib)) {
+      totalRssMib += sample.rssMib;
+      totalRssCount += 1;
+    }
+
+    const acc = roleAcc[proc.role];
+    acc.pids.push(proc.pid);
+    acc.mainCpuS += sample.mainCpuS;
+    acc.totalCpuS += sample.totalCpuS;
+    if (typeof sample.rssMib === "number" && Number.isFinite(sample.rssMib)) {
+      acc.rssMib = (acc.rssMib ?? 0) + sample.rssMib;
+      acc.rssCount += 1;
+    }
+  }
+
+  /** @type {Record<ProcessRole, { pids: number[], mainCpuS: number, totalCpuS: number, rssMib: number | null }>} */
+  const byRole = {
+    host: {
+      pids: roleAcc.host.pids,
+      mainCpuS: round4(roleAcc.host.mainCpuS),
+      totalCpuS: round4(roleAcc.host.totalCpuS),
+      rssMib: roleAcc.host.rssCount > 0 ? round4(roleAcc.host.rssMib ?? 0) : null,
+    },
+    renderer: {
+      pids: roleAcc.renderer.pids,
+      mainCpuS: round4(roleAcc.renderer.mainCpuS),
+      totalCpuS: round4(roleAcc.renderer.totalCpuS),
+      rssMib: roleAcc.renderer.rssCount > 0 ? round4(roleAcc.renderer.rssMib ?? 0) : null,
+    },
+    gpu: {
+      pids: roleAcc.gpu.pids,
+      mainCpuS: round4(roleAcc.gpu.mainCpuS),
+      totalCpuS: round4(roleAcc.gpu.totalCpuS),
+      rssMib: roleAcc.gpu.rssCount > 0 ? round4(roleAcc.gpu.rssMib ?? 0) : null,
+    },
+    network: {
+      pids: roleAcc.network.pids,
+      mainCpuS: round4(roleAcc.network.mainCpuS),
+      totalCpuS: round4(roleAcc.network.totalCpuS),
+      rssMib: roleAcc.network.rssCount > 0 ? round4(roleAcc.network.rssMib ?? 0) : null,
+    },
+  };
+
+  return {
+    rendererPid: processTree.rendererPid,
+    pids: sampledPids,
+    missingPids,
+    byPid,
+    byRole,
+    total: {
+      pids: sampledPids,
+      mainCpuS: round4(totalMainCpuS),
+      totalCpuS: round4(totalCpuS),
+      rssMib: totalRssCount > 0 ? round4(totalRssMib) : null,
+    },
+  };
+}
+
+/**
+ * Computes per-PID CPU deltas and post-workload RSS sums across `before` and
+ * `after` process-tree snapshots, returning full-tree totals, `renderer_only`
+ * subtotals, and per-role `process_breakdown` (`host`, `renderer`, `gpu`,
+ * `network`). Handles transient helpers that spawn or exit mid-run without
+ * producing negative CPU deltas.
+ *
+ * @param {ReturnType<typeof sampleProcessTreeTelemetry>} before
+ * @param {ReturnType<typeof sampleProcessTreeTelemetry>} after
+ * @param {number} wallS
+ * @param {"redraw" | "flood" | "idle"} mode
+ */
+export function computeProcessTreeDelta(before, after, wallS, mode) {
+  /** @type {Record<ProcessRole, { pids: number[], mainCpuS: number, totalCpuS: number, rssMib: number | null, rssCount: number }>} */
+  const acc = {
+    host: { pids: [], mainCpuS: 0, totalCpuS: 0, rssMib: null, rssCount: 0 },
+    renderer: { pids: [], mainCpuS: 0, totalCpuS: 0, rssMib: null, rssCount: 0 },
+    gpu: { pids: [], mainCpuS: 0, totalCpuS: 0, rssMib: null, rssCount: 0 },
+    network: { pids: [], mainCpuS: 0, totalCpuS: 0, rssMib: null, rssCount: 0 },
+  };
+
+  let totalMainCpuS = 0;
+  let totalCpuS = 0;
+  let totalRssMib = 0;
+  let totalRssCount = 0;
+  /** @type {number[]} */
+  const allPids = [];
+
+  for (const post of Object.values(after.byPid)) {
+    const pre = before.byPid[post.pid];
+    const mainDelta = pre ? Math.max(0, post.mainCpuS - pre.mainCpuS) : Math.max(0, post.mainCpuS);
+    const totalDelta = pre
+      ? Math.max(0, post.totalCpuS - pre.totalCpuS)
+      : Math.max(0, post.totalCpuS);
+
+    allPids.push(post.pid);
+    totalMainCpuS += mainDelta;
+    totalCpuS += totalDelta;
+    if (typeof post.rssMib === "number" && Number.isFinite(post.rssMib)) {
+      totalRssMib += post.rssMib;
+      totalRssCount += 1;
+    }
+
+    const roleAcc = acc[post.role];
+    roleAcc.pids.push(post.pid);
+    roleAcc.mainCpuS += mainDelta;
+    roleAcc.totalCpuS += totalDelta;
+    if (typeof post.rssMib === "number" && Number.isFinite(post.rssMib)) {
+      roleAcc.rssMib = (roleAcc.rssMib ?? 0) + post.rssMib;
+      roleAcc.rssCount += 1;
+    }
+  }
+
+  /**
+   * @param {{ pids: number[], mainCpuS: number, totalCpuS: number, rssMib: number | null, rssCount: number }} entry
+   * @returns {RoleTelemetryMetrics}
+   */
+  const finalize = (entry) => {
+    const mainRounded = round4(entry.mainCpuS);
+    const totalRounded = round4(entry.totalCpuS);
+    return {
+      pids: entry.pids,
+      main_thread_cpu_s: mainRounded,
+      process_cpu_s: totalRounded,
+      rss_mib: entry.rssCount > 0 ? round4(entry.rssMib ?? 0) : null,
+      ...(mode === "idle"
+        ? {
+            idle_cpu_pct:
+              entry.pids.length > 0 && wallS > 0 ? round4((100 * entry.totalCpuS) / wallS) : null,
+          }
+        : {}),
+    };
+  };
+
+  /** @type {Record<ProcessRole, RoleTelemetryMetrics>} */
+  const process_breakdown = {
+    host: finalize(acc.host),
+    renderer: finalize(acc.renderer),
+    gpu: finalize(acc.gpu),
+    network: finalize(acc.network),
+  };
+
+  const total = finalize({
+    pids: allPids,
+    mainCpuS: totalMainCpuS,
+    totalCpuS,
+    rssMib: totalRssCount > 0 ? totalRssMib : null,
+    rssCount: totalRssCount,
+  });
+
+  return {
+    total,
+    renderer_only: process_breakdown.renderer,
+    process_breakdown,
+  };
 }
 
 /** @type {number | null} */
@@ -1592,6 +2006,53 @@ export function buildUnifiedReport(input) {
     },
   };
 
+  const renderer_only = {
+    redraw_main_thread_cpu_s: {
+      gpui: spreadFor("redraw", "gpui", (r) => r.renderer_only?.main_thread_cpu_s),
+      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.renderer_only?.main_thread_cpu_s),
+    },
+    redraw_process_cpu_s: {
+      gpui: spreadFor("redraw", "gpui", (r) => r.renderer_only?.process_cpu_s),
+      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.renderer_only?.process_cpu_s),
+    },
+    rss_mib: {
+      gpui: spreadFor("redraw", "gpui", (r) => r.renderer_only?.rss_mib),
+      "xterm-webgl": spreadFor("redraw", "xterm-webgl", (r) => r.renderer_only?.rss_mib),
+    },
+    idle_cpu_pct: {
+      gpui: spreadFor("idle", "gpui", (r) => r.renderer_only?.idle_cpu_pct),
+      "xterm-webgl": spreadFor("idle", "xterm-webgl", (r) => r.renderer_only?.idle_cpu_pct),
+    },
+  };
+
+  /** @param {"gpui" | "xterm-webgl"} arm */
+  const breakdownForArm = (arm) => {
+    /** @type {Record<ProcessRole, Record<string, SpreadStats | null>>} */
+    const roles = {
+      host: {},
+      renderer: {},
+      gpu: {},
+      network: {},
+    };
+    for (const role of PROCESS_ROLES) {
+      roles[role] = {
+        rss_mib: spreadFor("redraw", arm, (r) => r.process_breakdown?.[role]?.rss_mib),
+        redraw_process_cpu_s: spreadFor(
+          "redraw",
+          arm,
+          (r) => r.process_breakdown?.[role]?.process_cpu_s,
+        ),
+        idle_cpu_pct: spreadFor("idle", arm, (r) => r.process_breakdown?.[role]?.idle_cpu_pct),
+      };
+    }
+    return roles;
+  };
+
+  const process_breakdown = {
+    gpui: breakdownForArm("gpui"),
+    "xterm-webgl": breakdownForArm("xterm-webgl"),
+  };
+
   const verdict = evaluateStage1Verdict(input);
   return {
     schema_version: 1,
@@ -1611,6 +2072,8 @@ export function buildUnifiedReport(input) {
     modes: [...MODES],
     arms: [...ARMS],
     summary,
+    renderer_only,
+    process_breakdown,
     verdict,
     gpui_tradeoffs: {
       strengths: [...STAGE1_GPUI_TRADEOFFS.strengths],
@@ -1688,6 +2151,51 @@ export function renderMarkdownReport(report) {
     lines.push(formatSpreadRow(label, "gpui", pair.gpui ?? null));
     lines.push(formatSpreadRow(label, "xterm-webgl", pair["xterm-webgl"] ?? null));
   }
+
+  /** @param {SpreadStats | null | undefined} stats */
+  const fmtMed = (stats) =>
+    stats && typeof stats.median === "number" && Number.isFinite(stats.median)
+      ? stats.median.toFixed(4)
+      : "n/a";
+
+  /** @param {string} label @param {"gpui" | "xterm-webgl"} arm @param {string} summaryKey @param {string} roleKey */
+  const formatBreakdownRow = (label, arm, summaryKey, roleKey) => {
+    const fullTree =
+      summaryKey === "redraw_process_cpu_s"
+        ? computeSpread(
+            report.runs
+              .filter((r) => r.mode === "redraw" && r.arm === arm)
+              .map((r) => r.process_cpu_s),
+          )
+        : report.summary[summaryKey]?.[arm];
+    const rendererOnly = report.renderer_only?.[roleKey]?.[arm];
+    const armBreakdown = report.process_breakdown?.[arm];
+    return `| ${label} | \`${arm}\` | **${fmtMed(fullTree)}** | ${fmtMed(rendererOnly)} | ${fmtMed(armBreakdown?.host?.[roleKey])} | ${fmtMed(armBreakdown?.renderer?.[roleKey])} | ${fmtMed(armBreakdown?.gpu?.[roleKey])} | ${fmtMed(armBreakdown?.network?.[roleKey])} |`;
+  };
+
+  lines.push(
+    "",
+    "## Process Tree & Per-Role Breakdown (Medians)",
+    "",
+    "| Metric | Arm | Full Tree | Renderer Only | Host | Renderer | GPU | Network |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    formatBreakdownRow("Resident memory RSS (MiB)", "gpui", "rss_mib", "rss_mib"),
+    formatBreakdownRow("Resident memory RSS (MiB)", "xterm-webgl", "rss_mib", "rss_mib"),
+    formatBreakdownRow(
+      "Redraw process CPU (s)",
+      "gpui",
+      "redraw_process_cpu_s",
+      "redraw_process_cpu_s",
+    ),
+    formatBreakdownRow(
+      "Redraw process CPU (s)",
+      "xterm-webgl",
+      "redraw_process_cpu_s",
+      "redraw_process_cpu_s",
+    ),
+    formatBreakdownRow("Idle CPU (% of 1 core)", "gpui", "idle_cpu_pct", "idle_cpu_pct"),
+    formatBreakdownRow("Idle CPU (% of 1 core)", "xterm-webgl", "idle_cpu_pct", "idle_cpu_pct"),
+  );
 
   lines.push(
     "",
@@ -1953,126 +2461,187 @@ export async function writeFloodPayload(stdout, targetBytes, options = {}) {
 }
 
 /**
- * Runs inside the live `waylode-ptyd` PTY slave for one `(mode, arm)` run.
- * @param {Record<string, string>} args
+ * Writes the child readiness marker after renderer attach and calibration
+ * complete, then waits for the parent harness to capture `telemetryBefore`
+ * and write `ackFile` before the timed workload begins.
+ *
+ * @param {string | undefined} readyFile
+ * @param {string | undefined} ackFile
+ * @param {{ timeoutMs?: number, pollIntervalMs?: number }} [options]
  */
-async function runWorkloadChild(args) {
+export async function signalReadyAndWaitForAck(readyFile, ackFile, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 15;
+  if (readyFile) {
+    writeFileSync(readyFile, `${JSON.stringify({ ready_at: new Date().toISOString() })}\n`, "utf8");
+  }
+  if (!ackFile) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(ackFile)) return;
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  }
+  if (existsSync(ackFile)) return;
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for telemetry ack file ${ackFile}`);
+}
+
+/**
+ * Executes one workload session (`redraw`, `flood`, or `idle`) over the given
+ * PTY stream pair, performing the ready-and-ack handshake strictly after
+ * `waitForLiveDsrReady` (and `FRAME_CALIBRATE_MS` in `redraw` mode) finishes.
+ *
+ * @param {Record<string, string>} args
+ * @param {{
+ *   stdin: import("node:events").EventEmitter & { columns?: number },
+ *   stdout: { write: (chunk: string) => boolean, once: (event: string, fn: () => void) => unknown, on: (event: string, fn: () => void) => unknown, columns?: number, rows?: number },
+ *   calibrateMs?: number,
+ *   dsrOptions?: { timeoutMs?: number, probeIntervalMs?: number, settleMs?: number },
+ *   ackOptions?: { timeoutMs?: number, pollIntervalMs?: number },
+ * }} io
+ */
+export async function runWorkloadSession(args, io) {
   const mode = args.mode;
   const resultFile = args.resultFile;
   if (!resultFile) throw new Error("--workload-child requires --result-file <path>");
-  const { stdin, stdout } = process;
-  if (!stdin.isTTY || !stdout.isTTY) {
-    throw new Error("--workload-child must run inside a live PTY session");
-  }
+  const { stdin, stdout } = io;
+  const calibrateMs = io.calibrateMs ?? FRAME_CALIBRATE_MS;
   const cols = Number(args.cols ?? stdout.columns ?? 80);
   const rows = Number(args.rows ?? stdout.rows ?? 24);
   const seconds = Number(args.seconds ?? (mode === "idle" ? 30 : 15));
   const hz = Number(args.hz ?? 60);
   const mib = Number(args.mib ?? 50);
 
-  stdin.setRawMode(true);
-  stdin.resume();
-
   /** @type {Record<string, unknown>} */
   let payload = {};
-  try {
-    if (mode === "redraw") {
-      // Wait for live renderer attach and post-replay DSR reply before calibrating.
-      await waitForLiveDsrReady(stdin, stdout);
-      const calProbe = createFrameProbeDriver(stdin, stdout);
-      calProbe.start();
-      await new Promise((resolve) => setTimeout(resolve, FRAME_CALIBRATE_MS));
-      const calReply = await calProbe.stop();
-      calProbe.close();
-      const periodMs = calReply && calReply.n > 0 && calReply.p50 > 0 ? calReply.p50 : null;
+  if (mode === "redraw") {
+    // Wait for live renderer attach and post-replay DSR reply before calibrating.
+    await waitForLiveDsrReady(stdin, stdout, io.dsrOptions);
+    const calProbe = createFrameProbeDriver(
+      /** @type {NodeJS.ReadStream} */ (/** @type {unknown} */ (stdin)),
+      /** @type {NodeJS.WriteStream} */ (/** @type {unknown} */ (stdout)),
+    );
+    calProbe.start();
+    await new Promise((resolve) => setTimeout(resolve, calibrateMs));
+    const calReply = await calProbe.stop();
+    calProbe.close();
+    const periodMs = calReply && calReply.n > 0 && calReply.p50 > 0 ? calReply.p50 : null;
 
-      stdout.write("\u001b[?1049h\u001b[?25l");
-      const frameProbe = createFrameProbeDriver(stdin, stdout);
-      frameProbe.start(periodMs ?? undefined);
-      const dsr = createDsrProbe(stdin, stdout);
-      const period = 1000 / hz;
-      const start = performance.now();
-      let written = 0;
-      let skipped = 0;
-      let bytes = 0;
-      let blocked = false;
-      stdout.on("drain", () => {
-        blocked = false;
-      });
-      for (let idx = 0; ; idx += 1) {
-        const due = start + idx * period;
-        if (due - start >= seconds * 1000) break;
-        const wait = due - performance.now();
-        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-        if (blocked) {
-          skipped += 1;
-          continue;
-        }
-        const text = buildRedrawFrame(idx, cols, rows);
-        bytes += Buffer.byteLength(text);
-        written += 1;
-        if (!stdout.write(text)) blocked = true;
+    await signalReadyAndWaitForAck(args.readyFile, args.ackFile, io.ackOptions);
+
+    stdout.write("\u001b[?1049h\u001b[?25l");
+    const frameProbe = createFrameProbeDriver(
+      /** @type {NodeJS.ReadStream} */ (/** @type {unknown} */ (stdin)),
+      /** @type {NodeJS.WriteStream} */ (/** @type {unknown} */ (stdout)),
+    );
+    frameProbe.start(periodMs ?? undefined);
+    const dsr = createDsrProbe(
+      /** @type {NodeJS.ReadStream} */ (/** @type {unknown} */ (stdin)),
+      /** @type {NodeJS.WriteStream} */ (/** @type {unknown} */ (stdout)),
+    );
+    const period = 1000 / hz;
+    const start = performance.now();
+    let written = 0;
+    let skipped = 0;
+    let bytes = 0;
+    let blocked = false;
+    stdout.on("drain", () => {
+      blocked = false;
+    });
+    for (let idx = 0; ; idx += 1) {
+      const due = start + idx * period;
+      if (due - start >= seconds * 1000) break;
+      const wait = due - performance.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      if (blocked) {
+        skipped += 1;
+        continue;
       }
-      const lost = await dsr.drain();
-      const wallS = (performance.now() - start) / 1000;
-      const paced = await frameProbe.stop();
-      frameProbe.close();
-      stdout.write("\u001b[?25h\u001b[?1049l");
-
-      const dsrSorted = [...dsr.samples].sort((a, b) => a - b);
-      payload = {
-        wall_s: round4(wallS),
-        cols,
-        rows,
-        hz,
-        frames_written: written,
-        frames_skipped: skipped,
-        bytes,
-        dsr_n: dsrSorted.length,
-        dsr_lost: lost,
-        dsr_p50_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.5)) : null,
-        dsr_p95_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.95)) : null,
-        frame_intervals: paced?.n ?? 0,
-        frame_period_ms: paced?.period ?? periodMs,
-        frame_p50_ms: paced?.p50 ?? null,
-        frame_p95_ms: paced?.p95 ?? null,
-        dropped_frame_fraction: paced?.fraction ?? null,
-      };
-    } else if (mode === "flood") {
-      await waitForLiveDsrReady(stdin, stdout);
-      const targetBytes = mib * 1024 * 1024;
-      const dsr = createDsrProbe(stdin, stdout);
-      const start = performance.now();
-      const { bytes } = await writeFloodPayload(stdout, targetBytes);
-      const lost = await dsr.drain();
-      const wallS = (performance.now() - start) / 1000;
-      const dsrSorted = [...dsr.samples].sort((a, b) => a - b);
-      payload = {
-        wall_s: round4(wallS),
-        bytes,
-        mb_per_s: round4(bytes / (1024 * 1024) / Math.max(wallS, 0.001)),
-        dsr_n: dsrSorted.length,
-        dsr_lost: lost,
-        dsr_p50_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.5)) : null,
-        dsr_p95_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.95)) : null,
-      };
-    } else if (mode === "idle") {
-      await waitForLiveDsrReady(stdin, stdout);
-      stdout.write(`stage1-ab idle (${seconds}s)\r\n`);
-      const start = performance.now();
-      await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
-      payload = {
-        wall_s: round4((performance.now() - start) / 1000),
-      };
-    } else {
-      throw new Error(`Unknown workload mode: ${mode}`);
+      const text = buildRedrawFrame(idx, cols, rows);
+      bytes += Buffer.byteLength(text);
+      written += 1;
+      if (!stdout.write(text)) blocked = true;
     }
+    const lost = await dsr.drain();
+    const wallS = (performance.now() - start) / 1000;
+    const paced = await frameProbe.stop();
+    frameProbe.close();
+    stdout.write("\u001b[?25h\u001b[?1049l");
+
+    const dsrSorted = [...dsr.samples].sort((a, b) => a - b);
+    payload = {
+      wall_s: round4(wallS),
+      cols,
+      rows,
+      hz,
+      frames_written: written,
+      frames_skipped: skipped,
+      bytes,
+      dsr_n: dsrSorted.length,
+      dsr_lost: lost,
+      dsr_p50_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.5)) : null,
+      dsr_p95_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.95)) : null,
+      frame_intervals: paced?.n ?? 0,
+      frame_period_ms: paced?.period ?? periodMs,
+      frame_p50_ms: paced?.p50 ?? null,
+      frame_p95_ms: paced?.p95 ?? null,
+      dropped_frame_fraction: paced?.fraction ?? null,
+    };
+  } else if (mode === "flood") {
+    await waitForLiveDsrReady(stdin, stdout, io.dsrOptions);
+    await signalReadyAndWaitForAck(args.readyFile, args.ackFile, io.ackOptions);
+    const targetBytes = mib * 1024 * 1024;
+    const dsr = createDsrProbe(
+      /** @type {NodeJS.ReadStream} */ (/** @type {unknown} */ (stdin)),
+      /** @type {NodeJS.WriteStream} */ (/** @type {unknown} */ (stdout)),
+    );
+    const start = performance.now();
+    const { bytes } = await writeFloodPayload(stdout, targetBytes);
+    const lost = await dsr.drain();
+    const wallS = (performance.now() - start) / 1000;
+    const dsrSorted = [...dsr.samples].sort((a, b) => a - b);
+    payload = {
+      wall_s: round4(wallS),
+      bytes,
+      mb_per_s: round4(bytes / (1024 * 1024) / Math.max(wallS, 0.001)),
+      dsr_n: dsrSorted.length,
+      dsr_lost: lost,
+      dsr_p50_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.5)) : null,
+      dsr_p95_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.95)) : null,
+    };
+  } else if (mode === "idle") {
+    await waitForLiveDsrReady(stdin, stdout, io.dsrOptions);
+    stdout.write(`stage1-ab idle (${seconds}s)\r\n`);
+    await signalReadyAndWaitForAck(args.readyFile, args.ackFile, io.ackOptions);
+    const start = performance.now();
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    payload = {
+      wall_s: round4((performance.now() - start) / 1000),
+    };
+  } else {
+    throw new Error(`Unknown workload mode: ${mode}`);
+  }
+
+  writeFileSync(resultFile, `${JSON.stringify(payload)}\n`, "utf8");
+  return payload;
+}
+
+/**
+ * Runs inside the live `waylode-ptyd` PTY slave for one `(mode, arm)` run.
+ * @param {Record<string, string>} args
+ */
+async function runWorkloadChild(args) {
+  const { stdin, stdout } = process;
+  if (!stdin.isTTY || !stdout.isTTY) {
+    throw new Error("--workload-child must run inside a live PTY session");
+  }
+  stdin.setRawMode(true);
+  stdin.resume();
+  try {
+    await runWorkloadSession(args, { stdin, stdout });
   } finally {
     stdin.setRawMode(false);
     stdin.pause();
   }
-
-  writeFileSync(resultFile, `${JSON.stringify(payload)}\n`, "utf8");
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,8 +2680,15 @@ function encodeWsFrame(opcode, data) {
  * @param {string} socketPath
  * @param {number} cols
  * @param {number} rows
+ * @param {{ scrollback?: number }} [options]
  */
-export async function startXtermWebglBridge(socketPath, cols, rows) {
+export async function startXtermWebglBridge(socketPath, cols, rows, options = {}) {
+  const defaultScrollback =
+    typeof options.scrollback === "number" &&
+    Number.isInteger(options.scrollback) &&
+    options.scrollback > 0
+      ? options.scrollback
+      : AGENT_SCROLLBACK_ROWS;
   const xtermJs = path.join(REPO_ROOT, "node_modules", "@xterm", "xterm", "lib", "xterm.js");
   const xtermCss = path.join(REPO_ROOT, "node_modules", "@xterm", "xterm", "css", "xterm.css");
   const webglJs = path.join(
@@ -2142,7 +2718,9 @@ export async function startXtermWebglBridge(socketPath, cols, rows) {
   <script>
     const params = new URLSearchParams(location.search);
     const session = params.get("session");
-    const term = new Terminal({ cols: ${cols}, rows: ${rows}, scrollback: 4000, allowProposedApi: true });
+    const scrollbackParam = Number(params.get("scrollback"));
+    const scrollback = Number.isInteger(scrollbackParam) && scrollbackParam > 0 ? scrollbackParam : ${defaultScrollback};
+    const term = new Terminal({ cols: ${cols}, rows: ${rows}, scrollback, allowProposedApi: true });
     term.open(document.getElementById("term"));
     const webgl = new WebglAddon.WebglAddon();
     term.loadAddon(webgl);
@@ -2491,27 +3069,20 @@ function resolveTauriBinary(override) {
 }
 
 /**
- * Snapshots existing WebKit renderer PIDs so macOS WKWebView XPC discovery
- * only matches the process spawned for the current run.
+ * Snapshots existing WebKit helper PIDs (`WebKit.WebContent`, `WebKit.GPU`,
+ * `WebKit.Networking`, and Linux WebKitGTK equivalents) so macOS WKWebView
+ * XPC discovery only matches helpers spawned for the current run.
+ * @param {string} [psOutput]
  * @returns {Set<number>}
  */
-function snapshotWebKitRendererPids() {
+export function snapshotWebKitProcessPids(psOutput) {
   const pids = new Set();
   try {
-    const psOut = execFileSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" });
-    for (const rawLine of psOut.split("\n")) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const match = /^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
-      if (!match) continue;
-      const comm = match[3];
-      const args = match[4] || comm;
-      if (
-        args.includes("WebKit.WebContent") ||
-        comm.includes("WebKitWebProcess") ||
-        args.includes("WebKitWebProcess")
-      ) {
-        pids.add(Number(match[1]));
+    const raw =
+      psOutput ?? execFileSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" });
+    for (const entry of parsePsEntries(raw)) {
+      if (classifyWebKitHelperRole(entry) !== null) {
+        pids.add(entry.pid);
       }
     }
   } catch {
@@ -2717,6 +3288,62 @@ async function waitForFile(filePath, timeoutMs) {
 }
 
 /**
+ * Orchestrates the parent side of the ready-and-ack telemetry bracket:
+ * waits for `readyFile`, samples `telemetryBefore`, writes `ackFile` so the
+ * timed workload begins immediately, waits for `resultFile`, and samples
+ * `telemetryAfter`.
+ *
+ * @template T
+ * @param {{
+ *   readyFile: string,
+ *   ackFile: string,
+ *   resultFile: string,
+ *   readyTimeoutMs: number,
+ *   resultTimeoutMs: number,
+ *   processMonitor?: ReturnType<typeof createChildProcessMonitor> | null,
+ *   bridge?: {
+ *     onError: (listener: (err: Error) => void) => () => void,
+ *     getLastError: () => Error | null,
+ *   } | null,
+ *   sampleBefore: () => Promise<T> | T,
+ *   sampleAfter: () => Promise<T> | T,
+ * }} options
+ * @returns {Promise<{ before: T, after: T }>}
+ */
+export async function executeReadyAckBracket(options) {
+  const abortOpts = {
+    processMonitor: options.processMonitor ?? null,
+    bridge: options.bridge ?? null,
+  };
+  await waitForFileOrAbort(options.readyFile, options.readyTimeoutMs, abortOpts);
+  const before = await options.sampleBefore();
+  writeFileSync(
+    options.ackFile,
+    `${JSON.stringify({ ack_at: new Date().toISOString() })}\n`,
+    "utf8",
+  );
+  await waitForFileOrAbort(options.resultFile, options.resultTimeoutMs, abortOpts);
+  const after = await options.sampleAfter();
+  return { before, after };
+}
+
+/**
+ * Queries `ps` and returns the current process tree for `arm`.
+ * @param {"gpui" | "xterm-webgl"} arm
+ * @param {{
+ *   parentPid?: number,
+ *   sessionHint?: string,
+ *   preferredPid?: number,
+ *   excludePids?: Iterable<number>,
+ *   allowUnparentedWebKit?: boolean,
+ * }} options
+ */
+function discoverCurrentProcessTree(arm, options) {
+  const psOut = execFileSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" });
+  return discoverProcessTree(arm, psOut, options);
+}
+
+/**
  * Polls `ps` to discover the renderer PID for an arm.
  * @param {"gpui" | "xterm-webgl"} arm
  * @param {{
@@ -2735,9 +3362,8 @@ async function waitForRendererPid(arm, options, timeoutMs, processMonitor = null
     if (processMonitor?.isExited()) {
       throw processMonitor.formatExitError(`discovering renderer PID for arm '${arm}'`);
     }
-    const psOut = execFileSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" });
-    const pid = discoverRendererPid(arm, psOut, options);
-    if (pid !== null) return pid;
+    const tree = discoverCurrentProcessTree(arm, options);
+    if (tree.rendererPid !== null) return tree.rendererPid;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`Timed out discovering renderer PID for arm '${arm}'`);
@@ -2793,6 +3419,8 @@ async function runLiveSuite(args) {
     );
   }
 
+  const agentMode = !args.noAgent;
+  const scrollbackRows = resolveStage1Scrollback(agentMode);
   const useBrowserFallback = Boolean(args.xtermBrowser);
   const tauriBin = args.xtermPid || useBrowserFallback ? null : resolveTauriBinary(args.tauriBin);
   const browserBin = args.xtermPid || !useBrowserFallback ? null : findLiveBrowserBinary(args.xtermBrowser);
@@ -2806,7 +3434,9 @@ async function runLiveSuite(args) {
     stdio: "ignore",
   });
 
-  const bridge = useBrowserFallback ? await startXtermWebglBridge(socketPath, cols, rows) : null;
+  const bridge = useBrowserFallback
+    ? await startXtermWebglBridge(socketPath, cols, rows, { scrollback: scrollbackRows })
+    : null;
   /** @type {PtydUnixClient | null} */
   let controlClient = null;
   /** @type {AbRunRecord[]} */
@@ -2819,7 +3449,9 @@ async function runLiveSuite(args) {
 
     for (const [idx, step] of schedule.entries()) {
       const runTag = `stage1-${step.arm}-${step.mode}-${step.iteration}-${idx}`;
-      const sessionId = `term-${process.pid}-${(idx + 1).toString(16)}`;
+      const sessionId = `term-${process.pid}-${(idx + 1).toString(16)}${agentMode ? "" : "-shell"}`;
+      const readyFile = path.join(workDir, `${runTag}.ready`);
+      const ackFile = path.join(workDir, `${runTag}.ack`);
       const resultFile = path.join(workDir, `${runTag}.json`);
       const durationSeconds = step.mode === "idle" ? args.idleSeconds : args.seconds;
 
@@ -2851,6 +3483,10 @@ async function runLiveSuite(args) {
             String(cols),
             "--rows",
             String(rows),
+            "--ready-file",
+            readyFile,
+            "--ack-file",
+            ackFile,
             "--result-file",
             resultFile,
           ],
@@ -2869,11 +3505,13 @@ async function runLiveSuite(args) {
       let profileDir = null;
       /** @type {number} */
       let rendererPid;
+      /** @type {{ parentPid?: number, sessionHint?: string, preferredPid?: number, excludePids?: Iterable<number>, allowUnparentedWebKit?: boolean }} */
+      let discoveryOptions = {};
 
       try {
         if (step.arm === "gpui") {
           // Intentionally omit `--exit-on-session-end` so `waylode-gpui-term`
-          // stays alive until after `sampleProcessTelemetry(rendererPid)`
+          // stays alive until after `sampleProcessTreeTelemetry`
           // completes; `finally` terminates it cleanly.
           const gpuiArgs = [
             "--socket",
@@ -2885,21 +3523,18 @@ async function runLiveSuite(args) {
             "--rows",
             String(rows),
           ];
-          if (!args.noAgent) gpuiArgs.push("--agent");
+          if (agentMode) gpuiArgs.push("--agent");
           rendererProc = spawn(gpuiBin, gpuiArgs, { stdio: ["ignore", "ignore", "pipe"] });
           rendererMonitor = createChildProcessMonitor(rendererProc, "waylode-gpui-term");
-          rendererPid = await waitForRendererPid(
-            "gpui",
-            { preferredPid: rendererProc.pid, sessionHint: sessionId },
-            10_000,
-            rendererMonitor,
-          );
+          discoveryOptions = { preferredPid: rendererProc.pid, sessionHint: sessionId };
+          rendererPid = await waitForRendererPid("gpui", discoveryOptions, 10_000, rendererMonitor);
         } else if (args.xtermPid) {
           rendererPid = Number(args.xtermPid);
+          discoveryOptions = { preferredPid: rendererPid };
         } else if (useBrowserFallback && bridge) {
           profileDir = path.join(workDir, `chrome-${idx}`);
           mkdirSync(profileDir, { recursive: true });
-          const url = `http://127.0.0.1:${bridge.port}/?session=${encodeURIComponent(sessionId)}`;
+          const url = `http://127.0.0.1:${bridge.port}/?session=${encodeURIComponent(sessionId)}&scrollback=${scrollbackRows}`;
           rendererProc = spawn(
             /** @type {string} */ (browserBin),
             [
@@ -2912,9 +3547,10 @@ async function runLiveSuite(args) {
             { stdio: ["ignore", "ignore", "pipe"] },
           );
           rendererMonitor = createChildProcessMonitor(rendererProc, "xterm-webgl browser");
+          discoveryOptions = { parentPid: rendererProc.pid };
           rendererPid = await waitForRendererPid(
             "xterm-webgl",
-            { parentPid: rendererProc.pid },
+            discoveryOptions,
             15_000,
             rendererMonitor,
           );
@@ -2926,7 +3562,7 @@ async function runLiveSuite(args) {
           mkdirSync(tauriConfigDir, { recursive: true });
           mkdirSync(tauriStateDir, { recursive: true });
           mkdirSync(tauriRuntimeDir, { recursive: true });
-          const existingWebKitPids = snapshotWebKitRendererPids();
+          const existingWebKitPids = snapshotWebKitProcessPids();
           rendererProc = spawn(/** @type {string} */ (tauriBin), [], {
             stdio: ["ignore", "ignore", "pipe"],
             env: {
@@ -2943,34 +3579,59 @@ async function runLiveSuite(args) {
             },
           });
           rendererMonitor = createChildProcessMonitor(rendererProc, "waylode tauri xterm");
+          discoveryOptions = {
+            parentPid: rendererProc.pid,
+            excludePids: existingWebKitPids,
+            allowUnparentedWebKit: process.platform === "darwin",
+          };
           rendererPid = await waitForRendererPid(
             "xterm-webgl",
-            {
-              parentPid: rendererProc.pid,
-              excludePids: existingWebKitPids,
-              allowUnparentedWebKit: process.platform === "darwin",
-            },
+            discoveryOptions,
             20_000,
             rendererMonitor,
           );
         }
 
-        const loadStart = loadavg()[0];
-        const telemetryBefore = sampleProcessTelemetry(rendererPid);
-        const timeoutMs = (Number(durationSeconds) + 60) * 1000;
-        await waitForFileOrAbort(resultFile, timeoutMs, {
+        const sampleTree = () => {
+          const tree = discoverCurrentProcessTree(step.arm, discoveryOptions);
+          if (tree.processes.length === 0) {
+            return sampleProcessTreeTelemetry({
+              rendererPid,
+              processes: [{ pid: rendererPid, role: "renderer" }],
+            });
+          }
+          return sampleProcessTreeTelemetry(tree);
+        };
+
+        let loadStart = 0;
+        let loadEnd = 0;
+        const readyTimeoutMs = 45_000;
+        const resultTimeoutMs = (Number(durationSeconds) + 60) * 1000;
+        const { before: telemetryBefore, after: telemetryAfter } = await executeReadyAckBracket({
+          readyFile,
+          ackFile,
+          resultFile,
+          readyTimeoutMs,
+          resultTimeoutMs,
           processMonitor: rendererMonitor,
           bridge: step.arm === "xterm-webgl" ? bridge : null,
+          sampleBefore: () => {
+            loadStart = loadavg()[0];
+            return sampleTree();
+          },
+          sampleAfter: () => {
+            const sample = sampleTree();
+            loadEnd = loadavg()[0];
+            return sample;
+          },
         });
-        const telemetryAfter = sampleProcessTelemetry(rendererPid);
-        const loadEnd = loadavg()[0];
 
         const childMetrics = /** @type {Record<string, unknown>} */ (
           JSON.parse(readFileSync(resultFile, "utf8"))
         );
         const wallS = Number(childMetrics.wall_s ?? 0);
-        const mainCpuS = Math.max(0, telemetryAfter.mainCpuS - telemetryBefore.mainCpuS);
-        const totalCpuS = Math.max(0, telemetryAfter.totalCpuS - telemetryBefore.totalCpuS);
+        const delta = computeProcessTreeDelta(telemetryBefore, telemetryAfter, wallS, step.mode);
+        const primaryRendererPid = telemetryAfter.rendererPid ?? rendererPid;
 
         /** @type {AbRunRecord} */
         const record = {
@@ -2978,14 +3639,15 @@ async function runLiveSuite(args) {
           iteration: step.iteration,
           mode: step.mode,
           arm: step.arm,
-          renderer_pid: rendererPid,
+          renderer_pid: primaryRendererPid,
+          process_pids: delta.total.pids,
           wall_s: round4(wallS),
-          main_thread_cpu_s: round4(mainCpuS),
-          process_cpu_s: round4(totalCpuS),
-          rss_mib: telemetryAfter.rssMib,
-          ...(step.mode === "idle"
-            ? { idle_cpu_pct: wallS > 0 ? round4((100 * totalCpuS) / wallS) : null }
-            : {}),
+          main_thread_cpu_s: delta.total.main_thread_cpu_s,
+          process_cpu_s: delta.total.process_cpu_s,
+          rss_mib: delta.total.rss_mib,
+          ...(step.mode === "idle" ? { idle_cpu_pct: delta.total.idle_cpu_pct ?? null } : {}),
+          renderer_only: delta.renderer_only,
+          process_breakdown: delta.process_breakdown,
           ...childMetrics,
           host: { load_start: loadStart, load_end: loadEnd, cpus: cpus().length },
         };
@@ -2993,7 +3655,7 @@ async function runLiveSuite(args) {
         records.push(record);
         appendFileSync(rawJsonl, `${JSON.stringify(record)}\n`, "utf8");
         process.stderr.write(
-          `[${idx + 1}/${schedule.length}] iter=${step.iteration} ${step.mode}/${step.arm} pid=${rendererPid} rss=${record.rss_mib ?? "n/a"}MiB\n`,
+          `[${idx + 1}/${schedule.length}] iter=${step.iteration} ${step.mode}/${step.arm} pid=${primaryRendererPid} tree=${delta.total.pids.length} rss=${record.rss_mib ?? "n/a"}MiB\n`,
         );
       } finally {
         if (rendererProc) {
@@ -3141,6 +3803,7 @@ async function main() {
         "  --tauri-bin <path>    Path to Waylode Tauri binary for live xterm.js pane (default)",
         "  --xterm-browser <p>   Opt-in standalone headed Chrome/Chromium fallback",
         "  --xterm-pid <pid>     Existing WebContent/renderer PID for xterm.js WebGL",
+        "  --no-agent            Use 10,000-row shell scrollback on all arms (default: 4,000-row agent mode)",
         "  --skip-build          Skip cargo build --release in crates/waylode-gpui-term",
         "  --allow-software-display  Allow non-gating diagnostic runs on Xvfb or software Vulkan/OpenGL",
         "  --json-out <path>     Output JSON report (default: docs/perf-data/stage1-ab-gpui-vs-xterm.json)",

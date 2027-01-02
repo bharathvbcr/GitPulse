@@ -4,31 +4,44 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { get as httpGet } from "node:http";
 import { createConnection, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { parseStage1BenchParams } from "../src/lib/terminal/stage1Bench";
 import {
+  parseStage1BenchParams,
+  resolveStage1BenchLauncher,
+} from "../src/lib/terminal/stage1Bench";
+import {
+  TERMINAL_AGENT_SCROLLBACK_DEFAULT,
+  TERMINAL_SCROLLBACK_DEFAULT,
+  terminalScrollbackFor,
+} from "../src/lib/terminal/viewControls";
+import {
+  AGENT_SCROLLBACK_ROWS,
   ARMS,
   buildInterleavedSchedule,
   buildRedrawFrame,
   buildUnifiedReport,
   checkInterleaving,
   checkLiveDisplayEnvironment,
+  computeProcessTreeDelta,
   computeSpread,
   connectPtydWithRetry,
   countDsrReplies,
   createChildProcessMonitor,
   createDsrProbe,
+  discoverProcessTree,
   discoverRendererPid,
   encodePtydFrame,
   evaluateStage1Verdict,
   FLOOD_YIELD_CHUNK_BYTES,
   MIN_DSR_SAMPLES,
   MAX_CADENCE_RATIO,
+  executeReadyAckBracket,
   MIN_RUNS,
   MODES,
   parseCliArgs,
@@ -39,12 +52,19 @@ import {
   parseLinuxProcStatusRssMib,
   parseMacOsPsThreads,
   parseMacOsRssMib,
+  PROCESS_ROLES,
   PTYD_PROTOCOL,
   PTYD_SOCKET_NAME,
   PtydFrameDecoder,
   PtydUnixClient,
   renderMarkdownReport,
+  resolveStage1Scrollback,
+  runWorkloadSession,
   sampleProcessTelemetry,
+  sampleProcessTreeTelemetry,
+  SHELL_SCROLLBACK_ROWS,
+  signalReadyAndWaitForAck,
+  snapshotWebKitProcessPids,
   STAGE1_GPUI_TRADEOFFS,
   startXtermWebglBridge,
   terminateChildProcess,
@@ -1300,4 +1320,541 @@ describe("stage1-ab-bench: single-client handoff & arm error surfacing", () => {
     },
     30_000,
   );
+});
+
+describe("stage1-ab-bench: ready-and-ack telemetry window", () => {
+  it("runs telemetryBefore strictly after waitForLiveDsrReady and calibration in redraw mode", async () => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "stage1-ab-ready-redraw-"));
+    const readyFile = path.join(workDir, "run.ready");
+    const ackFile = path.join(workDir, "run.ack");
+    const resultFile = path.join(workDir, "run.json");
+    const events: string[] = [];
+
+    const fakeStdin = new EventEmitter();
+    let probeCount = 0;
+    let frameStops = 0;
+    const fakeStdout = {
+      columns: 80,
+      rows: 24,
+      on: () => {},
+      once: () => {},
+      write(chunk: string) {
+        if (chunk === "\u001b[2;3H\u001b[6n") {
+          probeCount += 1;
+          if (probeCount === 2) {
+            events.push("dsr-ready");
+            setTimeout(() => fakeStdin.emit("data", Buffer.from("\u001b[2;3R")), 5);
+          }
+        } else if (chunk.includes(";frames-start")) {
+          events.push(frameStops === 0 ? "calibrate-start" : "workload-frames-start");
+        } else if (chunk.includes(";frames-stop")) {
+          frameStops += 1;
+          const label = frameStops === 1 ? "calibrate-stop" : "workload-frames-stop";
+          events.push(label);
+          setTimeout(() => {
+            fakeStdin.emit(
+              "data",
+              Buffer.from(
+                "\u001b]7700;frames;n=12;dropped=0;fraction=0.0000;period=16.67;p50=16.67;p95=17.00;ms=200\u0007",
+              ),
+            );
+          }, 5);
+        } else if (chunk === "\u001b[?1049h\u001b[?25l") {
+          events.push("workload-alt-screen");
+        } else if (chunk === "\u001b[6n") {
+          setTimeout(() => fakeStdin.emit("data", Buffer.from("\u001b[2;3R")), 2);
+        }
+        return true;
+      },
+    };
+
+    try {
+      const childPromise = runWorkloadSession(
+        {
+          mode: "redraw",
+          seconds: "0.08",
+          hz: "30",
+          cols: "80",
+          rows: "24",
+          readyFile,
+          ackFile,
+          resultFile,
+        },
+        {
+          stdin: fakeStdin,
+          stdout: fakeStdout,
+          calibrateMs: 40,
+          dsrOptions: { timeoutMs: 2_000, probeIntervalMs: 15, settleMs: 10 },
+          ackOptions: { timeoutMs: 5_000, pollIntervalMs: 10 },
+        },
+      );
+
+      const bracket = await executeReadyAckBracket({
+        readyFile,
+        ackFile,
+        resultFile,
+        readyTimeoutMs: 5_000,
+        resultTimeoutMs: 5_000,
+        sampleBefore: () => {
+          events.push("telemetry-before");
+          return { phase: "before" };
+        },
+        sampleAfter: () => {
+          events.push("telemetry-after");
+          return { phase: "after" };
+        },
+      });
+
+      const payload = await childPromise;
+      expect(bracket).toEqual({ before: { phase: "before" }, after: { phase: "after" } });
+      expect(Number(payload.frame_intervals)).toBeGreaterThan(0);
+
+      // Strict ordering: DSR ready -> calibrate start/stop -> telemetryBefore -> timed workload -> telemetryAfter.
+      expect(events.indexOf("dsr-ready")).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf("calibrate-start")).toBeGreaterThan(events.indexOf("dsr-ready"));
+      expect(events.indexOf("calibrate-stop")).toBeGreaterThan(events.indexOf("calibrate-start"));
+      expect(events.indexOf("telemetry-before")).toBeGreaterThan(events.indexOf("calibrate-stop"));
+      expect(events.indexOf("workload-alt-screen")).toBeGreaterThan(
+        events.indexOf("telemetry-before"),
+      );
+      expect(events.indexOf("telemetry-after")).toBeGreaterThan(
+        events.indexOf("workload-frames-stop"),
+      );
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs telemetryBefore strictly after waitForLiveDsrReady in idle and flood modes", async () => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "stage1-ab-ready-idle-"));
+    try {
+      for (const mode of ["idle", "flood"] as const) {
+        const readyFile = path.join(workDir, `${mode}.ready`);
+        const ackFile = path.join(workDir, `${mode}.ack`);
+        const resultFile = path.join(workDir, `${mode}.json`);
+        const events: string[] = [];
+        const fakeStdin = new EventEmitter();
+        let sawFirstFloodLine = false;
+        const fakeStdout = {
+          columns: 80,
+          rows: 24,
+          on: () => {},
+          once: () => {},
+          write(chunk: string) {
+            if (chunk === "\u001b[2;3H\u001b[6n") {
+              events.push("dsr-ready");
+              setTimeout(() => fakeStdin.emit("data", Buffer.from("\u001b[2;3R")), 5);
+            } else if (chunk.includes("stage1-ab idle")) {
+              events.push("idle-banner");
+            } else if (chunk.includes("flood ") && !sawFirstFloodLine) {
+              sawFirstFloodLine = true;
+              events.push("flood-start");
+            } else if (chunk === "\u001b[6n") {
+              setTimeout(() => fakeStdin.emit("data", Buffer.from("\u001b[2;3R")), 2);
+            }
+            return true;
+          },
+        };
+
+        const childPromise = runWorkloadSession(
+          {
+            mode,
+            seconds: "0.05",
+            mib: "0.01",
+            cols: "80",
+            rows: "24",
+            readyFile,
+            ackFile,
+            resultFile,
+          },
+          {
+            stdin: fakeStdin,
+            stdout: fakeStdout,
+            dsrOptions: { timeoutMs: 2_000, probeIntervalMs: 15, settleMs: 10 },
+            ackOptions: { timeoutMs: 5_000, pollIntervalMs: 10 },
+          },
+        );
+
+        await executeReadyAckBracket({
+          readyFile,
+          ackFile,
+          resultFile,
+          readyTimeoutMs: 5_000,
+          resultTimeoutMs: 5_000,
+          sampleBefore: () => {
+            events.push("telemetry-before");
+            return 1;
+          },
+          sampleAfter: () => {
+            events.push("telemetry-after");
+            return 2;
+          },
+        });
+        await childPromise;
+
+        expect(events.indexOf("telemetry-before")).toBeGreaterThan(events.indexOf("dsr-ready"));
+        if (mode === "idle") {
+          expect(events.indexOf("telemetry-before")).toBeGreaterThan(events.indexOf("idle-banner"));
+        } else {
+          expect(events.indexOf("flood-start")).toBeGreaterThan(events.indexOf("telemetry-before"));
+        }
+        expect(events.indexOf("telemetry-after")).toBeGreaterThan(
+          events.indexOf("telemetry-before"),
+        );
+      }
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("times out cleanly when ackFile never appears", async () => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "stage1-ab-ack-timeout-"));
+    const readyFile = path.join(workDir, "r.ready");
+    const ackFile = path.join(workDir, "never.ack");
+    try {
+      await expect(
+        signalReadyAndWaitForAck(readyFile, ackFile, { timeoutMs: 60, pollIntervalMs: 10 }),
+      ).rejects.toThrow(/Timed out after 60ms waiting for telemetry ack file/);
+      expect(existsSync(readyFile)).toBe(true);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("stage1-ab-bench: full process-tree discovery & multi-PID sampling", () => {
+  it("discovers single-process gpui and excludes waylode-ptyd and --workload-child", () => {
+    const psOut = [
+      "  101     1 systemd          /sbin/init",
+      " 2000   101 waylode-ptyd     /app/src-tauri/target/release/waylode-ptyd --dir /tmp/ptyd",
+      " 2001   101 waylode-gpui-ter /app/crates/waylode-gpui-term/target/release/waylode-gpui-term --socket /tmp/ptyd-v6.sock --session sess-1 --agent",
+      " 2002  2000 node             /usr/bin/node /app/scripts/stage1-ab-bench.mjs --workload-child --mode idle",
+    ].join("\n");
+
+    const tree = discoverProcessTree("gpui", psOut, {
+      preferredPid: 2001,
+      sessionHint: "sess-1",
+    });
+    expect(tree.rendererPid).toBe(2001);
+    expect(tree.byRole).toEqual({
+      host: [],
+      renderer: [2001],
+      gpu: [],
+      network: [],
+    });
+    expect(tree.processes.map((p) => p.pid)).toEqual([2001]);
+  });
+
+  it("discovers Linux WebKitGTK host, renderer, GPU, and network helpers while excluding shared processes", () => {
+    const psLinux = [
+      "    1     0 systemd          /sbin/init",
+      " 5001     1 waylode          /app/src-tauri/target/release/waylode",
+      " 5002  5001 WebKitNetworkPr  /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess 10 20",
+      " 5003  5001 WebKitWebProces  /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess 11 21",
+      " 5004  5001 WebKitGPUProces  /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitGPUProcess 12 22",
+      " 5005  5001 waylode-ptyd     /app/src-tauri/target/release/waylode-ptyd --dir /tmp/ptyd",
+      " 5006  5005 node             /usr/bin/node scripts/stage1-ab-bench.mjs --workload-child --mode redraw",
+    ].join("\n");
+
+    const tree = discoverProcessTree("xterm-webgl", psLinux, { parentPid: 5001 });
+    expect(tree.rendererPid).toBe(5003);
+    expect(tree.byRole).toEqual({
+      host: [5001],
+      renderer: [5003],
+      gpu: [5004],
+      network: [5002],
+    });
+    expect(tree.processes.map((p) => p.pid)).not.toContain(5005);
+    expect(tree.processes.map((p) => p.pid)).not.toContain(5006);
+  });
+
+  it("discovers macOS WKWebView XPC services and excludes pre-existing WebContent, GPU, and Networking PIDs", () => {
+    const psBefore = [
+      "    1     0 launchd          /sbin/launchd",
+      " 4001     1 com.apple.WebKit /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
+      " 4002     1 com.apple.WebKit /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU",
+      " 4003     1 com.apple.WebKit /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+    ].join("\n");
+
+    const preExisting = snapshotWebKitProcessPids(psBefore);
+    expect([...preExisting].sort((a, b) => a - b)).toEqual([4001, 4002, 4003]);
+
+    const psAfter = [
+      psBefore,
+      " 6001     1 waylode          /Applications/Waylode.app/Contents/MacOS/waylode",
+      " 6010     1 com.apple.WebKit /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
+      " 6011     1 com.apple.WebKit /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU",
+      " 6012     1 com.apple.WebKit /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+      " 6020     1 waylode-ptyd     /Applications/Waylode.app/Contents/MacOS/waylode-ptyd",
+    ].join("\n");
+
+    const tree = discoverProcessTree("xterm-webgl", psAfter, {
+      parentPid: 6001,
+      excludePids: preExisting,
+      allowUnparentedWebKit: true,
+    });
+    expect(tree.rendererPid).toBe(6010);
+    expect(tree.byRole).toEqual({
+      host: [6001],
+      renderer: [6010],
+      gpu: [6011],
+      network: [6012],
+    });
+  });
+
+  it("discovers Chromium browser fallback host, renderer, GPU, and NetworkService helpers", () => {
+    const psChrome = [
+      "    1     0 systemd          /sbin/init",
+      " 7001     1 chrome           /usr/bin/google-chrome --app=http://127.0.0.1:9999",
+      " 7002  7001 chrome           /usr/bin/google-chrome --type=gpu-process",
+      " 7003  7001 chrome           /usr/bin/google-chrome --type=utility --utility-sub-type=network.mojom.NetworkService",
+      " 7004  7001 chrome           /usr/bin/google-chrome --type=renderer",
+    ].join("\n");
+
+    const tree = discoverProcessTree("xterm-webgl", psChrome, { parentPid: 7001 });
+    expect(tree.rendererPid).toBe(7004);
+    expect(tree.byRole).toEqual({
+      host: [7001],
+      renderer: [7004],
+      gpu: [7002],
+      network: [7003],
+    });
+  });
+
+  it("aggregates multi-PID telemetry and survives transient helper exit without negative deltas", () => {
+    const treeBefore = {
+      rendererPid: 5003,
+      processes: [
+        { pid: 5001, role: "host" as const },
+        { pid: 5003, role: "renderer" as const },
+        { pid: 5004, role: "gpu" as const },
+        { pid: 5002, role: "network" as const },
+      ],
+    };
+
+    const beforeData: Record<number, { mainCpuS: number; totalCpuS: number; rssMib: number }> = {
+      5001: { mainCpuS: 1.0, totalCpuS: 1.2, rssMib: 40 },
+      5003: { mainCpuS: 2.0, totalCpuS: 2.5, rssMib: 140 },
+      5004: { mainCpuS: 0.5, totalCpuS: 0.8, rssMib: 25 },
+      5002: { mainCpuS: 0.2, totalCpuS: 0.3, rssMib: 15 },
+    };
+    const afterData: Record<number, { mainCpuS: number; totalCpuS: number; rssMib: number }> = {
+      5001: { mainCpuS: 1.05, totalCpuS: 1.3, rssMib: 42 },
+      5003: { mainCpuS: 2.2, totalCpuS: 2.9, rssMib: 145 },
+      5004: { mainCpuS: 0.6, totalCpuS: 1.0, rssMib: 28 },
+      // PID 5002 (transient network helper) exited before sampleAfter.
+    };
+
+    const beforeSnap = sampleProcessTreeTelemetry(treeBefore, {
+      sampler: (pid) => beforeData[pid],
+    });
+    const afterSnap = sampleProcessTreeTelemetry(treeBefore, {
+      sampler: (pid) => {
+        if (!afterData[pid]) throw new Error(`ENOENT /proc/${pid}/stat`);
+        return afterData[pid];
+      },
+    });
+
+    expect(afterSnap.missingPids).toEqual([5002]);
+    expect(beforeSnap.total.rssMib).toBe(220);
+    expect(afterSnap.total.rssMib).toBe(215);
+
+    const delta = computeProcessTreeDelta(beforeSnap, afterSnap, 30, "idle");
+    // Full-tree CPU delta = (1.3-1.2) + (2.9-2.5) + (1.0-0.8) = 0.1 + 0.4 + 0.2 = 0.7 s
+    expect(delta.total.process_cpu_s).toBeCloseTo(0.7, 4);
+    expect(delta.total.rss_mib).toBe(215);
+    expect(delta.total.idle_cpu_pct).toBeCloseTo((100 * 0.7) / 30, 3);
+
+    // Renderer-only CPU delta = 0.4 s, RSS = 145 MiB
+    expect(delta.renderer_only.process_cpu_s).toBeCloseTo(0.4, 4);
+    expect(delta.renderer_only.rss_mib).toBe(145);
+    expect(delta.process_breakdown.host.rss_mib).toBe(42);
+    expect(delta.process_breakdown.gpu.rss_mib).toBe(28);
+    expect(delta.process_breakdown.network.pids).toEqual([]);
+    expect(delta.process_breakdown.network.rss_mib).toBeNull();
+
+    // Primary renderer failure still propagates.
+    expect(() =>
+      sampleProcessTreeTelemetry(treeBefore, {
+        sampler: (pid) => {
+          if (pid === 5003) throw new Error("renderer exited");
+          return beforeData[pid];
+        },
+      }),
+    ).toThrow(/renderer exited/);
+  });
+
+  it("emits dual-report JSON and Markdown with full-tree gate medians and per-role breakdown table", () => {
+    const baseRuns = makeInterleavedRuns().map((r) => {
+      const isGpui = r.arm === "gpui";
+      const isIdle = r.mode === "idle";
+      if (isGpui) {
+        const rendererMetrics = {
+          pids: [2001],
+          main_thread_cpu_s: r.main_thread_cpu_s,
+          process_cpu_s: r.process_cpu_s,
+          rss_mib: r.rss_mib,
+          ...(isIdle ? { idle_cpu_pct: r.idle_cpu_pct ?? null } : {}),
+        };
+        return {
+          ...r,
+          process_pids: [2001],
+          renderer_only: rendererMetrics,
+          process_breakdown: {
+            host: { pids: [], main_thread_cpu_s: 0, process_cpu_s: 0, rss_mib: null, ...(isIdle ? { idle_cpu_pct: null } : {}) },
+            renderer: rendererMetrics,
+            gpu: { pids: [], main_thread_cpu_s: 0, process_cpu_s: 0, rss_mib: null, ...(isIdle ? { idle_cpu_pct: null } : {}) },
+            network: { pids: [], main_thread_cpu_s: 0, process_cpu_s: 0, rss_mib: null, ...(isIdle ? { idle_cpu_pct: null } : {}) },
+          },
+        };
+      }
+      const hostCpu = isIdle ? 0.05 : 0.6;
+      const rendererCpu = isIdle ? 0.15 : 4.2;
+      const gpuCpu = isIdle ? 0.04 : 1.0;
+      const netCpu = isIdle ? 0.01 : 0.2;
+      const totalCpu = hostCpu + rendererCpu + gpuCpu + netCpu;
+      return {
+        ...r,
+        process_pids: [5001, 5003, 5004, 5002],
+        process_cpu_s: totalCpu,
+        rss_mib: 210,
+        ...(isIdle ? { idle_cpu_pct: Number(((100 * totalCpu) / r.wall_s).toFixed(4)) } : {}),
+        renderer_only: {
+          pids: [5003],
+          main_thread_cpu_s: r.main_thread_cpu_s,
+          process_cpu_s: rendererCpu,
+          rss_mib: 142,
+          ...(isIdle ? { idle_cpu_pct: Number(((100 * rendererCpu) / r.wall_s).toFixed(4)) } : {}),
+        },
+        process_breakdown: {
+          host: {
+            pids: [5001],
+            main_thread_cpu_s: hostCpu,
+            process_cpu_s: hostCpu,
+            rss_mib: 32,
+            ...(isIdle ? { idle_cpu_pct: Number(((100 * hostCpu) / r.wall_s).toFixed(4)) } : {}),
+          },
+          renderer: {
+            pids: [5003],
+            main_thread_cpu_s: r.main_thread_cpu_s,
+            process_cpu_s: rendererCpu,
+            rss_mib: 142,
+            ...(isIdle ? { idle_cpu_pct: Number(((100 * rendererCpu) / r.wall_s).toFixed(4)) } : {}),
+          },
+          gpu: {
+            pids: [5004],
+            main_thread_cpu_s: gpuCpu,
+            process_cpu_s: gpuCpu,
+            rss_mib: 24,
+            ...(isIdle ? { idle_cpu_pct: Number(((100 * gpuCpu) / r.wall_s).toFixed(4)) } : {}),
+          },
+          network: {
+            pids: [5002],
+            main_thread_cpu_s: netCpu,
+            process_cpu_s: netCpu,
+            rss_mib: 12,
+            ...(isIdle ? { idle_cpu_pct: Number(((100 * netCpu) / r.wall_s).toFixed(4)) } : {}),
+          },
+        },
+      };
+    });
+
+    const report = buildUnifiedReport({
+      build_profile: "release",
+      headless: false,
+      live_display_verified: true,
+      display_surface: "linux-x11",
+      platform: "linux",
+      arch: "x64",
+      runs: baseRuns,
+    });
+
+    expect(PROCESS_ROLES).toEqual(["host", "renderer", "gpu", "network"]);
+    // Gate verdict uses full process-tree totals (210 MiB for xterm-webgl, 38.5 MiB for gpui).
+    expect(report.verdict.comparisons.rss_mib.xterm_webgl_median).toBe(210);
+    expect(report.verdict.comparisons.rss_mib.gpui_median).toBe(38.5);
+    // Secondary fields expose renderer-only and per-role breakdown.
+    expect(report.renderer_only.rss_mib["xterm-webgl"]?.median).toBe(142);
+    expect(report.process_breakdown["xterm-webgl"].host.rss_mib?.median).toBe(32);
+    expect(report.process_breakdown["xterm-webgl"].renderer.rss_mib?.median).toBe(142);
+    expect(report.process_breakdown["xterm-webgl"].gpu.rss_mib?.median).toBe(24);
+    expect(report.process_breakdown["xterm-webgl"].network.rss_mib?.median).toBe(12);
+    expect(report.gpui_tradeoffs.strengths).toEqual([...STAGE1_GPUI_TRADEOFFS.strengths]);
+
+    const md = renderMarkdownReport(report);
+    expect(md).toContain("## Process Tree & Per-Role Breakdown (Medians)");
+    expect(md).toContain(
+      "| Metric | Arm | Full Tree | Renderer Only | Host | Renderer | GPU | Network |",
+    );
+    expect(md).toContain(
+      "| Resident memory RSS (MiB) | `xterm-webgl` | **210.0000** | 142.0000 | 32.0000 | 142.0000 | 24.0000 | 12.0000 |",
+    );
+  });
+});
+
+describe("stage1-ab-bench: scrollback parity across arms", () => {
+  it("aligns scrollback to 4,000 rows in default agent mode and 10,000 rows with --no-agent", () => {
+    expect(AGENT_SCROLLBACK_ROWS).toBe(TERMINAL_AGENT_SCROLLBACK_DEFAULT);
+    expect(SHELL_SCROLLBACK_ROWS).toBe(TERMINAL_SCROLLBACK_DEFAULT);
+    expect(resolveStage1Scrollback(true)).toBe(4_000);
+    expect(resolveStage1Scrollback(false)).toBe(10_000);
+
+    const defaults = {
+      terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
+      terminalAgentScrollback: TERMINAL_AGENT_SCROLLBACK_DEFAULT,
+    };
+
+    // Default agent mode: Stage1BenchPane resolves launcher="codex" -> 4,000 rows.
+    const defaultLauncher = resolveStage1BenchLauncher("term-42-1");
+    expect(defaultLauncher).toBe("codex");
+    expect(terminalScrollbackFor({ launcher: defaultLauncher }, defaults)).toBe(4_000);
+
+    // --no-agent mode: "-shell" session suffix or query override resolves launcher="shell" -> 10,000 rows.
+    const shellBySuffix = resolveStage1BenchLauncher("term-42-1-shell");
+    expect(shellBySuffix).toBe("shell");
+    expect(terminalScrollbackFor({ launcher: shellBySuffix }, defaults)).toBe(10_000);
+    expect(resolveStage1BenchLauncher("term-42-1", "?stage1BenchSession=term-42-1&noAgent=1")).toBe(
+      "shell",
+    );
+    expect(
+      resolveStage1BenchLauncher("term-42-1", "?stage1BenchSession=term-42-1&launcher=shell"),
+    ).toBe("shell");
+
+    // Stage1BenchPane.svelte delegates to resolveStage1BenchLauncher rather than hardcoding "shell".
+    const paneSource = readFileSync(
+      path.join(REPO_ROOT, "src", "lib", "components", "Stage1BenchPane.svelte"),
+      "utf8",
+    );
+    expect(paneSource).toContain("resolveStage1BenchLauncher");
+    expect(paneSource).toContain("launcher={resolvedLauncher}");
+    expect(paneSource).not.toContain('launcher="shell"');
+  });
+
+  it("configures xterm-webgl browser fallback bridge with 4,000 rows by default and 10,000 with --no-agent", async () => {
+    const fetchHtml = (port: number) =>
+      new Promise<string>((resolve, reject) => {
+        httpGet(`http://127.0.0.1:${port}/?session=s1`, (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            body += chunk;
+          });
+          res.on("end", () => resolve(body));
+        }).on("error", reject);
+      });
+
+    const agentBridge = await startXtermWebglBridge("/tmp/unused.sock", 80, 24);
+    const shellBridge = await startXtermWebglBridge("/tmp/unused.sock", 80, 24, {
+      scrollback: resolveStage1Scrollback(false),
+    });
+    try {
+      const agentHtml = await fetchHtml(agentBridge.port);
+      const shellHtml = await fetchHtml(shellBridge.port);
+      expect(agentHtml).toContain(": 4000;");
+      expect(shellHtml).toContain(": 10000;");
+    } finally {
+      await agentBridge.close();
+      await shellBridge.close();
+    }
+  });
 });
