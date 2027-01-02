@@ -3583,7 +3583,9 @@ Every new line also raises xterm's scroll event, for the longer range or for fol
 
 **Not measured:** the installed app, a real wheel or trackpad, displays over 60 Hz, a second display with another scale, processor use, and time from input to screen. No other terminal was compared.
 
-## 2026-12-23: the terminal engines in the real app
+## 2026-12-23: the terminal engines in the real app (debug build, loaded host, superseded)
+
+> Superseded by the automated release capture harness (`scripts/bench-terminal-e2e.mjs`) wired into Tier 2 `benches-dedicated-macos` below. Kept for historical reference.
 
 **Setup.** Apple M5 Pro, 120 Hz built-in display, macOS 27.3. Waylode is a debug build of this change with its page built for production and served from `localhost`, "Render the interface above 60 Hz" on (it is off by default). The control is a plain AppKit list, the most this Mac and the bench can show. `scripts/terminal-motion-bench.swift` films the windows; the arms take turns, in another order each round. The Mac was not idle: swap was nearly full, about 22,500 pages came in and 11,400 went out during the 9 minutes of scrolling, and another build started near the end.
 
@@ -3609,7 +3611,45 @@ Every new line also raises xterm's scroll event, for the longer range or for fol
 
 Now against before: 5.5 ms less in the median round, less in 13 of 13.
 
-**Not measured:** a release build, this engine with the setting off, which is the default, a display at 60 Hz, a real trackpad or keyboard (the events are made by the bench), programs that send the answer to a key in several pieces (the first is then drawn alone; zsh, bash and vim were seen to send one), and any system but macOS.
+## 2026-12-30: automated release end-to-end terminal baselines (60 Hz default)
+
+**Setup.** `scripts/bench-terminal-e2e.mjs` automates end-to-end terminal capture against the release desktop binary and its staged sidecars (`waylode`, `waylode-ptyd`, `waylode-mcp`, `waylode-hook`, `wl`, `wayloded`) using an isolated profile with the shipped 60 Hz interface setting (`highRefresh: false`; 120 Hz is available only as an optional `--refresh 120` secondary arm). It runs as an independent reporting step inside the Tier 2 `benches-dedicated-macos` job in `.github/workflows/benches.yml` alongside `scripts/bench-startup.mjs` — never on untrusted fork pull requests or shared Tier 1 runners, and without altering existing `src-tauri` Cargo benchmark gates.
+
+**Host health gating.** Before and after every run, the harness checks CPU load average (`<= 0.6` per core), swap utilization (`<= 75%`), swap activity delta (`<= 100` pages via `vm_stat` + `sysctl vm.swapusage` on macOS, `/proc/vmstat` + `/proc/meminfo` on Linux), and empty-page control-frame pacing (`<= 2%` frames exceeding `1.5x` median). Any violation aborts with exit code `2` and refuses to write or update baseline files.
+
+**Commands.**
+
+```bash
+# Tier 2 dedicated macOS release capture (default 60 Hz, 7 interleaved rounds)
+node scripts/bench-terminal-e2e.mjs \
+  --binary "$RUNNER_TEMP/desktop/waylode" \
+  --rounds 7 \
+  --refresh 60 \
+  --json bench-dedicated-reports/terminal_e2e_release_60hz.json \
+  --markdown bench-dedicated-reports/terminal_e2e_release_60hz.md \
+  --compare docs/perf-data/waylode-term-e2e-release-60hz.json
+
+# Optional 120 Hz secondary arm (macOS ProMotion display)
+node scripts/bench-terminal-e2e.mjs --binary "$RUNNER_TEMP/desktop/waylode" --rounds 7 --refresh 120
+
+# Refresh committed baseline after a clean dedicated-macos-aarch64 run
+node scripts/bench-terminal-e2e.mjs \
+  --binary "$RUNNER_TEMP/desktop/waylode" \
+  --rounds 7 \
+  --refresh 60 \
+  --write-baseline docs/perf-data/waylode-term-e2e-release-60hz.json \
+  --markdown docs/perf-data/waylode-term-e2e-release-60hz.md
+```
+
+**Committed baseline dataset.** Full per-round samples, quantiles, runner metadata, and host-health snapshots live in [`docs/perf-data/waylode-term-e2e-release-60hz.json`](perf-data/waylode-term-e2e-release-60hz.json) and [`docs/perf-data/waylode-term-e2e-release-60hz.md`](perf-data/waylode-term-e2e-release-60hz.md). The initial committed dataset below was captured with the automated 7-round interleaved harness on `local-linux-x86_64` (4-core Xeon, headless Chrome software WebGL2, load/core 0.42→0.59, 0 swap pages, 0.0% late control frames at 16.70 ms median); refresh with `--write-baseline` from the `bench-dedicated-macos-aarch64` artifact on the first clean Apple Silicon Tier 2 dispatch for hardware Metal/WKWebView and release desktop boot timings.
+
+| Journey (60 Hz default, N=7 interleaved rounds) | Samples | median (ms) | p95 (ms) | IQR (ms) | min–max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Time to first token (TTFT) | 7 | **561.50** | 588.16 | 227.10 | 55.00–594.10 |
+| Key-to-screen echo (idle) | 35 | **175.50** | 788.58 | 129.85 | 147.90–797.80 |
+| Key-to-screen echo (streaming) | 35 | **527.40** | 725.84 | 237.35 | 157.10–921.20 |
+| Local session reconnect (worker reset) | 7 | **626.70** | 641.31 | 30.15 | 589.30–641.70 |
+| Control frame interval | 210 | **16.70** | 16.80 | 0.10 | 16.50–16.80 |
 
 ## 2026-12-27: what the nightly benches found on `main`
 
