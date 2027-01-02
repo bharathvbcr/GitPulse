@@ -193,6 +193,8 @@ impl Terminal {
             // alternate screen by itself.
             alternate_scroll: self.screen.alt,
             mouse: self.screen.mouse,
+            kitty_keyboard: self.screen.kitty_flags(),
+            modify_other_keys: flags.modify_other_keys,
         }
     }
 
@@ -280,7 +282,13 @@ impl Terminal {
         meta_is_alt: bool,
         out: &mut Vec<u8>,
     ) -> bool {
-        self.screen.key(key, code, mods, meta_is_alt, out)
+        self.key_event(KeyEvent::press(key, code, mods), meta_is_alt, out)
+    }
+
+    /// Writes what a structured key event (press, repeat, or release, with optional shifted/base
+    /// codepoints and associated text) sends the program; false when it sends nothing.
+    pub fn key_event(&self, event: KeyEvent<'_>, meta_is_alt: bool, out: &mut Vec<u8>) -> bool {
+        self.screen.key_event(event, meta_is_alt, out)
     }
 
     /// Writes a mouse event for the program; false when it did not ask for this one.

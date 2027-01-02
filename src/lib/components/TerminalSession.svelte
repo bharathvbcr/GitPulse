@@ -345,6 +345,10 @@
     installUnicodeGraphemesAndMode2027,
     type GraphemeModeController,
   } from "../terminal/graphemeMode";
+  import {
+    installXtermKeyboardProtocols,
+    type XtermKeyboardProtocolsController,
+  } from "../terminal/kittyKeyboard";
   import "@xterm/xterm/css/xterm.css";
   import AlertCircle from "@lucide/svelte/icons/alert-circle";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
@@ -985,6 +989,7 @@
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
   let graphemeMode: GraphemeModeController | null = null;
+  let xtermKeyProtocols: XtermKeyboardProtocolsController | null = null;
   let ligaturesAddon: ITerminalAddon | null = null;
   /** The xterm on screen, for what an addon needs an open terminal for. */
   let openXterm: XTerm | null = null;
@@ -1763,6 +1768,8 @@
       UnicodeGraphemesAddon,
       false,
     );
+    xtermKeyProtocols?.dispose();
+    xtermKeyProtocols = installXtermKeyboardProtocols(created);
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
@@ -2020,9 +2027,16 @@
     // Returning false is what stops the write; anything the panel declines
     // falls through to the shell untouched.
     created.attachCustomKeyEventHandler((event) => {
-      if (event.type !== "keydown") return true;
-      if (handleViewChord(event)) return false;
-      return !onChord(event);
+      if (event.type === "keydown") {
+        if (handleViewChord(event)) return false;
+        if (onChord(event)) return false;
+      }
+      if (!(created instanceof RustTerminal) && xtermKeyProtocols) {
+        const metaIsAlt = get(interfaceStore).terminalOptionAsMeta;
+        const mac = get(hostPlatform).os === "macos";
+        if (xtermKeyProtocols.handleKeyEvent(event, metaIsAlt, mac)) return false;
+      }
+      return true;
     });
     // Fired for the keys xterm writes to the PTY. In screen reader mode it
     // leaves the keydown uncancelled, so Shift+Tab would also move focus out of
@@ -3563,6 +3577,11 @@
 
   const ERASE_CAPTURE_EVENTS = ["keydown", "keyup", "keypress", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend"] as const;
 
+  function isEnhancedKeyboardActive(): boolean {
+    if (term instanceof RustTerminal) return term.enhancedKeyboardProtocol;
+    return xtermKeyProtocols?.isEnhancedActive() === true;
+  }
+
   function eraseInputFromDom(event: Event): TerminalInputEvent {
     const source = event as KeyboardEvent & InputEvent;
     return {
@@ -3581,6 +3600,7 @@
       code: typeof source.code === "string" ? source.code : undefined,
       screenReader: term?.options.screenReaderMode === true,
       timeStamp: Number.isFinite(event.timeStamp) ? event.timeStamp : undefined,
+      enhancedKeyboard: isEnhancedKeyboardActive(),
     };
   }
 
@@ -3803,9 +3823,10 @@
         // would send it as a single DEL. Shift+Enter sends ESC CR for
         // multi-line prompts in coding agent TUIs and normal-screen shells.
         const alternateScreen = term?.buffer.active.type === "alternate";
+        const enhancedKeyboard = isEnhancedKeyboardActive();
         const edit = event.type === "keydown"
           ? (macLineEditing(event, $hostPlatform.os, alternateScreen) ??
-             agentPromptKeymap(event, launcher, alternateScreen))
+             agentPromptKeymap(event, launcher, alternateScreen, enhancedKeyboard))
           : null;
         if (edit !== null) {
           target.value = "";
@@ -4026,6 +4047,8 @@
       commandBlocks.clear();
       graphemeMode?.dispose();
       graphemeMode = null;
+      xtermKeyProtocols?.dispose();
+      xtermKeyProtocols = null;
       openXterm = null;
       ligaturesAddon?.dispose();
       ligaturesAddon = null;

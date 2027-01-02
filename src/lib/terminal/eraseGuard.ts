@@ -44,6 +44,8 @@ export interface TerminalInputEvent {
   timeStamp?: number;
   /** Never copied into `EraseDecision.detail`. */
   data?: string | null;
+  /** True when Kitty keyboard protocol or `modifyOtherKeys` is active on this terminal. */
+  enhancedKeyboard?: boolean;
 }
 
 export interface EraseDecision {
@@ -501,6 +503,9 @@ export function createEraseGuard() {
         }
         const kind = eraseKind(event);
         if (kind) {
+          if (event.enhancedKeyboard === true) {
+            return armEcho(event, null, false, false, null, null);
+          }
           generation += 1;
           armed = "erase";
           armedKind = kind;

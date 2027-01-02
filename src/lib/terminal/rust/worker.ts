@@ -387,13 +387,17 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
     case "shown": pane.setShown(message.shown); return;
     case "focus": x.pane_focus(at, Number(message.focused), now); break;
     case "key": {
-      pane.typedAt = now;
+      const eventType = message.eventType ?? 1;
+      if (eventType !== 3) pane.typedAt = now;
       const key = encoder.encode(message.key);
       const code = encoder.encode(message.code);
-      const both = new Uint8Array(key.length + code.length);
-      both.set(key);
-      both.set(code, key.length);
-      x.pane_key(at, engine.put(both), key.length, message.mods, now);
+      const text = message.text ? encoder.encode(message.text) : new Uint8Array(0);
+      const packed = new Uint8Array(key.length + code.length + text.length);
+      packed.set(key);
+      packed.set(code, key.length);
+      if (text.length > 0) packed.set(text, key.length + code.length);
+      const packedMods = (message.mods & 0x0f) | ((eventType & 0x03) << 4);
+      x.pane_key(at, engine.put(packed), key.length, code.length, packedMods, message.shiftedKey ?? 0, message.baseLayoutKey ?? 0, now);
       pane.report(false);
       took(message.seq);
       break;

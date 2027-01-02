@@ -424,6 +424,7 @@ impl Screen {
         if !on {
             alternate.tabs.clear();
             alternate.add_tabs(0, self.cols);
+            alternate.kitty_stack.clear();
         }
         (self.buf.x, self.buf.y) = (x, y);
         self.renumbered();
@@ -438,6 +439,8 @@ impl Screen {
         self.link = 0;
         self.end_update();
         self.flags = Default::default();
+        self.buf.kitty_stack.clear();
+        self.other.kitty_stack.clear();
         self.charsets = Default::default();
         self.shift = 0;
         self.buf.saved = Saved {

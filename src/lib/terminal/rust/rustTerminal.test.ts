@@ -9,7 +9,7 @@ import type { FromWorker, PaneState, RowText, ToWorker } from "./protocol";
 import { OPTION_MAC, OPTION_META_IS_ALT, OPTION_SMOOTH, THEME_WORDS } from "./protocol";
 import { colourWord, RustTerminal, themeWords, type RustTerminalOptions } from "./rustTerminal";
 
-const STATE: PaneState = { cols: 80, rows: 24, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, mouse: 0, lines: 1, evicted: 0, offset: 0 };
+const STATE: PaneState = { cols: 80, rows: 24, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, kittyKeyboard: 0, modifyOtherKeys: 0, mouse: 0, lines: 1, evicted: 0, offset: 0 };
 const row = (line: number, text: string, part: Partial<RowText> = {}): RowText => ({ line, wrapped: false, text, columns: null, widths: null, links: [], ...part });
 /** Lets every promise that can go on do so. */
 const settle = () => new Promise((resolve) => setImmediate(resolve));
