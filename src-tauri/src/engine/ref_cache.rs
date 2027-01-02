@@ -242,7 +242,7 @@ impl RefStamp {
             walk.leaf(file)?;
         }
         for path in user_config_paths() {
-            walk.leaf(path)?;
+            walk.leaf_without_racy(path)?;
         }
         let mut roots = vec![common.join("reftable"), common.join("refs").join("replace")];
         for namespace in namespaces {
@@ -360,7 +360,7 @@ pub(crate) fn history_rewrite_fingerprint(repo: &Path) -> Option<u64> {
         walk.leaf(file)?;
     }
     for path in user_config_paths() {
-        walk.leaf(path)?;
+        walk.leaf_without_racy(path)?;
     }
     walk.tree(common.join("refs").join("replace"))?;
     walk.entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -392,12 +392,23 @@ struct Walk {
 
 impl Walk {
     fn note(&mut self, path: PathBuf, meta: &std::fs::Metadata) -> Option<()> {
+        self.note_with_racy(path, meta, true)
+    }
+
+    fn note_with_racy(
+        &mut self,
+        path: PathBuf,
+        meta: &std::fs::Metadata,
+        track_racy: bool,
+    ) -> Option<()> {
         if self.entries.len() >= max_stamp_entries() {
             return None;
         }
         let identity = FileIdentity::of(meta);
         let modified = identity.modified?;
-        self.newest = Some(self.newest.map_or(modified, |seen| seen.max(modified)));
+        if track_racy {
+            self.newest = Some(self.newest.map_or(modified, |seen| seen.max(modified)));
+        }
         self.entries.push((path, Some(identity)));
         Some(())
     }
@@ -414,6 +425,19 @@ impl Walk {
     fn leaf(&mut self, path: PathBuf) -> Option<()> {
         match std::fs::metadata(&path) {
             Ok(meta) => self.note(path, &meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.absent(path),
+            Err(_) => None,
+        }
+    }
+
+    /// Like [`Self::leaf`], recording the file's identity for stamp equality
+    /// without advancing `newest`. Used for external user config files
+    /// (`$HOME/.gitconfig`, `/etc/gitconfig`) so an unrelated global config
+    /// write still invalidates stale entries without blocking caching for
+    /// [`RACY_WINDOW`] on unchanged repository refs.
+    fn leaf_without_racy(&mut self, path: PathBuf) -> Option<()> {
+        match std::fs::metadata(&path) {
+            Ok(meta) => self.note_with_racy(path, &meta, false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.absent(path),
             Err(_) => None,
         }
@@ -2389,6 +2413,40 @@ mod tests {
         assert!(
             gained >= 8,
             "expected head_id + verification_base to hit cache across 4 sibling commits, got {gained} hits (main={main_path})"
+        );
+    }
+
+    #[test]
+    fn fresh_user_config_does_not_block_caching_but_changes_invalidate() {
+        let _serial = crate::test_support::env::env_serial();
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        let clock = ManualClock::install();
+        let user_cfg = fx.root.path().join("global.gitconfig");
+        write(&user_cfg, "[user]\n\tname = Before\n");
+        let _guard =
+            crate::test_support::env::bind_env("GIT_CONFIG_GLOBAL", Some(user_cfg.as_os_str()));
+
+        // Settle the repository's own files, then rewrite the external user
+        // config right at `now` (0 s old, inside RACY_WINDOW).
+        clock.advance(RACY_WINDOW + Duration::from_secs(1));
+        write(&user_cfg, "[trace2]\n\teventTarget = /tmp/x\n");
+
+        let s1 = stamp(&fx.main, &["refs/heads"]).expect("stamp");
+        let args = ["log", "user-config-racy"];
+        assert!(computed(&fx, &args, &s1), "first call computes and stores");
+        assert!(
+            !computed(&fx, &args, &s1),
+            "second call hits cache despite fresh user config"
+        );
+
+        // Modifying the user config must still invalidate the cached answer.
+        write(&user_cfg, "[trace2]\n\teventTarget = /tmp/y-changed\n");
+        let s2 = stamp(&fx.main, &["refs/heads"]).expect("stamp after edit");
+        assert_ne!(s1, s2, "stamp must reflect user config change");
+        assert!(
+            computed(&fx, &args, &s2),
+            "changed user config must miss cache"
         );
     }
 }

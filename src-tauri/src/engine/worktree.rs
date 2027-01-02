@@ -2585,13 +2585,19 @@ pub fn measure_main_divergence(repo: &Path, branch: Option<&str>) -> Option<Work
 }
 
 fn divergence_from(repo: &Path, base_oid: &str, b: &str) -> Option<WorktreeDivergence> {
+    let tip_ref = format!("refs/heads/{b}");
+    match crate::engine::gix_pool::ahead_behind_revs(repo, &tip_ref, base_oid) {
+        Ok(Some((ahead, behind))) => return Some(WorktreeDivergence { ahead, behind }),
+        Ok(None) => {}
+        Err(_) => return None,
+    }
     let stdout = git_text(
         repo,
         &[
             "rev-list",
             "--left-right",
             "--count",
-            &format!("{base_oid}...refs/heads/{b}"),
+            &format!("{base_oid}...{tip_ref}"),
         ],
     )
     .ok()?;
@@ -3152,6 +3158,14 @@ fn left_right_counts(
     head_oid: &str,
     timeout: Duration,
 ) -> Result<HeadDivergence, CommandError> {
+    if let Some((ahead, behind)) =
+        crate::engine::gix_pool::ahead_behind_revs(repo, head_oid, base_oid)?
+    {
+        return Ok(HeadDivergence {
+            ahead: u32::try_from(ahead).unwrap_or(u32::MAX),
+            behind: u32::try_from(behind).unwrap_or(u32::MAX),
+        });
+    }
     let stdout = git_text_with_timeout(
         repo,
         &[

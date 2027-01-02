@@ -1395,6 +1395,10 @@ impl GitReader {
     ) -> Result<Vec<RawCommitNode>, CommandError> {
         let argv = history_log_args(skip, count, revision, spec, walk_filter, scope, walk_refs)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let in_process_eligible = revision.is_none()
+            && spec.is_none()
+            && walk_refs.is_none()
+            && *walk_filter == HistoryWalkFilter::default();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
         // The walk is a function of the refs it starts from and of objects,
@@ -1429,6 +1433,20 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
+                if in_process_eligible {
+                    if let crate::engine::gix_refs::GixRead::Value(text) =
+                        crate::engine::gix_history::topo_history_payload(repo, skip, rows, scope)?
+                    {
+                        let mut pieces =
+                            slice_history_walk(&text, skip, run.chunk, wire, run.last_start, true)
+                                .into_iter();
+                        if let Some((start, first)) = pieces.next() {
+                            debug_assert_eq!(start, skip);
+                            run.stash.borrow_mut().extend(pieces);
+                            return Ok((first, true));
+                        }
+                    }
+                }
                 let long =
                     history_log_args(skip, rows, revision, spec, walk_filter, scope, walk_refs)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
@@ -1442,6 +1460,13 @@ impl GitReader {
                     debug_assert_eq!(start, skip);
                     run.stash.borrow_mut().extend(pieces);
                     return Ok((first, true));
+                }
+            }
+            if in_process_eligible {
+                if let crate::engine::gix_refs::GixRead::Value(text) =
+                    crate::engine::gix_history::topo_history_payload(repo, skip, count, scope)?
+                {
+                    return Ok((text, true));
                 }
             }
             git_cli::git_text_shared(repo, &args).map(|text| (text, true))
@@ -5661,6 +5686,34 @@ pub(crate) fn list_against(
                 text,
                 fields,
                 measured: false,
+            });
+        }
+    } else if query.command == ["tag", "-l", "--sort=-creatordate"]
+        && query.fields == TAG_LIST_FORMAT
+    {
+        let format_arg = match base_oid {
+            Some(base) => format!("--format={}%00%(ahead-behind:{base})", query.fields),
+            None => format!("--format={}", query.fields),
+        };
+        let mut args: Vec<&str> = query.command.to_vec();
+        args.push(format_arg.as_str());
+        args.extend_from_slice(query.patterns);
+        let mut in_process = true;
+        let text = ref_cache::through(repo, query.namespaces, &args, || {
+            match crate::engine::gix_refs::list_tags_payload(repo, base_oid)? {
+                crate::engine::gix_refs::GixRead::Value((text, _)) => Ok((text, true)),
+                // Not kept: the git route below answers, and keeps, instead.
+                crate::engine::gix_refs::GixRead::Fallback(_) => {
+                    in_process = false;
+                    Ok((String::new(), false))
+                }
+            }
+        })?;
+        if in_process {
+            return Ok(AheadBehindListing {
+                text,
+                fields,
+                measured: base_oid.is_some(),
             });
         }
     }
