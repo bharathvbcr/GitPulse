@@ -95,3 +95,30 @@ We record an explicit **`iterate`** decision and keep `speculative_train_enabled
 - **Why `iterate` before default-on `adopt`:**
   1. **Subprocess amortization at 50–100 branches:** At 50 and 100 concurrent branches, `LandQueue` exhausts `SpawnGate`'s 192-token burst on per-branch `git` subprocesses (`rev-parse`, `diff`, `commit-tree`), turning a ~4–6 s landing workload into 72–153 s of token-bucket pacing. Moving branch planning and plumbing to `gix` or batched `git cat-file --batch` / `git merge-tree --stdin` will unlock the full speculative pipelining speedup at 50–100 branches.
   2. **Longer-suite & contended-queue field trials:** Validate speculative invalidation overhead under real multi-second CI test suites (5–30 s) and contended branch mixes (`10–30%` conflict/failure rate) in opt-in repositories before proposing a default-on flip for owner approval.
+
+## 6. Follow-Up Iteration: Verified Slot Chaining & In-Process `gix` Reads
+
+Following the Study 009 `iterate` decision, we resolved the two speculative slot-scheduling bugs and moved the remaining per-branch read-only Git checks in `LandQueue` onto the in-process `gix` layer (`QuarantineGix` / `gix_pool`), while keeping `SpawnGate` (`SPAWN_BURST = 192`, `SPAWN_PER_SEC = 8`) and the default opt-in posture (`speculative_train_enabled = false`) unchanged:
+
+- **Deferred successor spawning:** `run_speculative_slot_in_pipeline` now publishes `candidate_chain` and calls `SpeculativeTrainPipeline::try_spawn_successor_shared` only after scratch verification and `decide_land` succeed, so slots failing with `check_failed` or `resolution_not_verified` spawn zero doomed successor slots.
+- **Guarded tail top-up:** `promote_head_or_invalidate` and `try_top_up_from_tail` skip tail top-up whenever a promoted head is `SpeculativePrepOutcome::NeedsFullExecution`, preventing doomed top-up spawns before `execute_speculative_or_rebuild` calls `abort_and_drain`.
+- **In-process `gix` reads with `has_quarantine_gix_blockers` fallback:** `read_target_tip`, `read_commit_tree_oid`, `check_already_landed` (`is_ancestor_or_skip_missing` and `find_revert_of`), `query_branch_impact_devmap` (three-dot tree diff), and proposal ref probes (`deliver_batch_outcomes` / `has_any_proposals_for_branch` / `read_exact_proposal_ref`) now run in-process via `gix` and fall back cleanly to `git` subprocesses whenever `has_quarantine_gix_blockers` detects unsupported repository formats (e.g. SHA-256, shallow, grafts, replace refs, or divergent `GIT_*` env vars).
+
+### Reproducible Follow-Up Benchmark Results (`n = 5` interleaved rounds, `verify_ms = 500`, production `SpawnGate` active)
+
+```bash
+WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1 cargo run --manifest-path src-tauri/Cargo.toml \
+  --no-default-features --features research-speculative-train \
+  --example waylode-speculative-train-bench -- --runs 5 --verify-ms 500 --branches 10,50,100 --format markdown
+```
+
+- **Timer noise floor (`n = 25` samples):** min `0.000061 ms`, median `0.000062 ms`, IQR `0.000000 ms`, max `0.000524 ms`.
+
+| Branches | Rounds (N) | Batch Cap | Baseline Min (ms) | Baseline Median (ms) | Baseline IQR (ms) | Spec Train Min (ms) | Spec Train Median (ms) | Speedup (Min) | Delta vs IQR | Train Hits | Invalidations | Lost/Conflicted | Baseline CPU (ms) | Spec CPU (ms) | Peak RSS (MiB) | Baseline ODB (KiB) | Spec ODB (KiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 5 | 5 | 1,719.5 | 1,727.6 | 302.1 | **1,005.9** | 1,015.7 | **1.71x** | -713.6 ms (**2.4x** IQR, yes) | 5 | 0 | 0 | 704.4 | 668.4 | 30.3 | 10.1 | 9.7 |
+| 50 | 5 | 16 | 3,509.9 | 3,525.3 | 26.7 | **2,508.1** | 2,522.8 | **1.40x** | -1,001.9 ms (**37.5x** IQR, yes) | 34 | 0 | 0 | 1,514.4 | 1,444.1 | 31.9 | 42.2 | 40.7 |
+| 100 | 5 | 25 | 3,751.7 | 3,814.8 | 40.1 | **2,726.9** | 2,763.3 | **1.38x** | -1,024.8 ms (**25.6x** IQR, yes) | 75 | 0 | 0 | 1,768.8 | 1,727.6 | 31.9 | 76.4 | 74.8 |
+
+- **Result:** All three scales stay well inside `SpawnGate`'s 192-token burst (eliminating the ~90% pacing overhead at 50–100 branches, reducing 100-branch speculative wall time from `152.9 s` to `2.73 s`), achieve clear speedup strictly above the interleaved noise floor (`1.71x`, `1.40x`, `1.38x`), improve the 10-branch baseline (`1,005.9 ms` min / `1,015.7 ms` median vs `1,681.3 ms` / `1,714.2 ms`), and keep CPU (`0.95x–0.98x`), peak RSS (`30.3–31.9 MiB`), and ODB disk (`0.96x–0.98x`) strictly below the `1.10x` guardrail with zero lost/conflicted branches. Default posture remains `speculative_train_enabled = false` pending owner approval.
+

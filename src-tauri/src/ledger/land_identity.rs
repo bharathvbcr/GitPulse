@@ -258,6 +258,26 @@ fn is_ancestor_or_skip_missing(
     if ancestor == descendant {
         return Ok(true);
     }
+    #[cfg(test)]
+    let skip_gix = crate::engine::process::forced_failure_matches_arg("merge-base");
+    #[cfg(not(test))]
+    let skip_gix = false;
+    if !skip_gix {
+        if let Ok(Some(gix_repo)) =
+            crate::engine::gix_pool::open_repo(repo, "gix land identity ancestor")
+        {
+            if !crate::engine::land_queue::has_quarantine_gix_blockers(
+                &gix_repo,
+                gix_repo.common_dir(),
+            ) {
+                if let Ok(Some(ans)) =
+                    crate::engine::gix_pool::is_ancestor(repo, ancestor, descendant)
+                {
+                    return Ok(ans);
+                }
+            }
+        }
+    }
     let run = git_captured(repo, &["merge-base", "--is-ancestor", ancestor, descendant])?
         .require_complete("git merge-base")?;
     match run.status_code {
@@ -284,6 +304,47 @@ fn is_ancestor_or_skip_missing(
     }
 }
 
+fn find_revert_of_gix(repo: &Path, landed_oid: &str, tip: &str) -> Option<Option<String>> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("log") {
+        return None;
+    }
+    let gix_repo = crate::engine::gix_pool::open_repo(repo, "gix land identity revert")
+        .ok()
+        .flatten()?;
+    if crate::engine::land_queue::has_quarantine_gix_blockers(&gix_repo, gix_repo.common_dir()) {
+        return None;
+    }
+    let landed_id = gix::ObjectId::from_hex(landed_oid.as_bytes()).ok()?;
+    let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
+    let walk = gix_repo
+        .rev_walk([tip_id])
+        .with_hidden([landed_id])
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+        ))
+        .all()
+        .ok()?;
+    let hex_len = landed_oid.len();
+    let mut reverted_later: HashSet<String> = HashSet::new();
+    for info in walk.take(REVERT_SEARCH_COMMITS) {
+        let info = info.ok()?;
+        let oid = info.id.to_hex().to_string();
+        if reverted_later.contains(&oid) {
+            continue;
+        }
+        let commit = gix_repo.find_commit(info.id).ok()?;
+        let body = String::from_utf8_lossy(commit.message_raw_sloppy());
+        for target in extract_reverted_oids(&body, hex_len) {
+            if target == landed_oid {
+                return Some(Some(oid));
+            }
+            reverted_later.insert(target);
+        }
+    }
+    Some(None)
+}
+
 /// Walks up to [`REVERT_SEARCH_COMMITS`] commits in `landed_oid..tip` newest-first
 /// and returns the OID of the active commit reverting `landed_oid` (ignoring
 /// reverts that were themselves reverted later).
@@ -294,6 +355,9 @@ pub(crate) fn find_revert_of(
 ) -> Result<Option<String>, CommandError> {
     if landed_oid == tip {
         return Ok(None);
+    }
+    if let Some(found) = find_revert_of_gix(repo, landed_oid, tip) {
+        return Ok(found);
     }
     let range = format!("{landed_oid}..{tip}");
     let limit = REVERT_SEARCH_COMMITS.to_string();
