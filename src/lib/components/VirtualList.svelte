@@ -70,10 +70,18 @@
      * otherwise silent.
      */
     scrollCue?: boolean;
-    /** Optional ARIA role (e.g. "list") applied directly to the row container so listitem rows are direct children. */
+    /** Optional ARIA role (e.g. "list" or "grid") applied to the row container or grid wrapper. */
     listRole?: string;
     /** Optional accessible label paired with `listRole`. */
     listLabel?: string;
+    /** Optional total row count for `listRole="grid"` (including any header row). */
+    ariaRowCount?: number;
+    /** Optional column count for `listRole="grid"`. */
+    ariaColCount?: number;
+    /** Optional header snippet (e.g. visually hidden column headers) rendered inside a grid before the rowgroup. */
+    header?: Snippet;
+    /** Optional roving active row index so focus restoration tracks keyboard navigation across recycled slots. */
+    activeRowIndex?: number | null;
   }
 
   let {
@@ -90,6 +98,10 @@
     scrollCue = false,
     listRole,
     listLabel,
+    ariaRowCount,
+    ariaColCount,
+    header,
+    activeRowIndex = null,
   }: Props = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
@@ -175,9 +187,36 @@
   $effect(() => {
     const { start, slots } = rowSlots;
     const el = scroller;
+    const targetRow = activeRowIndex;
     if (!focused || !el) return;
     const { element, row } = focused;
     focused = null;
+    if (targetRow != null && band) {
+      const targetInWindow = targetRow >= start && targetRow < start + slots.length;
+      if (targetInWindow) {
+        const rowNode = band.children[targetRow - start];
+        if (rowNode instanceof HTMLElement) {
+          const focusTarget =
+            (rowNode.getAttribute("tabindex") === "0"
+              ? rowNode
+              : rowNode.querySelector<HTMLElement>('[tabindex="0"]')) ?? rowNode;
+          const active = document.activeElement;
+          const movedRow = targetRow !== row;
+          if (active === document.body || movedRow || active === element) {
+            if (active !== focusTarget) {
+              focusTarget.focus({ preventScroll: true });
+            }
+          }
+          return;
+        }
+      }
+      const active = document.activeElement;
+      if (active === document.body || active === element) {
+        el.tabIndex = -1;
+        el.focus({ preventScroll: true });
+      }
+      return;
+    }
     const stays = row >= start && row < start + slots.length;
     const active = document.activeElement;
     if (active !== document.body && (stays || active !== element)) return;
@@ -193,17 +232,28 @@
       el.scrollTop = scrollTop;
     }
   });
+
+  let isGrid = $derived(listRole === "grid");
 </script>
 
 {#snippet body()}
   {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
+    <div
+      role={isGrid ? "grid" : undefined}
+      aria-label={isGrid ? listLabel : undefined}
+      aria-rowcount={isGrid ? ariaRowCount : undefined}
+      aria-colcount={isGrid ? ariaColCount : undefined}
+      style="height: {total * rowHeight}px; position: relative;"
+    >
+      {#if header}
+        {@render header()}
+      {/if}
       <!-- A recycled node changes place among the rows, and the browser's scroll
            anchoring would follow it and move the list. -->
       <div
         bind:this={band}
-        role={listRole}
-        aria-label={listLabel}
+        role={isGrid ? "rowgroup" : listRole}
+        aria-label={isGrid ? undefined : listLabel}
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
         style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
         style:overflow-anchor={keyedRows ? undefined : "none"}
@@ -224,10 +274,27 @@
          browser does the layout. Scroll binding still works, so split panes
          stay in lockstep. The wrapper has a box, so that a row growing taller
          is noticed by the bars. -->
-    <div role={listRole} aria-label={listLabel} class={contentWidth ? "w-max min-w-full" : "w-full"}>
-      {#each { length: total } as _, i}
-        {@render row(items?.[i], i)}
-      {/each}
+    <div
+      role={listRole}
+      aria-label={listLabel}
+      aria-rowcount={isGrid ? ariaRowCount : undefined}
+      aria-colcount={isGrid ? ariaColCount : undefined}
+      class={contentWidth ? "w-max min-w-full" : "w-full"}
+    >
+      {#if header}
+        {@render header()}
+      {/if}
+      {#if isGrid}
+        <div role="rowgroup" class="w-full">
+          {#each { length: total } as _, i}
+            {@render row(items?.[i], i)}
+          {/each}
+        </div>
+      {:else}
+        {#each { length: total } as _, i}
+          {@render row(items?.[i], i)}
+        {/each}
+      {/if}
     </div>
   {/if}
 {/snippet}
