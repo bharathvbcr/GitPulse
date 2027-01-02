@@ -9,6 +9,7 @@ import { toastStore } from "../toastStore";
 import { buildMenuState } from "../../desktop/menuState";
 import { DEFAULT_INTERFACE_PREFS } from "../interfaceStore";
 import { dispatchGitShortcutAction, type GitShortcutRepoApi } from "../../keyboard/gitShortcutActions";
+import { IpcError } from "../../ipc/invoke";
 import type { LatestOpSnapshot, OpUndoOutcome, OpUndoPlan } from "../../ops/model";
 
 const { askConfirmMock } = vi.hoisted(() => ({ askConfirmMock: vi.fn() }));
