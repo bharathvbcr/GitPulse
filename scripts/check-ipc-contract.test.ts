@@ -552,7 +552,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_push_destination")).toBe(true);
     // 658 with cmd_set_auto_resolve_conflicts (settling conflicts by rule, off by default).
     // 659 with cmd_latest_op_snapshot (names the operation that Undo or Redo takes back).
-    expect(found.size).toBe(659);
+    // 662 with the merged pull requests' commands, cmd_mavi_set_effort (a running
+    // thread's reasoning effort) among them.
+    expect(found.size).toBe(662);
     expect(found.has("cmd_latest_op_snapshot")).toBe(true);
     expect(found.has("cmd_set_auto_resolve_conflicts")).toBe(true);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);

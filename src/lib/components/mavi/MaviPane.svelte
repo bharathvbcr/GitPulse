@@ -45,6 +45,7 @@
   import { bringBackToMavi, canContinueInTerminal, canContinueWithAgent, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { maviGatePostureBadge } from "../../terminal/dockAgents";
+  import { EFFORT_LEVELS, type EffortLevel } from "../../terminal/agentDefaults";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -1140,6 +1141,8 @@
             model={record.model}
             availableModels={capabilities?.available_models ?? []}
             onChangeModel={canLiveModel ? (next) => maviStore.setModel(record.key, next) : undefined}
+            effort={record.effort ?? null}
+            onChangeEffort={record.backend ? undefined : (next) => maviStore.setEffort(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root}
@@ -1211,6 +1214,29 @@
                     });
                   }}
                 />
+                {#if !record.backend}
+                  <select
+                    class="gp-select text-meta min-w-0 max-w-28"
+                    data-size="sm"
+                    data-testid="mavi-moved-effort"
+                    aria-label="Reasoning effort"
+                    title="The reasoning effort this thread uses when brought back"
+                    value={record.effort ?? ""}
+                    disabled={moving || resuming}
+                    onchange={(event) => {
+                      resumeError = null;
+                      const next = (event.currentTarget.value || null) as EffortLevel | null;
+                      void maviStore.setEffort(record.key, next).catch((e) => {
+                        resumeError = e instanceof Error ? e.message : String(e);
+                      });
+                    }}
+                  >
+                    <option value="">Default effort</option>
+                    {#each EFFORT_LEVELS as level (level)}
+                      <option value={level}>{level}</option>
+                    {/each}
+                  </select>
+                {/if}
                 <button class="gp-btn" onclick={showTerminalTab}><SquareTerminal size={12} aria-hidden="true" /> Show the tab</button>
                 {#if record.mode === "bypass" && record.target.kind !== "ssh"}
                   <Checkbox label="Bypass: run everything without asking" checked={resumeAck} onchange={(next) => (resumeAck = next)} />
@@ -1261,6 +1287,29 @@
                     });
                   }}
                 />
+                {#if !record.backend}
+                  <select
+                    class="gp-select text-meta min-w-0 max-w-28"
+                    data-size="sm"
+                    data-testid="mavi-resume-effort"
+                    aria-label="Reasoning effort"
+                    title="The reasoning effort this thread uses when resumed"
+                    value={record.effort ?? ""}
+                    disabled={moving || resuming}
+                    onchange={(event) => {
+                      resumeError = null;
+                      const next = (event.currentTarget.value || null) as EffortLevel | null;
+                      void maviStore.setEffort(record.key, next).catch((e) => {
+                        resumeError = e instanceof Error ? e.message : String(e);
+                      });
+                    }}
+                  >
+                    <option value="">Default effort</option>
+                    {#each EFFORT_LEVELS as level (level)}
+                      <option value={level}>{level}</option>
+                    {/each}
+                  </select>
+                {/if}
                 {#if record.mode === "bypass" && record.target.kind !== "ssh"}
                   <Checkbox
                     label="Bypass: run everything without asking"

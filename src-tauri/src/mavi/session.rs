@@ -227,6 +227,7 @@ pub struct MaviSummary {
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub phase: MaviPhase,
     pub conversation_id: Option<String>,
     pub pending: usize,
@@ -287,6 +288,8 @@ enum Change {
     },
     /// `None` is the agent's own default.
     Model(Option<String>),
+    /// `None` is the agent's own default.
+    Effort(Option<String>),
 }
 
 impl Change {
@@ -294,6 +297,7 @@ impl Change {
         match self {
             Self::Mode { .. } => "permission mode",
             Self::Model(_) => "model",
+            Self::Effort(_) => "effort",
         }
     }
 
@@ -301,6 +305,7 @@ impl Change {
         match self {
             Self::Mode { .. } => "mode",
             Self::Model(_) => "model",
+            Self::Effort(_) => "effort",
         }
     }
 
@@ -308,6 +313,7 @@ impl Change {
         match self {
             Self::Mode { requested, .. } => core.mode == *requested,
             Self::Model(model) => core.model == *model,
+            Self::Effort(effort) => core.effort == *effort,
         }
     }
 
@@ -315,6 +321,7 @@ impl Change {
         match self {
             Self::Mode { wire, .. } => wire::set_permission_mode(request_id, wire),
             Self::Model(model) => wire::set_model(request_id, model.as_deref()),
+            Self::Effort(effort) => wire::set_effort(request_id, effort.as_deref()),
         }
     }
 }
@@ -590,6 +597,8 @@ struct Core {
     mode: String,
     /// The model asked for; `None` is the agent's own default.
     model: Option<String>,
+    /// The reasoning effort asked for; `None` is the agent's own default.
+    effort: Option<String>,
     ring: VecDeque<MaviEntry>,
     ring_bytes: usize,
     next_seq: u64,
@@ -635,6 +644,9 @@ struct Core {
     /// A model change that timed out, by its request id: a late confirmation
     /// still counts.
     late_model: Option<(String, Option<String>)>,
+    /// A reasoning-effort change that timed out, by its request id: a late
+    /// confirmation still counts.
+    late_effort: Option<(String, Option<String>)>,
     /// `(request id, mode)` of changes nobody waits for any more. The agent may
     /// still make them.
     late_modes: Vec<(String, String)>,
@@ -823,11 +835,12 @@ impl Core {
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
 /// observed `conversation_id` (when known) so `--resume` continues the thread,
-/// and the thread's current mode and model (`Core::mode` and `Core::model`,
-/// which a live switch may have changed since start) so the relaunched agent
-/// runs in those.
-pub type ReconnectFactory =
-    Arc<dyn Fn(Option<&str>, &str, Option<&str>) -> Result<Command, String> + Send + Sync>;
+/// and the thread's current mode, model and reasoning effort (`Core::mode`,
+/// `Core::model` and `Core::effort`, which a live switch may have changed since
+/// start) so the relaunched agent runs in those.
+pub type ReconnectFactory = Arc<
+    dyn Fn(Option<&str>, &str, Option<&str>, Option<&str>) -> Result<Command, String> + Send + Sync,
+>;
 
 /// Bounded auto-reconnect policy for transient transport drops (e.g. Mavi SSH
 /// over VPN/sleep-wake).
@@ -1526,16 +1539,21 @@ impl Session {
         ties: ThreadTies,
     ) -> Result<Arc<Session>, String> {
         Self::spawn_with_reconnect_options(
-            id, target, mode, model, command, emit, history, reconnect, ties, false, false, None,
+            id, target, mode, model, None, command, emit, history, reconnect, ties, false, false,
+            None,
         )
     }
 
+    /// Starts `command` with an optional initial reasoning effort, a bounded
+    /// auto-reconnect policy for transient SSH transport disconnects, and what
+    /// its detachable remote relay needs.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_reconnect_options(
         id: String,
         target: MaviTarget,
         mode: String,
         model: Option<String>,
+        effort: Option<String>,
         mut command: Command,
         emit: Emit,
         history: super::history::History,
@@ -1591,6 +1609,7 @@ impl Session {
                 widest_mode: mode.clone(),
                 mode,
                 model,
+                effort,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 next_seq: 1,
@@ -1620,6 +1639,7 @@ impl Session {
                 mcp_servers: Vec::new(),
                 last_init_catalog: None,
                 late_model: None,
+                late_effort: None,
                 late_modes: Vec::new(),
                 chosen_mode: None,
                 stopped: false,
@@ -1824,6 +1844,7 @@ impl Session {
                 widest_mode: mode.clone(),
                 mode,
                 model,
+                effort: None,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 next_seq: 1,
@@ -1853,6 +1874,7 @@ impl Session {
                 mcp_servers: Vec::new(),
                 last_init_catalog: None,
                 late_model: None,
+                late_effort: None,
                 late_modes: Vec::new(),
                 chosen_mode: None,
                 stopped: false,
@@ -2147,18 +2169,20 @@ impl Session {
                     let _ = wait_tx.send(Msg::Exit(("stopped".into(), false)));
                     return;
                 }
-                let (conv_id, current_mode, current_model) = {
+                let (conv_id, current_mode, current_model, current_effort) = {
                     let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                     (
                         core.conversation_id.clone(),
                         core.mode.clone(),
                         core.model.clone(),
+                        core.effort.clone(),
                     )
                 };
                 let mut command = match (policy.factory)(
                     conv_id.as_deref(),
                     &current_mode,
                     current_model.as_deref(),
+                    current_effort.as_deref(),
                 ) {
                     Ok(cmd) => cmd,
                     Err(err) => {
@@ -2249,6 +2273,7 @@ impl Session {
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: core.model.clone(),
+            effort: core.effort.clone(),
             phase: core.phase,
             conversation_id: core.conversation_id.clone(),
             pending: core.pending.len(),
@@ -3668,6 +3693,25 @@ impl Session {
         self.switch(Change::Model(model), timeout)
     }
 
+    /// Changes the running agent's reasoning effort via `control_request`
+    /// `apply_flag_settings`, with the same reply handling as
+    /// [`Self::set_model`]. `None` resets to the agent's own default.
+    pub(crate) fn set_effort(&self, effort: Option<String>) -> Result<MaviSummary, String> {
+        self.set_effort_with_timeout(effort, CONTROL_TIMEOUT)
+    }
+
+    fn set_effort_with_timeout(
+        &self,
+        effort: Option<String>,
+        timeout: Duration,
+    ) -> Result<MaviSummary, String> {
+        // `apply_flag_settings` is a Claude Code control request only.
+        if self.has_backend_ctrl() {
+            return Err("This thread's agent cannot change reasoning effort while running.".into());
+        }
+        self.switch(Change::Effort(effort), timeout)
+    }
+
     /// Sends a host-initiated MCP recovery `control_request` (`reload_plugins`
     /// or `mcp_reconnect`) to a running Claude Code session and waits for its
     /// `control_response`.
@@ -3803,6 +3847,7 @@ impl Session {
                     Change::Model(_) => {
                         "The agent has ended. Resume the thread, then choose the model."
                     }
+                    Change::Effort(_) => "The agent has ended. Choose the effort and resume.",
                 }
                 .into());
             }
@@ -3850,6 +3895,9 @@ impl Session {
                             core.late_modes.push((late.request_id, requested));
                         }
                         Change::Model(model) => core.late_model = Some((late.request_id, model)),
+                        Change::Effort(effort) => {
+                            core.late_effort = Some((late.request_id, effort));
+                        }
                     }
                 }
             }
@@ -4630,6 +4678,19 @@ impl Session {
         Some(Self::push(core, line, true))
     }
 
+    /// The reasoning-effort counterpart of [`Self::apply_confirmed_model`],
+    /// pushing a `mavi_effort` entry.
+    fn apply_confirmed_effort(core: &mut Core, effort: Option<String>) -> Option<MaviEntry> {
+        if core.phase == MaviPhase::Ended || core.effort == effort {
+            return None;
+        }
+        let now = now_ms();
+        core.effort = effort;
+        core.last_activity_ms = now;
+        let line = wire::synthetic("mavi_effort", json!({"effort": core.effort, "at": now}));
+        Some(Self::push(core, line, true))
+    }
+
     /// Opens the check of a request just recorded. Only a local thread of
     /// another agent than Claude Code has one: a local Claude agent's own hook has already judged what
     /// it asks about, and a remote agent's paths mean nothing here.
@@ -4688,6 +4749,7 @@ impl Session {
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
         let mut confirmed_model: Option<Option<String>> = None;
+        let mut confirmed_effort: Option<Option<String>> = None;
         // The confirmed mode, when it is the one that was asked for.
         let mut chosen_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
@@ -4841,6 +4903,10 @@ impl Session {
                     .late_model
                     .take_if(|(id, _)| *id == *request_id)
                     .map(|(_, model)| model);
+                let late_effort = core
+                    .late_effort
+                    .take_if(|(id, _)| *id == *request_id)
+                    .map(|(_, effort)| effort);
                 let late_mode = core
                     .late_modes
                     .iter()
@@ -4965,7 +5031,16 @@ impl Session {
                             confirmed_model = Some(model);
                             pending_reply = Some((tx, Ok(())));
                         }
+                        Some(PendingSwitch {
+                            change: Change::Effort(effort),
+                            tx,
+                            ..
+                        }) => {
+                            confirmed_effort = Some(effort);
+                            pending_reply = Some((tx, Ok(())));
+                        }
                         None if late_model.is_some() => confirmed_model = late_model,
+                        None if late_effort.is_some() => confirmed_effort = late_effort,
                         None => {
                             confirmed_mode = match mode.as_deref() {
                                 Some(raw_wire) => {
@@ -5050,6 +5125,9 @@ impl Session {
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode))
             .or_else(|| {
                 confirmed_model.and_then(|model| Self::apply_confirmed_model(&mut core, model))
+            })
+            .or_else(|| {
+                confirmed_effort.and_then(|effort| Self::apply_confirmed_effort(&mut core, effort))
             })
             .or(mcp_update_entry);
         if switch_entry.is_some() {
@@ -7142,7 +7220,11 @@ read never
             delays: vec![Duration::from_millis(20)],
             stable_after: Duration::from_secs(30),
             factory: Arc::new(
-                move |_: Option<&str>, _: &str, _: Option<&str>| -> Result<Command, String> {
+                move |_: Option<&str>,
+                      _: &str,
+                      _: Option<&str>,
+                      _: Option<&str>|
+                      -> Result<Command, String> {
                     let script = format!(
                     "echo MAVI_UP\n{FORGED}\necho '{{\"type\":\"system\",\"subtype\":\"marker\"}}'\nread hold\n"
                 );
@@ -7185,7 +7267,8 @@ read never
         let marker_first = marker.clone();
         let make_cmd = move |conv_id: Option<&str>,
                              _mode: &str,
-                             _model: Option<&str>|
+                             _model: Option<&str>,
+                             _effort: Option<&str>|
               -> Result<Command, String> {
             let marker_path = marker_first.to_string_lossy().into_owned();
             let conv = conv_id.unwrap_or("none").to_owned();
@@ -7210,7 +7293,7 @@ read hold
             cmd.args(["-c", &script]).current_dir(dir.path());
             Ok(cmd)
         };
-        let initial = make_cmd(None, "ask", None).unwrap();
+        let initial = make_cmd(None, "ask", None, None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20), Duration::from_millis(20)],
@@ -7523,7 +7606,7 @@ exit 255
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let marker = marker.clone();
-                move |_, mode: &str, model: Option<&str>| {
+                move |_, mode: &str, model: Option<&str>, _: Option<&str>| {
                     std::fs::write(&marker, format!("{mode} {model:?}"))
                         .map_err(|e| e.to_string())?;
                     let mut cmd = Command::new("sh");
@@ -7603,7 +7686,7 @@ exit 255
             Some(ReconnectPolicy {
                 delays: vec![delay],
                 stable_after: Duration::from_secs(30),
-                factory: Arc::new(move |_, _, _| Ok(child(&later))),
+                factory: Arc::new(move |_, _, _, _| Ok(child(&later))),
             }),
             ThreadTies::default(),
         )
@@ -8099,7 +8182,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
         let initial = child("read go; exit 255");
         let factory: ReconnectFactory = {
             let held = Arc::clone(&held);
-            Arc::new(move |_, _, _| {
+            Arc::new(move |_, _, _, _| {
                 if let Some(session) = held.lock().unwrap().upgrade() {
                     session
                         .stopped
@@ -8152,7 +8235,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
-                move |_, _, _| {
+                move |_, _, _, _| {
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "echo 'Network is unreachable' >&2; exit 255"])
                         .current_dir(&root);
@@ -8197,7 +8280,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
-                move |_, _, _| {
+                move |_, _, _, _| {
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "exit 0"]).current_dir(&root);
                     Ok(cmd)
@@ -8279,7 +8362,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let retries = Arc::clone(&retries);
-                move |_, _, _| {
+                move |_, _, _, _| {
                     retries.fetch_add(1, Ordering::SeqCst);
                     let _ = retried.lock().unwrap().send(());
                     let mut cmd = Command::new("sh");
@@ -8341,7 +8424,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
         let make_cmd = {
             let root = dir.path().to_path_buf();
             let runs = Arc::clone(&runs);
-            move |_: Option<&str>, _: &str, _: Option<&str>| {
+            move |_: Option<&str>, _: &str, _: Option<&str>, _: Option<&str>| {
                 let run = runs.fetch_add(1, Ordering::SeqCst);
                 let script = if run < 4 {
                     // Stay alive past `stable_after` (50ms), then drop like a transient SSH flap.
@@ -8354,7 +8437,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
                 Ok(cmd)
             }
         };
-        let initial = make_cmd(None, "ask", None).unwrap();
+        let initial = make_cmd(None, "ask", None, None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
@@ -8413,7 +8496,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
         let dir = tempfile::tempdir().unwrap();
         let make_cmd = {
             let root = dir.path().to_path_buf();
-            move |_: Option<&str>, _: &str, _: Option<&str>| {
+            move |_: Option<&str>, _: &str, _: Option<&str>, _: Option<&str>| {
                 let mut cmd = Command::new("sh");
                 cmd.args([
                     "-c",
@@ -8423,7 +8506,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
                 Ok(cmd)
             }
         };
-        let initial = make_cmd(None, "ask", None).unwrap();
+        let initial = make_cmd(None, "ask", None, None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
@@ -8821,6 +8904,115 @@ exit 0
         let ended = session.set_model(Some("haiku".into())).unwrap_err();
         assert!(ended.contains("then choose the model"), "{ended}");
         assert_eq!(session.summary().model, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_effort_applies_what_the_agent_confirms_and_nothing_it_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Fake agent: confirms, refuses, confirms only once told to, then
+        // exits without answering.
+        let script = r#"
+id_of() { printf '%s' "$1" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p'; }
+read line1
+echo "$line1" > req1.json
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$(id_of "$line1")"
+read line2
+printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"apply_flag_settings unsupported"}}\n' "$(id_of "$line2")"
+read line3
+echo "$line3" > req3.json
+while [ ! -f release3 ]; do sleep 0.02; done
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$(id_of "$line3")"
+read line4
+exit 0
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn_with_reconnect_options(
+            "effort-test".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+                runner_id: None,
+            },
+            "ask".into(),
+            Some("sonnet".into()),
+            Some("medium".into()),
+            command,
+            emit,
+            super::super::history::History::default(),
+            None,
+            ThreadTies::default(),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let sent = |name: &str| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(root.join(name)).unwrap()).unwrap()
+        };
+        let noted = |s: &[(&'static str, Value)], effort: Value| {
+            lines_of(s)
+                .iter()
+                .any(|l| l["type"] == "mavi_effort" && l["effort"] == effort)
+        };
+
+        // The effort it already runs asks the agent nothing.
+        let same = session.set_effort(Some("medium".into())).unwrap();
+        assert_eq!(same.effort.as_deref(), Some("medium"));
+        assert!(!root.join("req1.json").exists());
+
+        // Confirmed: applies via apply_flag_settings without resending set_model,
+        // and leaves mode and model intact.
+        let updated = session.set_effort(Some("high".into())).unwrap();
+        assert_eq!(updated.effort.as_deref(), Some("high"));
+        assert_eq!(updated.model.as_deref(), Some("sonnet"));
+        assert_eq!(updated.mode, "ask");
+        assert_eq!(
+            sent("req1.json")["request"],
+            json!({
+                "subtype": "apply_flag_settings",
+                "settings": { "effortLevel": "high" }
+            })
+        );
+        wait_for(&seen, |s| noted(s, json!("high")));
+
+        // Refused: returns the agent's reason and keeps the old effort.
+        let refused = session.set_effort(Some("max".into())).unwrap_err();
+        assert!(
+            refused.contains("apply_flag_settings unsupported"),
+            "{refused}"
+        );
+        assert_eq!(session.summary().effort.as_deref(), Some("high"));
+
+        // Back to the agent's own default, confirmed only after the wait ended.
+        let late = session
+            .set_effort_with_timeout(None, Duration::from_millis(50))
+            .unwrap_err();
+        assert!(late.contains("did not confirm the effort change"), "{late}");
+        assert_eq!(session.summary().effort.as_deref(), Some("high"));
+        std::fs::write(root.join("release3"), "").unwrap();
+        wait_for(&seen, |s| noted(s, Value::Null));
+        assert_eq!(session.summary().effort, None);
+        assert_eq!(
+            sent("req3.json")["request"],
+            json!({
+                "subtype": "apply_flag_settings",
+                "settings": { "effortLevel": null }
+            })
+        );
+
+        // Ended while waiting, and ended before asking.
+        let exited = session.set_effort(Some("low".into())).unwrap_err();
+        assert!(exited.contains("ended"), "{exited}");
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        let ended = session.set_effort(Some("low".into())).unwrap_err();
+        assert!(ended.contains("effort"), "{ended}");
+        assert_eq!(session.summary().effort, None);
     }
 
     #[cfg(unix)]

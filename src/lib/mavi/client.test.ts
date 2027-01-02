@@ -47,6 +47,8 @@ describe("maviClient", () => {
     await maviClient.setMode("s", "bypass", true);
     await maviClient.setModel("s", "opus");
     await maviClient.setModel("s", null);
+    await maviClient.setEffort("s", "high");
+    await maviClient.setEffort("s", null);
     await maviClient.interrupt("s");
     await maviClient.scheduleResume("s");
     await maviClient.cancelResume("s");
@@ -87,6 +89,8 @@ describe("maviClient", () => {
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_set_model", { id: "s", model: "opus" }],
       ["cmd_mavi_set_model", { id: "s", model: null }],
+      ["cmd_mavi_set_effort", { id: "s", effort: "high" }],
+      ["cmd_mavi_set_effort", { id: "s", effort: null }],
       ["cmd_mavi_interrupt", { id: "s" }],
       ["cmd_mavi_schedule_resume", { id: "s" }],
       ["cmd_mavi_cancel_resume", { id: "s" }],
