@@ -19,6 +19,8 @@ waylode-explorer = { workspace = true }
 gpui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Patterns mean what they mean in the web view: look-behind and back-references too.
+fancy-regex = "0.16.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
