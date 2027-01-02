@@ -513,8 +513,32 @@ async function removeTempDirSafe(targetPath) {
   }
 }
 
+/** @type {Promise<string> | undefined} */
+let swiftVersionAsked;
+
+/**
+ * The Swift toolchain's version, asked once and before a page's clock starts.
+ *
+ * Its first start on a fresh macOS runner can take longer than ten seconds
+ * (Frontend macos-latest, af9ce086a), and that failed the first page before it
+ * was loaded. A failure is not kept, so the next page asks again.
+ * @param {(file: string, args: string[], options: { timeout: number }) => Promise<{ stdout: string }>} [start]
+ * @returns {Promise<string>}
+ */
+export function swiftVersion(start = run) {
+  swiftVersionAsked ??= start("xcrun", ["swift", "--version"], { timeout: 120_000 }).then(
+    ({ stdout }) => stdout.trim(),
+    error => {
+      swiftVersionAsked = undefined;
+      throw error;
+    },
+  );
+  return swiftVersionAsked;
+}
+
 /** @param {string} harness @param {BrowserEngine} engine @param {string | null} [nativeBinary] @param {string | null} [sharedViteCacheDir] */
 async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheDir = null) {
+  if (engine === "webkit") await swiftVersion();
   const seconds = harnessDeadlineSeconds(harness);
   const profile = await mkdtemp(path.join(tmpdir(), "gitpulse-browser-"));
   const detachedGroup = engine === "chrome" || engine === "webview";
@@ -638,11 +662,9 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     const chrome = chromeBinary();
     const runnerBin = engine === "webview" ? (nativeBinary ?? nativeRunnerBinary()) : "";
     const version = engine === "webkit"
-      ? await run("xcrun", ["swift", "--version"], { timeout: 10_000 })
-      : engine === "webview"
-        ? await run(runnerBin, ["--version"], { timeout: 10_000 })
-        : await run(chrome, ["--version"], { timeout: 10_000 });
-    console.log(version.stdout.trim());
+      ? await swiftVersion()
+      : (await run(engine === "webview" ? runnerBin : chrome, ["--version"], { timeout: 10_000 })).stdout.trim();
+    console.log(version);
     const url = `http://127.0.0.1:${address.port}/harness/${pageOf(harness)}.html?check=1&report=${reportPath}${harness === "terminal-rust" ? "&engine=rust" : ""}${harnessQuery(engine)}`;
     /** The runner's own words, kept so an early exit can say why. */
     let stderr = "";
