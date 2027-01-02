@@ -9,6 +9,8 @@ import { render } from "svelte/server";
 import LiveSpendHud from "./LiveSpendHud.svelte";
 import PolicyActivity from "./PolicyActivity.svelte";
 import CodeStackViewer from "./CodeStackViewer.svelte";
+import { loadLiveSpendHud } from "./lazyLoaders";
+import { preloadMountForTests } from "./LazyMount.svelte";
 import StatusBar from "./StatusBar.svelte";
 import { TERMINAL_AGENT_SCROLLBACK_DEFAULT, TERMINAL_SCROLLBACK_DEFAULT } from "../terminal/viewControls";
 
@@ -38,7 +40,9 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
     expect(body).toContain('data-tone="warn"');
   });
 
-  it("mounts LiveSpendHud in StatusBar, TerminalPanel, and RunActivity", () => {
+  it("mounts LiveSpendHud in StatusBar, TerminalPanel, and RunActivity", async () => {
+    // The status bar loads the pill as its own chunk; draw it as the app does once that has landed.
+    await preloadMountForTests(loadLiveSpendHud);
     const statusBody = render(StatusBar, { props: {} }).body;
     expect(statusBody).toContain('data-testid="statusbar-spend-hud"');
     expect(read("TerminalPanel.svelte")).toContain('<LiveSpendHud variant="terminal"');
