@@ -191,8 +191,8 @@ export function preflightUnknownMergeabilityReason(preflight: PrPreflightReport)
   const detail = preflight.mergeability?.reason?.trim();
   const stateLabel = state && state !== "clean" ? state : "unknown";
   return detail
-    ? `Local preflight could not verify mergeability (${stateLabel}: ${detail}). Re-run preflight or check "Override preflight" to merge.`
-    : `Local preflight could not verify mergeability (${stateLabel}). Re-run preflight or check "Override preflight" to merge.`;
+    ? `Local preflight couldn't verify mergeability (${stateLabel}: ${detail}). Re-run preflight or check "Override preflight" to merge.`
+    : `Local preflight couldn't verify mergeability (${stateLabel}). Re-run preflight or check "Override preflight" to merge.`;
 }
 
 /**
