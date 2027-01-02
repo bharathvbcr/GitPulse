@@ -584,7 +584,7 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   }
 
   // Containerfile.headless must consume sidecar-pins.json, have no stale v0.3.2 / v0.2.0 defaults,
-  // and bundle bubblewrap + passt (without slirp4netns) in its runtime stage.
+  // and bundle bubblewrap + passt in its runtime stage (never slirp4netns in any stage).
   if (!containerfile.includes("COPY sidecar-pins.json")) {
     violations.push("Containerfile.headless must copy sidecar-pins.json");
   }
@@ -605,8 +605,27 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   if (!runtimeStage.includes("/usr/bin/bwrap") || !runtimeStage.includes("/usr/bin/pasta")) {
     violations.push("Containerfile.headless runtime stage must verify /usr/bin/bwrap and /usr/bin/pasta");
   }
-  if (/\bslirp4netns\b/.test(runtimeStage)) {
-    violations.push("Containerfile.headless runtime stage must not install slirp4netns");
+  if (/\bslirp4netns\b/.test(containerfile)) {
+    violations.push("Containerfile.headless must not bundle slirp4netns (Waylode and Manvi use bwrap + pasta)");
+  }
+
+  // headless-release.yml must smoke-check /usr/bin/bwrap, /usr/bin/pasta, and wl doctor --json.
+  if (
+    !headlessWf.includes("/usr/bin/bwrap") ||
+    !headlessWf.includes("/usr/bin/pasta") ||
+    !headlessWf.includes("wl doctor --json")
+  ) {
+    violations.push(
+      ".github/workflows/headless-release.yml must smoke-check /usr/bin/bwrap, /usr/bin/pasta, and wl doctor --json",
+    );
+  }
+
+  // runner/cloud.rs must bundle bubblewrap, conditionally install passt, and preserve sudo: false.
+  if (!cloudRs.includes('"  - bubblewrap"') || !cloudRs.includes("passt")) {
+    violations.push("src-tauri/src/runner/cloud.rs render_cloud_init_user_data must include bubblewrap and conditional passt");
+  }
+  if (!cloudRs.includes('"    sudo: false"')) {
+    violations.push("src-tauri/src/runner/cloud.rs render_cloud_init_user_data must keep sudo: false");
   }
 
   // bootstrap.sh + cloud-init.yaml suite download, checksums, GPG hook, --from-source bridge, and byte-for-byte parity.

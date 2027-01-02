@@ -120,7 +120,7 @@ jobs:
           push: false
           tags: waylode-headless:smoke
 
-      - name: Smoke-check headless OCI containment binaries
+      - name: Smoke-check headless OCI containment binaries and wl doctor probes
         run: |
           docker run --rm waylode-headless:smoke sh -c '
             set -eu
@@ -129,6 +129,11 @@ jobs:
             test -x /usr/bin/pasta
             /usr/bin/bwrap --version
             /usr/bin/pasta --version
+            out="$(wl doctor --json || true)"
+            printf "%s\n" "$out"
+            printf "%s\n" "$out" | grep -q "\"sandbox\""
+            printf "%s\n" "$out" | grep -q "\"allowlist_sandbox\""
+            printf "%s\n" "$out" | grep -q "\"landlock_fallback\""
           '
           docker run --rm \
             --security-opt seccomp=unconfined \
