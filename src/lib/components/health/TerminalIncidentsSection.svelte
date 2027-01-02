@@ -36,9 +36,20 @@
    * Terminal sessions that died together from a signal GitPulse did not send,
    * plus durable recovery offers persisted across quit, crash, or reboot.
    */
+  let {
+    /** Incidents on show, for the owning tab's badge. */
+    incidentCount = $bindable(0),
+    /** True until the list has been read, and whenever reading or watching it failed. */
+    incidentsUnread = $bindable(true),
+  }: { incidentCount?: number; incidentsUnread?: boolean } = $props();
+
   let incidents = $state<TerminalIncident[]>([]);
   let loadError = $state<string | null>(null);
   let loaded = $state(false);
+  $effect(() => {
+    incidentCount = incidents.length;
+    incidentsUnread = !loaded || loadError !== null;
+  });
   let expanded = $state(false);
   let ledgerExpanded = $state(false);
   let reopeningRowId = $state<string | null>(null);

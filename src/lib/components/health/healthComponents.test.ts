@@ -277,6 +277,15 @@ describe("Health components fill the pane and share one link affordance", () => 
       expect(known, `HealthPanel renders section "${id}" with no catalog entry`).toContain(id);
     }
   });
+
+  it("gives every diagnostic section a declared domain tab, and only those", () => {
+    const domains = new Set(HEALTH_SECTIONS.map((section) => section.group).filter(Boolean));
+    expect([...domains]).toEqual(sections.HEALTH_DOMAINS.map((domain) => domain.id));
+    for (const section of HEALTH_SECTIONS) {
+      const pinned = section.id === "summary" || section.id === "plan";
+      expect(section.group === undefined, `section "${section.id}"`).toBe(pinned);
+    }
+  });
 });
 
 describe("HealthPanel — verdict first, identifiers truncated", () => {

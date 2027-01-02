@@ -9,6 +9,10 @@
     DependabotReport,
     CodeScanningReport,
   } from "../health/types";
+  import type { HealthDomainId } from "../health/sections";
+
+  /** The domain tab last chosen for each repository, kept across remounts. */
+  const activeDomainByRepo = new Map<string, HealthDomainId>();
 
   export interface DependabotFreshness {
     iso: string;
@@ -107,7 +111,23 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
-  import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import {
+    summarizeHealth,
+    summarizeHealthDomains,
+    type HealthDomainBadge,
+    type HealthSummary,
+    type HealthSummaryInput,
+    type HealthTone,
+  } from "../health/summary";
+  import {
+    DEFAULT_HEALTH_DOMAIN,
+    HEALTH_DOMAINS,
+    healthSectionGroup,
+  } from "../health/sections";
+  import { focusTabAt, handleTablistKeydown, panelId, tabId, tabProps } from "../dom/tablist";
+  import { sessionLedgerStore } from "../health/terminalIncidents";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
+  import { isMacOS } from "../platform";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -234,6 +254,38 @@
   let plan = $state<AiGeneration | null>(null);
   let planError = $state<string | null>(null);
   let planCopied = $state(false);
+
+  /** The section strip wears the header's glass pill on macOS, like every other tablist. */
+  const macos = isMacOS();
+  const DOMAIN_TABS = "health-domain";
+  // Every tab's panel stays mounted and is only hidden, so switching tabs
+  // never restarts a scan or drops what a section has loaded.
+  let activeDomain = $state<HealthDomainId>(DEFAULT_HEALTH_DOMAIN);
+  let domainTablistEl = $state<HTMLDivElement | null>(null);
+  let incidentCount = $state(0);
+  let incidentsUnread = $state(true);
+
+  function setActiveDomain(domain: HealthDomainId) {
+    activeDomain = domain;
+    const path = $currentRepoPath;
+    if (path) activeDomainByRepo.set(path, domain);
+  }
+
+  async function selectSectionForJump(id: string) {
+    const group = healthSectionGroup(id);
+    if (!group || group === activeDomain) return;
+    setActiveDomain(group);
+    await tick();
+  }
+
+  function onDomainTabKeydown(event: KeyboardEvent) {
+    const current = HEALTH_DOMAINS.findIndex((domain) => domain.id === activeDomain);
+    const move = handleTablistKeydown(event.key, current, HEALTH_DOMAINS.length);
+    if (!move) return;
+    event.preventDefault();
+    setActiveDomain(HEALTH_DOMAINS[move.index].id);
+    focusTabAt(domainTablistEl, move.index);
+  }
 
   let planSteps = $derived.by<RunnablePlanStep[]>(() => {
     if (!plan?.text) return [];
@@ -366,10 +418,10 @@
    * meant, which is how the header could truncate its own truncation notice
    * while the body printed a different one.
    */
-  let summary = $derived.by<HealthSummary | null>(() => {
+  let summaryInput = $derived.by<HealthSummaryInput | null>(() => {
     const current = report;
     if (!current) return null;
-    return summarizeHealth({
+    return {
       report: current,
       dependabot,
       codeScanning,
@@ -386,6 +438,30 @@
             }
           : null,
       secrets: secretsReport,
+    };
+  });
+
+  let summary = $derived.by<HealthSummary | null>(() =>
+    summaryInput ? summarizeHealth(summaryInput) : null,
+  );
+
+  let domainBadges = $derived.by<readonly HealthDomainBadge[]>(() => {
+    if (!summaryInput || !summary) return [];
+    const offers = $sessionLedgerStore.offers;
+    const host = $hostLoadStatus;
+    return summarizeHealthDomains(summaryInput, summary, {
+      incidentCount,
+      incidentsUnread,
+      ledgerOfferCount: offers.length,
+      ledgerUnreadableCount: offers.filter((offer) => offer.end_state === "unreadable").length,
+      ledgerReconcilePending: $sessionLedgerStore.reconcile_pending === true,
+      hostPressure: host?.sensor.level ?? null,
+      hostGovernorRefusing: host ? !host.governor.verdict.admit : false,
+      hostDiskSevere: host?.governor.disk_fill?.tier === "severe",
+      hostSensorDead: host?.sensor.state === "dead",
+      hostProcsUnreadable: host?.procs ? !host.procs.ok : false,
+      hostMemguardWarn: host?.procs?.memguard?.warn === true,
+      hostProblemCount: host?.problems?.length ?? 0,
     });
   });
 
@@ -1052,6 +1128,7 @@
       untrack(() => {
         agentNotice = null;
         scanned.path = "";
+        activeDomain = DEFAULT_HEALTH_DOMAIN;
         secretsReport = null;
         report = null;
         reportPath = null;
@@ -1095,6 +1172,7 @@
     untrack(() => {
       agentNotice = null;
       expandedLists = { ...COLLAPSED_LISTS };
+      activeDomain = activeDomainByRepo.get(path) ?? DEFAULT_HEALTH_DOMAIN;
     });
     // Hydrate last-known data synchronously so a revisit renders instantly
     // (the placeholder below only fires when there is no cached report).
@@ -1564,7 +1642,11 @@
       {/if}
       {#if summary}
         <HealthSection id="summary">
-          <HealthSummaryCard {summary} rendered={renderedSections} />
+          <HealthSummaryCard
+            {summary}
+            rendered={renderedSections}
+            onSelectSection={selectSectionForJump}
+          />
         </HealthSection>
       {/if}
       {@render githubFreshness()}
@@ -1727,6 +1809,50 @@
         </HealthSection>
       {/if}
 
+      <div
+        bind:this={domainTablistEl}
+        role="tablist"
+        aria-label="Health domains"
+        tabindex="-1"
+        class="gp-segmented flex-wrap self-start max-w-full"
+        class:gp-liquid-tabs={macos}
+        onkeydown={onDomainTabKeydown}
+      >
+        {#each domainBadges as domain (domain.id)}
+          {@const isActive = activeDomain === domain.id}
+          {@const count = `${domain.count}${domain.atLeast ? "+" : ""}`}
+          {@const unread = domain.tone === "unknown" && domain.count === 0}
+          <button
+            type="button"
+            {...tabProps(DOMAIN_TABS, domain.id, isActive)}
+            data-active={isActive ? "true" : "false"}
+            data-health-domain-tab={domain.id}
+            onclick={() => setActiveDomain(domain.id)}
+            class="gp-seg-btn inline-flex items-center gap-1.5"
+          >
+            <span>{domain.label}</span>
+            <span
+              class="gp-chip"
+              data-kind={unread ? "label" : "count"}
+              data-tone={roleTone(domain.tone)}
+              data-health-domain-badge={domain.id}
+              title={`${domain.label}: ${count}, ${toneLabel(domain.tone)}`}
+            >
+              {unread ? toneLabel(domain.tone) : count}
+              <span class="sr-only">, {toneLabel(domain.tone)}</span>
+            </span>
+          </button>
+        {/each}
+      </div>
+
+      <div
+        role="tabpanel"
+        id={panelId(DOMAIN_TABS, "security")}
+        aria-labelledby={tabId(DOMAIN_TABS, "security")}
+        hidden={activeDomain !== "security"}
+        class="flex flex-col min-w-0"
+        style="gap: var(--gp-page-gap)"
+      >
       <HealthSection
         id="vulnerabilities"
         count={vulnerabilityCount}
@@ -1809,7 +1935,16 @@
 
       {@render githubSections()}
       {@render secretsSection()}
+      </div>
 
+      <div
+        role="tabpanel"
+        id={panelId(DOMAIN_TABS, "dependencies")}
+        aria-labelledby={tabId(DOMAIN_TABS, "dependencies")}
+        hidden={activeDomain !== "dependencies"}
+        class="flex flex-col min-w-0"
+        style="gap: var(--gp-page-gap)"
+      >
       <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")}>
         {#if shownReport.issues.length === 0}
           <EmptyState icon={ShieldCheck} title="No repository configuration issues were reported by this scan." compact />
@@ -1966,6 +2101,16 @@
         {/if}
       </HealthSection>
 
+      </div>
+
+      <div
+        role="tabpanel"
+        id={panelId(DOMAIN_TABS, "code-map")}
+        aria-labelledby={tabId(DOMAIN_TABS, "code-map")}
+        hidden={activeDomain !== "code-map"}
+        class="flex flex-col min-w-0"
+        style="gap: var(--gp-page-gap)"
+      >
       <!-- Stated whether or not there is anything to show. Impact edges,
            symbol search and the dead-code table all go quiet without a code
            map, and this is the only thing that says which kind of quiet
@@ -2078,6 +2223,7 @@
           </div>
         {/if}
       </HealthSection>
+      </div>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}
@@ -2086,12 +2232,22 @@
          state chain: a scan that is loading or failed, or no open repository,
          must not take host load, its relief controls or terminal recovery off
          the page. Last, because they are context for the findings above rather
-         than part of them. -->
-    <TerminalIncidentsSection />
+         than part of them. With a report on screen this is the Agent & host
+         tab's panel; without one there are no tabs and it always shows. -->
+    <div
+      role={shownReport ? "tabpanel" : undefined}
+      id={panelId(DOMAIN_TABS, "agent-host")}
+      aria-labelledby={shownReport ? tabId(DOMAIN_TABS, "agent-host") : undefined}
+      hidden={!!shownReport && activeDomain !== "agent-host"}
+      class="flex flex-col min-w-0"
+      style="gap: var(--gp-page-gap)"
+    >
+      <TerminalIncidentsSection bind:incidentCount bind:incidentsUnread />
 
-    <HealthSection id="host-load">
-      <HostLoadSection />
-      <HostReliefSection />
-    </HealthSection>
+      <HealthSection id="host-load">
+        <HostLoadSection />
+        <HostReliefSection />
+      </HealthSection>
+    </div>
   </PageBody>
 </div>

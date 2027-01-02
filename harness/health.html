@@ -258,7 +258,7 @@
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
       const { createChecks, CheckFailed } = await import("./checks.ts");
-      const { HEALTH_SECTIONS } = await import("../src/lib/health/sections.ts");
+      const { HEALTH_DOMAINS, HEALTH_SECTIONS, healthSectionsInGroup } = await import("../src/lib/health/sections.ts");
       const { get } = await import("svelte/store");
       at.repo = () => get(repoStore.currentPath);
       const { diagnostics } = await import("../src/lib/diagnostics/diagnostics.ts");
@@ -296,6 +296,25 @@
       const button = name => [...root.querySelectorAll("button")]
         .find(node => (node.getAttribute("aria-label") || node.textContent.trim()).includes(name));
       const section = id => root.querySelector(`[data-health-section="${id}"]`);
+      // Inactive domain panels stay mounted and hidden, so geometry is only
+      // meaningful for what the selected tab shows.
+      const shown = node => !!node && node.getClientRects().length > 0;
+      const domainTab = id => root.querySelector(`[data-health-domain-tab="${id}"]`);
+      const selectDomain = async id => { domainTab(id)?.click(); await tick(); };
+      // How many distinct right edges the worst tab shows. Measured per tab: a
+      // tab short enough to need no scrollbar is legitimately wider than one
+      // that scrolls.
+      const rightEdges = async () => {
+        let worst = 0;
+        for (const domain of HEALTH_DOMAINS) {
+          await selectDomain(domain.id);
+          const rights = new Set(HEALTH_SECTIONS.map(s => section(s.id)).filter(shown)
+            .map(node => Math.round(node.getBoundingClientRect().right)));
+          worst = Math.max(worst, rights.size);
+        }
+        await selectDomain("security");
+        return worst;
+      };
       const scroller = () => root.querySelector("[data-page-body]");
       const header = () => root.querySelector(".gp-header");
       const agentBar = () => root.querySelector('[aria-label="Send a health task to a coding agent"]');
@@ -341,20 +360,47 @@
           });
           check("the verdict is above the fold", () =>
             section("summary").getBoundingClientRect().bottom < scroller().getBoundingClientRect().bottom);
-          check("findings come before inventory", () =>
-            section("vulnerabilities").getBoundingClientRect().top
-              < section("packages").getBoundingClientRect().top);
+          check("Security is selected by default, with four domain tabs", () =>
+            root.querySelectorAll('[role="tablist"][aria-label="Health domains"] [role="tab"]').length === 4
+              && domainTab("security").getAttribute("aria-selected") === "true"
+              && shown(section("vulnerabilities")) && !shown(section("packages")) && !shown(section("host-load")));
           check("the high-severity finding is reachable without a long scroll", () => {
             const box = scroller().getBoundingClientRect();
             return section("vulnerabilities").getBoundingClientRect().top - box.top < box.height;
           });
           check("every catalog section renders", () =>
             HEALTH_SECTIONS.filter(s => s.id !== "plan").every(s => !!section(s.id)));
-          check("sections render in catalog order", () => {
-            const tops = HEALTH_SECTIONS.filter(s => s.id !== "plan" && section(s.id))
-              .map(s => section(s.id).getBoundingClientRect().top);
-            return tops.every((top, i) => i === 0 || top >= tops[i - 1]);
-          });
+          {
+            const scans = () => ipcLog.filter(e => e.cmd === "cmd_scan_deps_health").length;
+            const before = scans();
+            const misplaced = [];
+            for (const domain of HEALTH_DOMAINS) {
+              await selectDomain(domain.id);
+              const nodes = healthSectionsInGroup(domain.id).map(s => section(s.id));
+              const tops = nodes.map(node => node.getBoundingClientRect().top);
+              if (!nodes.every(shown) || !tops.every((top, i) => i === 0 || top >= tops[i - 1])) misplaced.push(domain.id);
+            }
+            check("each tab shows its sections in catalog order", () => {
+              if (misplaced.length > 0) throw new Error(misplaced.join(", "));
+              return true;
+            });
+            check("switching tabs starts no new scan", () => scans() === before);
+          }
+          await selectDomain("security");
+          domainTab("security").focus();
+          domainTab("security").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+          await tick();
+          check("ArrowRight selects and focuses the next domain tab", () =>
+            domainTab("dependencies").getAttribute("aria-selected") === "true"
+              && document.activeElement === domainTab("dependencies"));
+          domainTab("dependencies").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+          await tick();
+          check("ArrowLeft goes back", () =>
+            domainTab("security").getAttribute("aria-selected") === "true"
+              && document.activeElement === domainTab("security"));
+          check("a tab with findings or a shortfall is not badged as clear", () =>
+            ["dependencies", "code-map"].every(id =>
+              root.querySelector(`[data-health-domain-badge="${id}"]`).getAttribute("data-tone") !== "ok"));
 
           // ---- The header stopped clipping its own summary -------------------
           check("the header does not clip its contents", () =>
@@ -390,12 +436,8 @@
           });
 
           // ---- One measure, no ragged edge ----------------------------------
-          check("every section shares one right edge", () => {
-            const rights = HEALTH_SECTIONS.map(s => section(s.id))
-              .filter(Boolean)
-              .map(node => Math.round(node.getBoundingClientRect().right));
-            return new Set(rights).size === 1;
-          });
+          const edges = await rightEdges();
+          check("every section shares one right edge", () => edges === 1);
           check("the page does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
 
@@ -434,12 +476,14 @@
             has(root, "Vulnerabilities facet"));
           check("a bounded section heading discloses the shortfall", () =>
             has(section("dead-code").querySelector("h3"), "showing"));
+          await selectDomain("code-map");
           check("the dead-code caveat renders above its table", () => {
             const caveat = [...section("dead-code").querySelectorAll("p")]
               .find(p => has(p, "floor"));
-            return !!caveat && caveat.getBoundingClientRect().top
+            return !!caveat && shown(caveat) && caveat.getBoundingClientRect().top
               < section("dead-code").querySelector("table").getBoundingClientRect().top;
           });
+          await selectDomain("security");
 
           // ---- Navigation ---------------------------------------------------
           check("facet chips are controls when their section is present", () => {
@@ -466,7 +510,10 @@
             check("a facet chip scrolls to its section", () => scroller().scrollTop > before);
             check("the jump moves keyboard focus to the section", () =>
               document.activeElement === section("outdated"));
+            check("a facet chip selects the tab that owns its section", () =>
+              domainTab("dependencies").getAttribute("aria-selected") === "true" && shown(section("outdated")));
           }
+          await selectDomain("security");
 
           // ---- Accessibility -------------------------------------------------
           check("every table has an accessible name", () => {
@@ -516,11 +563,8 @@
               && !!section("outdated").querySelector("table"));
           check("a large report still does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
-          check("a large report keeps one right edge", () => {
-            const rights = HEALTH_SECTIONS.map(s => section(s.id)).filter(Boolean)
-              .map(node => Math.round(node.getBoundingClientRect().right));
-            return new Set(rights).size === 1;
-          });
+          const largeEdges = await rightEdges();
+          check("a large report keeps one right edge", () => largeEdges === 1);
           check("a capped total is headlined, not the surviving rows", () =>
             has(section("vulnerabilities").querySelector("h3"), "showing"));
           // The heading states the scan's count; the list itself opens short.
@@ -585,7 +629,7 @@
             const previous = stage.style.width;
             stage.style.width = "480px";
             const broken = [];
-            for (const th of root.querySelectorAll("table th")) {
+            for (const th of [...root.querySelectorAll("table th")].filter(shown)) {
               const text = [...th.childNodes].find((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
               if (!text) continue;
               const range = document.createRange();
@@ -604,11 +648,8 @@
           check("markup in a field is text, not markup", () =>
             has(root, "<script>alert(1)<\/script>")
               && !root.querySelector("#app script"));
-          check("hostile content keeps one right edge", () => {
-            const rights = HEALTH_SECTIONS.map(s => section(s.id)).filter(Boolean)
-              .map(node => Math.round(node.getBoundingClientRect().right));
-            return new Set(rights).size === 1;
-          });
+          const hostileEdges = await rightEdges();
+          check("hostile content keeps one right edge", () => hostileEdges === 1);
           check("an incomplete walk is reported as incomplete", () =>
             has(section("dead-code"), "Dead-code analysis is incomplete"));
 

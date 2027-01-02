@@ -34,6 +34,13 @@ describe("HealthPanel rendering", () => {
     expect(body).toContain('data-health-section="host-load"');
   });
 
+  it("offers no domain tabs, and hides nothing, without a scan report", () => {
+    const { body } = render(HealthPanel);
+    expect(body).not.toContain('role="tablist"');
+    expect(body).not.toMatch(/id="health-domain-panel-agent-host"[^>]*\shidden/);
+    expect(body).toContain('id="health-domain-panel-agent-host"');
+  });
+
   it("gives a Dependabot result an unambiguous machine timestamp and a local label", () => {
     const freshness = dependabotFreshness(Date.UTC(2026, 8, 3, 12, 34, 56));
     expect(freshness.iso).toBe("2026-09-03T12:34:56.000Z");

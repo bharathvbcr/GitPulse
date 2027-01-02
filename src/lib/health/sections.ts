@@ -22,7 +22,30 @@
  * fails both, so the declared order cannot quietly stop being the real one.
  */
 
+/** The four domain tabs that group Health's diagnostic sections. */
+export type HealthDomainId = "security" | "dependencies" | "code-map" | "agent-host";
+
+export interface HealthDomainSpec {
+  id: HealthDomainId;
+  label: string;
+}
+
+export const DEFAULT_HEALTH_DOMAIN: HealthDomainId = "security";
+
+/** Domain tabs in rendered order. */
+export const HEALTH_DOMAINS: readonly HealthDomainSpec[] = Object.freeze([
+  { id: "security", label: "Security" },
+  { id: "dependencies", label: "Dependencies" },
+  { id: "code-map", label: "Code map" },
+  { id: "agent-host", label: "Agent & host" },
+]);
+
 export interface HealthSectionSpec {
+  /**
+   * Domain tab that owns this section. Absent for `summary` and `plan`, which
+   * stay above the tab strip.
+   */
+  group?: HealthDomainId;
   /** DOM id of the section, and the jump target of its summary chip. */
   id: string;
   /** Short form, for the jump chip where horizontal room is scarce. */
@@ -71,18 +94,21 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
   },
   {
     id: "vulnerabilities",
+    group: "security",
     label: "Vulnerabilities",
     heading: "Vulnerabilities",
     summary: "Known advisories against this repository's dependencies.",
   },
   {
     id: "dependabot",
+    group: "security",
     label: "Dependabot",
     heading: "GitHub Dependabot",
     summary: "Open Dependabot alerts fetched from GitHub.",
   },
   {
     id: "code-scanning",
+    group: "security",
     label: "Code scanning",
     heading: "GitHub Code Scanning",
     summary: "Open GitHub code scanning alerts.",
@@ -92,6 +118,7 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     // this repository like the advisories around it, and as a page it had no
     // way to hand its findings to a coding agent; here it shares Health's.
     id: "secrets",
+    group: "security",
     label: "Secrets",
     heading: "Working-tree secrets",
     summary:
@@ -99,42 +126,49 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
   },
   {
     id: "issues",
+    group: "dependencies",
     label: "Issues",
     heading: "Issues",
     summary: "Repository configuration findings from the local scan.",
   },
   {
     id: "outdated",
+    group: "dependencies",
     label: "Outdated",
     heading: "Outdated npm packages",
     summary: "npm packages behind their latest published release.",
   },
   {
     id: "packages",
+    group: "dependencies",
     label: "Packages",
     heading: "Packages",
     summary: "Package manifests and the other ecosystems detected here.",
   },
   {
     id: "code-graph",
+    group: "code-map",
     label: "Code map",
     heading: "Code map",
     summary: "Whether this repository has an indexed code map, and its size.",
   },
   {
     id: "dead-code",
+    group: "code-map",
     label: "Dead code",
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
   },
   {
     id: "terminal-incidents",
+    group: "agent-host",
     label: "Terminal incidents",
     heading: "Terminal incidents",
     summary: "Terminal sessions that were killed together from outside Waylode, and who sent the signal.",
   },
   {
     id: "host-load",
+    group: "agent-host",
     label: "Host load",
     heading: "Host load",
     summary:
@@ -145,6 +179,16 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
 export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
   HEALTH_SECTIONS.map((section) => section.id),
 );
+
+/** Owning domain tab for a section id, or null for pinned or unknown sections. */
+export function healthSectionGroup(id: string): HealthDomainId | null {
+  return HEALTH_SECTIONS.find((section) => section.id === id)?.group ?? null;
+}
+
+/** Cataloged sections of one domain tab, in rendered order. */
+export function healthSectionsInGroup(group: HealthDomainId): readonly HealthSectionSpec[] {
+  return HEALTH_SECTIONS.filter((section) => section.group === group);
+}
 
 /** DOM id of a section's region, used by both the section and its jump chip. */
 export function healthSectionDomId(id: string): string {
