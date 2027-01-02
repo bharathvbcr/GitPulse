@@ -1316,7 +1316,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(prWf).toContain("platforms: linux/amd64,linux/arm64");
     expect(prWf).toContain("push: false");
     expect(prWf).toContain("cache-from: type=gha");
-    expect(prWf).toContain("cache-to: type=gha,mode=max");
+    expect(prWf).not.toContain("cache-to:");
     // A pull request runs the same Git floor and containment smoke checks a release does.
     const smoke = (yaml: string, end: string) =>
       yaml.slice(yaml.indexOf("      - name: Build headless runtime base for Git smoke check"), yaml.indexOf(`      - name: ${end}`));

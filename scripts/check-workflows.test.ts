@@ -1635,7 +1635,7 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     expect(headlessPrWf).not.toMatch(/:\s*write\b/);
     expect(headlessPrWf).toContain("push: false");
     expect(headlessPrWf).toContain("cache-from: type=gha");
-    expect(headlessPrWf).toContain("cache-to: type=gha,mode=max");
+    expect(headlessPrWf).not.toContain("cache-to:");
 
     expect(workflowPolicyFindings(dir)).toEqual([]);
     expect(workflowsMissingPermissions(dir)).toEqual([]);
