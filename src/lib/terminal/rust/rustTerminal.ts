@@ -76,7 +76,7 @@ export function themeWords(theme: ITheme): ThemeWords {
   ANSI.forEach((name, i) => { words[i] = colourWord(theme[name], ANSI_DEFAULTS[i]); });
   const rest: [string | undefined, string][] = [
     [theme.foreground, "#ffffff"], [theme.background, "#000000"], [theme.cursor, "#ffffff"], [theme.cursorAccent, "#000000"],
-    [theme.selectionBackground, "#ffffff4d"], ["#b7953866", "#b7953866"], ["#809effaa", "#809effaa"],
+    [theme.selectionBackground, "#ffffff4d"], ["#b7953866", "#b7953866"], ["#38bdf8aa", "#38bdf8aa"],
   ];
   rest.forEach(([css, fallback], i) => { words[ANSI.length + i] = colourWord(css, fallback); });
   return words;
