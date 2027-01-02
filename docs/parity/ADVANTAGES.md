@@ -60,6 +60,7 @@ macOS only: Linux advises and Windows has no sensor.
 | + A call path limited to strong links is a whole path or none, never part of a weaker one | `src-tauri/src/mcp/devmap_parity.rs` `a_trace_at_a_rung_never_returns_part_of_a_weaker_path` |
 | + The pull request preflight names the changed files its counts leave out | `src-tauri/src/github/pr_preflight.rs` `a_blast_names_the_changed_files_the_code_map_does_not_know` |
 | A map that does not match the code never narrows the tests that run | `src-tauri/src/engine/land_queue.rs` `a_map_that_does_not_describe_the_base_selects_nothing` |
+| + A stale map gives no impact answer and the land queue keeps its order | `src-tauri/src/engine/land_queue.rs` `a_stale_map_gives_no_impact_and_keeps_queue_order` |
 | An answer never comes from another worktree's map | `src-tauri/src/codeintel/mod.rs` `a_reader_refuses_a_store_bound_to_another_worktree` |
 
 ### Local-first
@@ -93,12 +94,6 @@ Found on 2026-12-25 by reading the code; none was reproduced in the running app.
 - **Owner:** parallel agents. Not handed over.
 - **Evidence:** when the hook's input is over 4 MiB, is not JSON or never ends, `src-tauri/src/bin/waylode-hook.rs` logs it and prints nothing, so the person is not told that no check ran. Two tests pin the silence, to stop the hook guessing a decision; a notice is not a decision.
 - **Done when:** such an edit still goes through, with a notice that the check did not run.
-
-### V7. The land queue reads a stale map as "no impact"
-
-- **Owner:** parallel agents. Not handed over.
-- **Evidence:** `query_branch_impact_devmap` in `src-tauri/src/engine/land_queue.rs` checks that there is an answer, not that the map was fresh. The harm is small: it can only reorder branches that share a changed file.
-- **Done when:** a stale map gives no impact answer and the queue keeps its order.
 
 ## Holds today, but nothing would catch losing it
 

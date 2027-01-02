@@ -8456,9 +8456,10 @@ fn deliver_batch_outcomes(
     }
 }
 
-/// Queries DevMap (`crate::codeintel::affected_tests`) for a single branch's
-/// change-impact footprint. Returns `None` when DevMap data is unavailable so
-/// batch ordering falls back cleanly to FIFO.
+/// Queries DevMap (`crate::codeintel::affected_tests_on_base`) for a single
+/// branch's change-impact footprint against `tip`. Returns `None` when DevMap
+/// data is unavailable, stale, or fail-closed so batch ordering falls back
+/// cleanly to FIFO.
 fn query_branch_impact_devmap(repo: &Path, tip: &str, source_oid: &str) -> Option<BranchImpact> {
     if !is_full_oid(source_oid) {
         return None;
@@ -8480,13 +8481,17 @@ fn query_branch_impact_devmap(repo: &Path, tip: &str, source_oid: &str) -> Optio
         return None;
     }
     let repo_str = repo.to_string_lossy();
-    let affected = crate::codeintel::affected_tests(
+    let affected = crate::codeintel::affected_tests_on_base(
         &repo_str,
         &seeds,
-        None,
         crate::codeintel::WalkBounds::default(),
+        tip,
     );
-    if !affected.available {
+    if !affected.available
+        || affected.fail_closed
+        || !affected.blast_radius.layers.available
+        || !affected.tests.available
+    {
         return None;
     }
     let changed_files: HashSet<String> = seeds.into_iter().collect();
@@ -16314,6 +16319,148 @@ qa = "require_full_suite"
                 picked(repo, &base, &candidate).as_deref(),
                 Ok(&["tests/callee_test.rs".to_string()][..]),
                 "{what}"
+            );
+        }
+    }
+
+    /// A stale or out-of-date code map must yield no impact answer so
+    /// `order_batch_by_devmap` preserves exact FIFO order instead of reordering
+    /// branches that share a changed file.
+    #[test]
+    fn a_stale_map_gives_no_impact_and_keeps_queue_order() {
+        fn db(repo: &Path) -> PathBuf {
+            crate::codeintel::devmap_db_path(&repo.canonicalize().unwrap().to_string_lossy())
+        }
+        fn make_entry(id: u64, repo: &Path, branch: &str, oid: String) -> Arc<QueueEntry> {
+            Arc::new(QueueEntry {
+                id,
+                req: app_request(repo, branch, "main", oid),
+                enqueued: Instant::now(),
+                state: Mutex::new(EntryState::Queued),
+                outcome: Mutex::new(None),
+                plan_meta: Mutex::new(LandPlanMeta::default()),
+                secret_refusal: OnceLock::new(),
+                done_cv: Condvar::new(),
+            })
+        }
+        fn batch_branches(batch: &[Arc<QueueEntry>]) -> Vec<&str> {
+            batch
+                .iter()
+                .map(|entry| entry.req.branch.as_str())
+                .collect()
+        }
+
+        // Control: a fresh map matching `main` returns `Some` impact and
+        // reorders the independent branch ahead of the two branches sharing
+        // `src/callee.rs`.
+        {
+            let dir = seed_indexed_repo_with_two_tests();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let coupled_a = commit_on(repo, &base, "src/callee.rs", CALLEE_CHANGED);
+            let coupled_b = commit_on(
+                repo,
+                &base,
+                "src/callee.rs",
+                "pub fn probe_callee() -> i32 { 99 }\n",
+            );
+            let indep = commit_on(
+                repo,
+                &base,
+                "src/caller.rs",
+                "pub fn probe_caller() -> i32 { 7 }\n",
+            );
+            assert!(
+                query_branch_impact_devmap(repo, &base, &coupled_a).is_some(),
+                "fresh map must report branch impact"
+            );
+            let registry = LandQueueRegistry::new(LandQueueConfig::default());
+            let key = LaneKey {
+                repo_common_dir: repo.to_path_buf(),
+                target_branch: "main".to_string(),
+            };
+            let mut batch = vec![
+                make_entry(1, repo, "coupled-a", coupled_a),
+                make_entry(2, repo, "coupled-b", coupled_b),
+                make_entry(3, repo, "indep", indep),
+            ];
+            registry.order_batch_by_devmap(&key, &mut batch);
+            assert_eq!(
+                batch_branches(&batch),
+                vec!["indep", "coupled-a", "coupled-b"],
+                "fresh map should put independent branch ahead of coupled branches"
+            );
+        }
+
+        // Case 1: pending paths make the local DevMap store stale.
+        // Case 2: `refs/heads/main` moved to a new commit without re-indexing.
+        let stale_cases: [(&str, fn(&Path, &str) -> String); 2] = [
+            ("pending paths queued for reindex", |repo, base| {
+                devmap_store::Store::open(db(repo))
+                    .unwrap()
+                    .enqueue_pending_paths(&["src/caller.rs".to_string()])
+                    .unwrap();
+                base.to_string()
+            }),
+            ("base commit moved past indexed checkout", |repo, base| {
+                let moved = commit_on(
+                    repo,
+                    base,
+                    "src/caller.rs",
+                    "pub fn probe_caller() -> i32 { 11 }\n",
+                );
+                git(repo, &["update-ref", "refs/heads/main", &moved]);
+                moved
+            }),
+        ];
+
+        for (label, stale_map) in stale_cases {
+            let dir = seed_indexed_repo_with_two_tests();
+            let repo = dir.path();
+            let initial_base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let tip = stale_map(repo, &initial_base);
+            let coupled_a = commit_on(repo, &tip, "src/callee.rs", CALLEE_CHANGED);
+            let coupled_b = commit_on(
+                repo,
+                &tip,
+                "src/callee.rs",
+                "pub fn probe_callee() -> i32 { 99 }\n",
+            );
+            let indep = commit_on(
+                repo,
+                &tip,
+                "src/caller.rs",
+                "pub fn probe_caller() -> i32 { 7 }\n",
+            );
+
+            assert!(
+                query_branch_impact_devmap(repo, &tip, &coupled_a).is_none(),
+                "{label}: stale map must return None from query_branch_impact_devmap"
+            );
+            assert!(
+                query_branch_impact_devmap(repo, &tip, &coupled_b).is_none(),
+                "{label}: stale map must return None from query_branch_impact_devmap"
+            );
+            assert!(
+                query_branch_impact_devmap(repo, &tip, &indep).is_none(),
+                "{label}: stale map must return None from query_branch_impact_devmap"
+            );
+
+            let registry = LandQueueRegistry::new(LandQueueConfig::default());
+            let key = LaneKey {
+                repo_common_dir: repo.to_path_buf(),
+                target_branch: "main".to_string(),
+            };
+            let mut batch = vec![
+                make_entry(1, repo, "coupled-a", coupled_a),
+                make_entry(2, repo, "coupled-b", coupled_b),
+                make_entry(3, repo, "indep", indep),
+            ];
+            registry.order_batch_by_devmap(&key, &mut batch);
+            assert_eq!(
+                batch_branches(&batch),
+                vec!["coupled-a", "coupled-b", "indep"],
+                "{label}: stale map must preserve exact FIFO queue order"
             );
         }
     }
