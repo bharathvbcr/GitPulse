@@ -11037,6 +11037,7 @@ done
         use crate::sysload::{inject_governor, GovernorInput, Level, Site};
         use crate::test_support::{git_in, trust_repo};
         use crate::workbench::terminal_command::COLLISION_HOOKS_PATH_ENV;
+        use std::os::unix::fs::PermissionsExt as _;
 
         let serial = crate::test_support::env::env_serial();
         let tmp = tempfile::tempdir().unwrap();
@@ -11072,11 +11073,11 @@ done
 
         // Another worktree claims `shared.rs`.
         claims::declare(
-            &sibling_canon,
+            &root.join(".git"),
             "session-other",
+            sibling_canon.to_str().unwrap(),
             &["shared.rs".to_owned()],
-            "editing shared.rs",
-            None,
+            claims::now_ms(),
         )
         .unwrap();
 

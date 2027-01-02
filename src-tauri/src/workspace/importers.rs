@@ -5485,6 +5485,7 @@ mod tests {
             command: "waylode-mcp".to_owned(),
             args: vec!["--stdio".to_owned()],
             source: "cursor".to_owned(),
+            enabled: false,
         }];
 
         let (imported, skipped, failed) = apply_mcp_imports_in_memory(
@@ -5498,6 +5499,7 @@ mod tests {
                     args: vec![],
                     source: "codex".to_owned(),
                     on_conflict: McpConflictPolicy::Skip,
+                    enabled: false,
                 },
                 // Duplicate explicitly renamed succeeds
                 McpImportItem {
@@ -5507,6 +5509,7 @@ mod tests {
                     args: vec!["--read-only".to_owned()],
                     source: "codex".to_owned(),
                     on_conflict: McpConflictPolicy::Rename,
+                    enabled: false,
                 },
                 // Unreviewed raw credential string MUST be refused
                 McpImportItem {
@@ -5519,6 +5522,7 @@ mod tests {
                     ],
                     source: "codex".to_owned(),
                     on_conflict: McpConflictPolicy::Skip,
+                    enabled: false,
                 },
                 // Redacted entry succeeds
                 McpImportItem {
@@ -5528,6 +5532,7 @@ mod tests {
                     args: vec!["--stdio".to_owned()],
                     source: "fork".to_owned(),
                     on_conflict: McpConflictPolicy::Skip,
+                    enabled: false,
                 },
             ],
         );
@@ -5816,6 +5821,7 @@ mod tests {
             args: vec![],
             source: source.to_owned(),
             on_conflict: McpConflictPolicy::Skip,
+            enabled: false,
         };
         let long = "s".repeat(MAX_MCP_NAME_BYTES + 1);
         for bad in [
@@ -5895,6 +5901,7 @@ mod tests {
             args,
             source: "codex".to_owned(),
             on_conflict: McpConflictPolicy::Skip,
+            enabled: false,
         };
         for args in cases {
             let mut store = Vec::new();
