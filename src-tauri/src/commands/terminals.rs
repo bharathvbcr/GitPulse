@@ -14,7 +14,7 @@ use crate::ipc_error::CommandError;
 // harness::guard_command. See `terminal/mod.rs` for the full story.
 // ---------------------------------------------------------------------------
 
-/// The collision hook and the arguments a terminal a person opens is started
+/// The collision hook, the command gate's hook and the arguments a terminal a person opens is started
 /// with.
 #[allow(clippy::too_many_arguments)]
 fn prepare_human_terminal_launch(
@@ -30,6 +30,7 @@ fn prepare_human_terminal_launch(
     args: Option<Vec<String>>,
     is_custom: bool,
 ) -> (
+    crate::workbench::claude_hook::HookInjection,
     crate::workbench::claude_hook::HookInjection,
     Result<Option<Vec<String>>, String>,
 ) {
@@ -74,7 +75,7 @@ fn prepare_human_terminal_launch(
             args,
         )
     };
-    (collision_hook, built)
+    (collision_hook, hook, built)
 }
 
 /// Spawns an interactive shell in the open repository inside a real PTY.
@@ -192,7 +193,7 @@ pub async fn cmd_terminal_spawn(
             }
         };
         let is_fork = resume.as_ref().is_some_and(|r| r.fork);
-        let (collision_hook, built) = prepare_human_terminal_launch(
+        let (collision_hook, hook, built) = prepare_human_terminal_launch(
             program.as_deref(),
             gated_as.as_deref(),
             permission_mode.as_deref(),
@@ -1435,7 +1436,7 @@ mod preflight_tests {
             .remove("GITPULSE_HOOK_PATH")
             .set("WAYLODE_HOOK_PATH", &hook);
 
-        let (_collision_hook, built) = super::prepare_human_terminal_launch(
+        let (_collision_hook, _hook, built) = super::prepare_human_terminal_launch(
             Some("claude"),
             Some("claude"),
             None,
