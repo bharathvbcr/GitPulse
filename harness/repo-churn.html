@@ -392,6 +392,24 @@
         await settle(5);
         await quietUnderChurn("CommitDetails", CommitDetails, ["cmd_provenance_freshness"]);
 
+        // ---- CommitDetails: sized with single clicks, no drag.
+        {
+          const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
+          const { get } = await import("svelte/store");
+          await show(CommitDetails);
+          await until(() => app.querySelector('[data-testid="commit-details-resize"]'));
+          const before = get(interfaceStore).commitPaneHeight;
+          const row = (text) => [...document.querySelectorAll('[data-testid="commit-details-resize-menu"] [role="menuitem"]')]
+            .find((el) => el.textContent.includes(text));
+          app.querySelector('[data-testid="commit-details-resize"]')?.click();
+          await until(() => row("Smaller"));
+          row("Smaller")?.click();
+          await settle(3);
+          check(`CommitDetails: the resize menu makes the pane one step smaller (${before} -> ${get(interfaceStore).commitPaneHeight})`,
+            () => get(interfaceStore).commitPaneHeight < before);
+          interfaceStore.setCommitPaneHeight(before);
+        }
+
         // ---- CommitDetails: a read that fails says what failed, then why.
         // A second commit whose details and diff reads are refused; the first
         // keeps answering, so the failure belongs to the commit it hit.

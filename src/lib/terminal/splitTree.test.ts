@@ -12,6 +12,7 @@ import {
   leafPaneIds,
   MAX_SPLIT_PANES,
   movePaneToSplit,
+  paneShare,
   removePane,
   removePaneAndReequalize,
   replacePane,
@@ -31,6 +32,22 @@ import {
   upsertSplitGroup,
   type SplitNode,
 } from "./splitTree";
+
+describe("paneShare", () => {
+  it("reports each pane's share of the split that holds it, on either side", () => {
+    const pair = splitPane(null, "a", "b", "row", "after", 0.3)!;
+    const nested = splitPane(pair, "b", "c", "col", "after", 0.6)!;
+    expect(paneShare(null, "a")).toBeNull();
+    expect(paneShare(nested, "missing")).toBeNull();
+    expect(paneShare(nested, "a")).toMatchObject({ direction: "row", side: "a" });
+    expect(paneShare(nested, "a")!.share).toBeCloseTo(0.3);
+    expect(paneShare(nested, "c")).toMatchObject({ direction: "col", side: "b" });
+    expect(paneShare(nested, "c")!.share).toBeCloseTo(0.4);
+    const held = paneShare(nested, "c")!;
+    const grown = resizeBranch(nested, held.branchId, 1 - 0.5);
+    expect(paneShare(grown, "c")!.share).toBeCloseTo(0.5);
+  });
+});
 
 describe("minimumSplitHeight", () => {
   const min = MIN_PANE_HEIGHT_PX;

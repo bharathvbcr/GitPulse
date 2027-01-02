@@ -248,6 +248,17 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  sidebarNavStore.setView("graph");layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await until(()=>list(),"graph after the tab widths");await wait(120);
  check("and the graph still fits the column",()=>panel().scrollWidth<=panel().clientWidth+1&&row(0)?.getBoundingClientRect().right<=aside().getBoundingClientRect().right+1);
 
+ // --- resizing without a drag -----------------------------------------------------
+ {
+  const narrow=aside().getBoundingClientRect().width;
+  preview.querySelector('[data-testid="sidebar-resize"]').click();
+  const larger=()=>[...document.querySelectorAll('[data-testid="sidebar-resize-menu"] [role="menuitem"]')].find(el=>el.textContent.includes("Larger"));
+  await until(()=>larger(),"sidebar resize menu");
+  larger().click();await wait(150);
+  check("the sidebar's resize menu widens it by one step with single clicks",()=>Math.abs(aside().getBoundingClientRect().width-narrow-16)<1);
+  layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await wait(120);
+ }
+
  // --- Git tab ARIA semantics and screen reader announcements ----------------------
  layoutStore.setWidth(SIDEBAR_DEFAULT_WIDTH);
  sidebarNavStore.setView("git");

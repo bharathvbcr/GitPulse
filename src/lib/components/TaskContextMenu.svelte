@@ -4,7 +4,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import Archive from "@lucide/svelte/icons/archive";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
   import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
   import Bot from "@lucide/svelte/icons/bot";
   import Calendar from "@lucide/svelte/icons/calendar";
   import Check from "@lucide/svelte/icons/check";
@@ -251,6 +253,8 @@
   {:else if name === "owner"}<User size={13} />
   {:else if name === "label"}<Tag size={13} />
   {:else if name === "move"}<span class="w-[13px] text-center" aria-hidden="true">→</span>
+  {:else if name === "moveUp"}<ArrowUp size={13} />
+  {:else if name === "moveDown"}<ArrowDown size={13} />
   {:else if name === "priority"}<span class="w-[13px] text-center" aria-hidden="true">!</span>
   {:else if name === "select"}<SquareCheck size={13} />
   {:else if name === "add"}<Plus size={13} />
