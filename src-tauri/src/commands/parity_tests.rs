@@ -1076,14 +1076,16 @@ fn a_new_pull_request_is_judged_by_its_own_branch_before_any_push() {
             labels: Vec::new(),
             assignees: Vec::new(),
         };
-        let check = |head: &str| {
+        let check_with = |action, base_remote: Option<&str>| {
             fx.observe(cmd_github_pr_create_check(
                 fx.repo.clone(),
-                create(head),
+                action,
                 "acme/app".into(),
-                false,
+                base_remote.map(Into::into),
+                None,
             ))
         };
+        let check = |head: &str| check_with(create(head), None);
 
         // `main` is checked out, which is the base of all of them.
         let (refused, seen) = check("feat/conflict");
@@ -1099,6 +1101,26 @@ fn a_new_pull_request_is_judged_by_its_own_branch_before_any_push() {
         assert_eq!(seen.judged[0][at + 1], "feat/clean");
         seen.assert_nothing_mutated("a check");
         assert!(!log.exists(), "gh ran for a check");
+
+        // A base that is pushed to another repository, of a new pull request and
+        // of one that is moved onto it.
+        let fork = "https://github.com/me/app.git";
+        git(fx.path(), &["remote", "add", "fork", fork]);
+        let retarget = || crate::github::PrAction::Edit {
+            number: 7,
+            title: None,
+            body: None,
+            expected_body: None,
+            base: Some("main".into()),
+        };
+        for action in [create("feat/clean"), retarget()] {
+            let (refused, seen) = check_with(action, Some("fork"));
+            let refused = refused.unwrap_err().message;
+            assert!(refused.contains("pushes to me/app"), "{refused}");
+            assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+        }
+        let (checked, _) = check_with(retarget(), Some("origin"));
+        assert!(checked.is_ok(), "{checked:?}");
 
         let (sent, seen) = fx.observe(cmd_github_pr_action(
             fx.repo.clone(),

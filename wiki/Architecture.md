@@ -55,7 +55,7 @@ flowchart TB
     Backend --> LocalBox
 ```
 
-The 658-handler count is the registered `tauri::generate_handler!` list in `src-tauri/src/lib.rs`, enforced by `bun run check:ipc`.
+The count of 658 handlers is the registered `tauri::generate_handler!` list in `src-tauri/src/lib.rs`, enforced by `bun run check:ipc`.
 
 ## Layout
 

@@ -187,7 +187,9 @@ export const COMMAND_DEADLINES_MS: Readonly<Record<string, number>> = {
   cmd_github_review_requests: 45_000,
   cmd_github_cross_repo_inbox: 45_000,
   cmd_github_pr_create_check: 60_000,
-  cmd_github_generate_pr_draft: 60_000,
+  // Longer than the host allows a model (180 s) and the reads around it, so the
+  // host answers first: with the draft, or with the one made from the commits.
+  cmd_github_generate_pr_draft: 240_000,
   cmd_github_runs: 30_000,
   cmd_github_workflows: 30_000,
   cmd_devmap_status: 30_000,

@@ -23,7 +23,9 @@ pub(super) type SignIn = Box<dyn Fn() -> Result<Option<Token>, String> + Send + 
 pub(super) struct SshLaunch {
     env: SshEnv,
     host: String,
-    /// Marks every agent of this thread on the host ([`ssh::RemoteAgent`]).
+    /// Marks every agent this start of the thread runs on the host
+    /// ([`ssh::RemoteAgent`]). New for each start, so that a late end of an
+    /// earlier one leaves the agent that took over alone.
     owner: String,
     sign_in: SignIn,
     /// Whether an agent of this thread was handed the sign-in.
@@ -70,15 +72,22 @@ impl SshLaunch {
         &self.env.ssh
     }
 
-    /// The arguments ssh takes to start `program` in `dir`.
+    /// The arguments ssh takes to start `program` in `dir`, filed on the host
+    /// under `conversation` ([`ssh::RemoteAgent`]).
     pub(super) fn args(
         &self,
         dir: &str,
         program: &str,
         args: &[String],
         conversation: &str,
+        continues: Option<&str>,
     ) -> Result<Vec<String>, String> {
-        self.agent_args(dir, program, args, conversation, None, false)
+        let agent = ssh::RemoteAgent {
+            conversation,
+            continues,
+            owner: &self.owner,
+        };
+        self.agent_args(dir, program, args, &agent, None, false)
     }
 
     fn agent_args(
@@ -86,15 +95,11 @@ impl SshLaunch {
         dir: &str,
         program: &str,
         args: &[String],
-        conversation: &str,
+        agent: &ssh::RemoteAgent<'_>,
         signin_pipe: Option<&str>,
         again: bool,
     ) -> Result<Vec<String>, String> {
-        let agent = ssh::RemoteAgent {
-            conversation,
-            owner: &self.owner,
-        };
-        let remote = ssh::remote_agent_command(dir, program, args, &agent, signin_pipe, again);
+        let remote = ssh::remote_agent_command(dir, program, args, agent, signin_pipe, again);
         ssh::agent_ssh_args(&self.env, &self.host, &remote)
     }
 
@@ -124,7 +129,12 @@ impl SshLaunch {
                 None => None,
             };
         let pipe = handover.as_ref().map(|handover| handover.pipe.as_str());
-        let args = self.agent_args(dir, "claude", args, conversation, pipe, again)?;
+        let agent = ssh::RemoteAgent {
+            conversation,
+            continues: None,
+            owner: &self.owner,
+        };
+        let args = self.agent_args(dir, "claude", args, &agent, pipe, again)?;
         let mut command =
             super::ssh_command(&self.env.ssh.to_string_lossy(), std::env::var_os("PATH"));
         command.args(args);

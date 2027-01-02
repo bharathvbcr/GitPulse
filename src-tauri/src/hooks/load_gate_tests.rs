@@ -1656,6 +1656,13 @@ fn a_heavy_command_with_every_slot_held_is_told_it_will_queue() {
         );
         assert_eq!(decision_of(&out), None, "a queue is never a refusal");
     }
+    // A run that takes no slot does not queue, so it is not told that it will.
+    let g = with_lease(
+        gathered(verdict(Tier::Clear, None, true), dir.path()),
+        facts.clone(),
+    );
+    assert!(judged("go test -fuzz=FuzzParse -timeout 0", &g).is_silent());
+    assert!(judged("cargo fuzz run parse", &g).is_silent());
     // A refusal stays a refusal and does not grow a queue line it cannot use.
     let refused = judged("cargo build", &with_lease(severe(dir.path()), facts));
     assert_eq!(decision_of(&refused), Some(PermissionDecision::Deny));

@@ -149,7 +149,8 @@ describe("a create that publishes its branch first", () => {
       repoPath: "/repo",
       action: create,
       repository: "o/r",
-      baseIsPushed: false,
+      baseRemote: undefined,
+      baseInStack: false,
     });
 
     order.length = 0;

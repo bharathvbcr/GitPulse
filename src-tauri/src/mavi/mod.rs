@@ -1077,14 +1077,20 @@ fn acp_profile(
     crate::tool_config::custom_launcher_for(id, crate::tool_config::CustomLauncherMode::Acp)
 }
 
-/// What a Codex or custom agent is filed under on its host: the conversation it
-/// continues, or a name of Waylode's own.
-fn remote_conversation(resumed: Option<String>) -> Result<String, String> {
-    match resumed {
-        Some(id) if ssh::is_uuid(&id) => Ok(id),
-        Some(_) => Err("That is not a conversation id.".into()),
-        None => ssh::new_uuid(),
+/// What a Codex or custom agent is filed under on its host: its thread. The next
+/// start of the thread then finds an agent that a lost connection left there; the
+/// conversation would not do, since the first start knows none and a custom agent
+/// has a new one every time. Without a UUID for a thread key (an older page's),
+/// the conversation it continues, or a name of Waylode's own.
+fn remote_conversation(thread_key: Option<&str>, resumed: Option<&str>) -> Result<String, String> {
+    if resumed.is_some_and(|id| !ssh::is_uuid(id)) {
+        return Err("That is not a conversation id.".into());
     }
+    thread_key
+        .map(canonical_thread_key)
+        .filter(|key| ssh::is_uuid(key))
+        .or_else(|| resumed.map(str::to_owned))
+        .map_or_else(ssh::new_uuid, Ok)
 }
 
 fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
@@ -1507,14 +1513,21 @@ fn start_inner(
             };
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_over_ssh(&mode, request.acknowledged)?;
-            let conversation = remote_conversation(resume_id.clone())?;
+            let conversation =
+                remote_conversation(request.thread_key.as_deref(), resume_id.as_deref())?;
             let agent = ssh::AgentProgram::of(MaviBackend::Codex, None)?;
             let cwd = remote.resolve_dir(dir, &agent)?;
             let args = ["app-server".to_owned()];
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(&cwd);
             cfg.program = remote.program().to_path_buf();
-            cfg.args = remote.args(&cwd, &agent.program, &args, &conversation)?;
+            cfg.args = remote.args(
+                &cwd,
+                &agent.program,
+                &args,
+                &conversation,
+                resume_id.as_deref(),
+            )?;
             cfg.confine_ssh_env = true;
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
@@ -1607,7 +1620,8 @@ fn start_inner(
                 &cwd,
                 &agent.program,
                 &profile.args,
-                &remote_conversation(None)?,
+                &remote_conversation(request.thread_key.as_deref(), None)?,
+                None,
             )?;
             cfg.confine_ssh_env = true;
             if !profile.env.is_empty() {

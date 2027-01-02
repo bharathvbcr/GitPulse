@@ -423,8 +423,16 @@
 
   const selectedFrom = $derived(selectedThread ? threadIdentity(selectedThread, peers) : null);
 
+  /** The newest structured ask of an agent that still waits, where the backend says which do. */
+  const waitingAskRow = $derived(
+    selectedThread?.messages.findLast(
+      (row) => selectedThread.open_asks?.includes(row.seq) && !isPersonName(row.from_agent) && parseStructuredAsk(row.body)
+    ) ?? null
+  );
+
+  /** The ask that the thread shows: the one that waits, or else the last one there. */
   const currentAskRow = $derived.by(() => {
-    if (!selectedThread) return null;
+    if (!selectedThread || waitingAskRow) return waitingAskRow;
     for (let i = selectedThread.messages.length - 1; i >= 0; i -= 1) {
       const row = selectedThread.messages[i];
       if (row.kind === "ask" && parseStructuredAsk(row.body)) return row;
@@ -434,10 +442,20 @@
 
   const currentAsk = $derived(currentAskRow?.body ? parseStructuredAsk(currentAskRow.body) : null);
 
-  /** A person's own ask is for an agent to answer, so it has no answer form. */
+  /** Only for an ask that still waits. A person's own is for an agent to answer, so it has no form. */
   const showsAnswerForm = $derived(
-    selectedThread?.status === "open" && currentAsk !== null && !isPersonName(currentAskRow?.from_agent)
+    selectedThread?.status === "open" &&
+      currentAsk !== null &&
+      (selectedThread.open_asks ? waitingAskRow !== null : !isPersonName(currentAskRow?.from_agent))
   );
+
+  // What was picked for one ask is no answer to the next one on the thread.
+  const answeredAskSeq = $derived(showsAnswerForm ? currentAskRow?.seq : undefined);
+  $effect(() => {
+    void answeredAskSeq;
+    selectedDecision = null;
+    completedSteps = {};
+  });
 
   const currentDoSteps = $derived.by(() => {
     if (!currentAsk || currentAsk.ask_type !== "do") return null;

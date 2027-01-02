@@ -1829,6 +1829,38 @@ fn a_deleted_commit_that_git_did_not_name_is_said_and_not_passed_over() {
 }
 
 #[test]
+fn the_command_that_brings_a_branch_back_is_quoted_for_a_shell() {
+    let (_dir, root) = repository();
+    let base = out(&root, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join("later.txt"), "later\n").unwrap();
+    commit_all(&root, "made just before");
+    let later = out(&root, &["rev-parse", "HEAD"]);
+    let lane = LaneToSave {
+        race_id: "race",
+        candidate_id: "lane",
+        branch: "x;y",
+        worktree_path: "",
+        base_oid: &base,
+        unsaved: &[],
+    };
+    let mut unsaved = None;
+    let error = save_deleted_tip(
+        &root,
+        &lane,
+        &base,
+        Some(later.clone()),
+        &mut unsaved,
+        &mut |_| Err("refused".into()),
+    )
+    .unwrap_err();
+    assert!(
+        error.ends_with(&format!("run: git branch 'x;y' {later}")),
+        "{error}"
+    );
+    assert_eq!(unsaved, Some(later));
+}
+
+#[test]
 fn a_commit_that_only_a_ref_of_the_worktree_holds_is_saved() {
     let (_dir, root) = repository();
     let coordinator = BestOfNCoordinator::new();

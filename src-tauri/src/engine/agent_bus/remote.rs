@@ -1052,7 +1052,8 @@ fn credential_shaped(id: &str) -> bool {
 }
 
 /// The ways a text may write `path`. Git and a URL write a Windows path as `D:/x`, a program or a
-/// person as `D:\x`, and the canonical form is `\\?\D:\x`.
+/// person as `D:\x`, Git Bash as `/d/x`, and the canonical form is `\\?\D:\x`. In JSON text, which
+/// the body of a structured ask is, each backslash is doubled.
 fn spellings(path: &str) -> Vec<String> {
     let plain = match path.strip_prefix(r"\\?\") {
         Some(share) if share.starts_with(r"UNC\") => format!(r"\\{}", &share[4..]),
@@ -1068,13 +1069,15 @@ fn spellings(path: &str) -> Vec<String> {
         }
         all.push(plain.replace('/', "\\"));
         all.push(plain);
-        // As JSON text spells it: the body of a structured ask is JSON.
-        let json: Vec<String> = all
-            .iter()
-            .filter(|form| form.contains('\\'))
-            .map(|form| form.replace('\\', "\\\\"))
-            .collect();
-        all.extend(json);
+        for at in 0..all.len() {
+            let form = &all[at];
+            if form.contains('\\') {
+                all.push(form.replace('\\', r"\\"));
+            } else if let Some((drive, rest)) = form.split_once(":/").filter(|(d, _)| d.len() == 1)
+            {
+                all.push(format!("/{}/{rest}", drive.to_ascii_lowercase()));
+            }
+        }
     }
     all
 }
@@ -1083,28 +1086,106 @@ fn spellings(path: &str) -> Vec<String> {
 /// `fixtures/home/me/app`. Other text that runs into a path is a flag (`-I/home`), a URL
 /// (`file:///home`, `vscode://file/home`), another root (`/mnt/home`) or prose, and the path is
 /// there.
+///
+/// In JSON text a line break is `\n`, which reads as a part of the word. So a path is relative only
+/// if it is also relative from the last such escape on. Nothing here says whether the text is JSON:
+/// it can also be a line of a log that quotes some.
 fn ends_a_relative_path(before: &str) -> bool {
     let word = before
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./\\~+%".contains(c))
+        .rsplit(|c: char| !is_in_path_name(c))
         .next()
         .unwrap_or("");
-    !word.is_empty() && !word.starts_with(['/', '\\', '-']) && !word.ends_with('/')
+    let is_relative = |word: &str| {
+        !word.is_empty() && !word.starts_with(['/', '\\', '-']) && !word.ends_with('/')
+    };
+    // Two backslashes are one that is escaped, and a letter after them is only a letter. One pass, as
+    // a message can have a long run of them.
+    let mut rest = word;
+    let mut after_escapes = std::iter::from_fn(|| loop {
+        let after = &rest[rest.find('\\')? + 1..];
+        rest = after.strip_prefix('\\').unwrap_or(after);
+        if let Some(after) = after_json_escape(after) {
+            return Some(after);
+        }
+    });
+    is_relative(word) && after_escapes.by_ref().last().is_none_or(is_relative)
 }
 
-/// Whether `before` ends in a line break or tab as JSON text spells it, so what follows starts a
-/// word of its own. After an even number of backslashes the letter is only a letter.
-fn ends_in_json_space(before: &str) -> bool {
-    before.strip_suffix(['n', 'r', 't']).is_some_and(|rest| {
-        let backslashes = rest.len() - rest.trim_end_matches('\\').len();
-        backslashes % 2 == 1
-    })
+/// Whether `c` goes on with a path here, and does not end it.
+fn is_in_path_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-_./\\~+%".contains(c)
+}
+
+/// What follows a JSON escape of a character that ends a path, given the text behind its backslash.
+/// `\u0078` is only another way to write `x`.
+fn after_json_escape(rest: &str) -> Option<&str> {
+    if rest.starts_with(['n', 'r', 't', 'b', 'f']) {
+        return Some(&rest[1..]);
+    }
+    let (code, after) = rest.strip_prefix('u')?.split_at_checked(4)?;
+    if !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // Half of a pair is no character by itself, and the pair is none of a path either.
+    let c = u32::from_str_radix(code, 16).ok().and_then(char::from_u32);
+    (!c.is_some_and(is_in_path_name)).then_some(after)
+}
+
+/// Whether what follows `before` is in the path of a web address. `/c/chromium/src` is how Git Bash
+/// writes a checkout, and is in the address of every change to that project. A parameter of the
+/// address (`/a;v=1/c/work`) is a part of it, but only a plain one: what follows a `;` or a `=` can
+/// also be the next thing in a list, a flag or a value, and then the path is a local one.
+fn is_in_web_address(before: &str) -> bool {
+    let word = before
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./~+%:@#[];=".contains(c))
+        .next()
+        .unwrap_or("");
+    let Some((scheme, address)) = word.rsplit_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    // Only the host has brackets, as in `http://[::1]/x`.
+    let after_brackets = match address.strip_prefix('[') {
+        Some(host) => host.split_once(']').map(|(_, path)| path),
+        None => Some(address).filter(|address| !address.starts_with('/')),
+    };
+    let is_address = |rest: &str| {
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        !rest.contains(['[', ']'])
+            && !host.contains([';', '='])
+            && path.split('/').all(has_plain_parameters)
+    };
+    (scheme.ends_with("http") || scheme.ends_with("https"))
+        && after_brackets.is_some_and(is_address)
+}
+
+/// Whether what a part of a web address's path has of parameters is of the form `;name` or
+/// `;name=value`, in letters, digits, `.`, `_` and `-`. The name itself can be such a pair too.
+fn has_plain_parameters(part: &str) -> bool {
+    let is_plain = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    let is_parameter = |word: &str| match word.split_once('=') {
+        Some((name, value)) => is_plain(name) && is_plain(value),
+        None => is_plain(word),
+    };
+    let (name, parameters) = match part.split_once(';') {
+        Some((name, parameters)) => (name, Some(parameters)),
+        None => (part, None),
+    };
+    (!name.contains('=') || is_parameter(name))
+        && parameters.is_none_or(|all| all.split(';').all(is_parameter))
 }
 
 /// Whether `before` ends inside a web address. What follows is then a path of that server, as in
-/// `https://api.example.test/users/me`.
+/// `https://api.example.test/users/me`. A backslash ends the address, as in JSON text a line break is
+/// `\n`.
 fn ends_in_web_address(before: &str) -> bool {
     let word = before
-        .rsplit(|c: char| c.is_whitespace() || "\"'`()<>".contains(c))
+        .rsplit(|c: char| c.is_whitespace() || "\"'`()<>\\".contains(c))
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -1128,6 +1209,8 @@ fn replace_path(text: &str, path: &str, shown: &str, any_case: bool) -> String {
     };
     let (searched, sought) = (folded(text), folded(path));
     let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let of_git_bash =
+        matches!(path.as_bytes(), [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic());
     let mut out = String::with_capacity(text.len());
     let mut start = 0;
     while let Some(offset) = searched[start..].find(&sought) {
@@ -1142,9 +1225,10 @@ fn replace_path(text: &str, path: &str, shown: &str, any_case: bool) -> String {
             Some(c) => !in_name(c),
             None => true,
         };
-        let servers_own = found != path && ends_in_web_address(before);
-        let starts = ends_in_json_space(before) || !(ends_a_relative_path(before) || servers_own);
-        out.push_str(if starts && ends { shown } else { found });
+        let servers_own = (found != path && ends_in_web_address(before))
+            || (of_git_bash && is_in_web_address(before));
+        let whole = ends && !ends_a_relative_path(before) && !servers_own;
+        out.push_str(if whole { shown } else { found });
         start = after;
     }
     out.push_str(&text[start..]);
