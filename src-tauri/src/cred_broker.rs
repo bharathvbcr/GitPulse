@@ -690,15 +690,18 @@ mod tests {
             BrokerHealth::Unavailable(reason) => {
                 assert!(
                     reason.contains(BROKER_FD_ONLY_ENV) && reason.contains(BROKER_FD_ENV),
-                    "unexpected reason: {reason}"
+                    "probe Unavailable reason must mention FD_ONLY and FD env vars"
                 );
             }
-            other => panic!("expected Unavailable in FD_ONLY mode without FD, got {other:?}"),
+            _ => panic!("expected Unavailable in FD_ONLY mode without FD"),
         }
         let err = client
             .fetch_claude_key("api_key")
             .expect_err("FD_ONLY without FD must fail closed");
-        assert!(err.contains(BROKER_FD_ONLY_ENV), "unexpected error: {err}");
+        assert!(
+            err.contains(BROKER_FD_ONLY_ENV),
+            "fetch error must mention FD_ONLY env var"
+        );
 
         // 2. WAYLODE_CRED_BROKER_FD_ONLY=1 with a valid inherited socketpair FD
         //    and NO SOCKET / NO TOKEN succeeds and sets FD_CLOEXEC.
