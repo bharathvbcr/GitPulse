@@ -1029,9 +1029,10 @@ function cacheRestoreProblems(yaml: string, jobs = jobNamesOf(yaml)): string[] {
     ["docker/setup-buildx-action", "cache-binary: false"],
   ]);
   // The layer cache is allowed to runs that publish nothing: empty on a `v*` tag.
+  // A pull request saves none either, since no other run could read it (docs/CI.md).
   const offOnATag: Record<string, string> = {
     "cache-from": "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha' || '' }}",
-    "cache-to": "${{ !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}",
+    "cache-to": "${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=max' || '' }}",
   };
   const problems: string[] = [];
   for (const name of jobs) {

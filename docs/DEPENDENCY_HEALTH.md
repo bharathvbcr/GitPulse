@@ -252,7 +252,8 @@ ARM legs add `Waylode-<v>-1.aarch64.rpm`, `Waylode_<v>_aarch64.AppImage`,
 `Waylode_<v>_arm64.deb`, `Waylode_<v>_arm64-setup.exe` and
 `Waylode_<v>_arm64_en-US.msi` (the Tauri 2.12.1 bundler's own arch names). A
 release would fail on an ARM leg only after every other platform had
-uploaded, so `ci.yml` has a dispatch-only `arm-bundle` job that bundles both
+uploaded, so `ci.yml` has an `arm-bundle` job, run only by hand with
+`gh workflow run ci.yml --ref <branch> -f arm_bundle=true`, that bundles both
 legs on their real runners through the same tauri-action and checks the
 installer names against the manifest.
 

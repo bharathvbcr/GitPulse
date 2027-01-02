@@ -55,6 +55,8 @@ jobs:
         with:
           workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          # Never saved, as in benches.yml (docs/CI.md).
+          save-if: false
 
       # The hygiene test pins GOTOOLCHAIN=local, so the Go on PATH is the Go
       # that runs; this makes that a known version rather than the image's.

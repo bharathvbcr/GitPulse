@@ -110,9 +110,11 @@ bun run test -- scripts/architecture-docs-contract.test.ts scripts/documented-co
 bun run ci:local
 ```
 
-This validates the current host. Run it before opening a pull request; the
-platform jobs in `.github/workflows/ci.yml` and `.github/workflows/coverage.yml`
-must still pass on their respective operating systems.
+This validates the current host. Run it before opening a pull request. A pull
+request runs the checks, unit tests and clippy on all three platforms, and the
+Linux Rust suite; the Windows and macOS Rust suites and the coverage floors run
+on `main` after the merge. To run them on a branch first, and for what to do when
+`main` goes red, see [docs/CI.md](docs/CI.md).
 
 The browser regressions run under both Chrome (`bun run test:browser:all`) and WKWebView
 (`bun run test:webkit:all`, macOS only), because a fixture can pass under one engine and fail under the
@@ -280,7 +282,7 @@ flowchart TD
 | `bun run mcp:install` | Installs `waylode-mcp` and `waylode-hook` onto PATH via `cargo install`, so both binaries agent clients spawn are tracked and refreshable rather than hand-placed copies. The hook is not optional: `plugins/waylode/hooks/hooks.json` spawns it by bare name, and a host that cannot start a hook records a non-blocking error and proceeds, so an absent one disables the collision guard and command gate silently |
 | `bun run mcp:doctor` | Handshakes the `waylode-mcp` on PATH and asks the `waylode-hook` who it is, asserting both report this tree's version and that the hook serves every subcommand `hooks/hooks.json` declares. A third verdict asks what *source* they were built from: version is a release identity and does not move between releases, so a hook built before a fix reports a matching version and once passed this check while still running the pre-fix code. `mcp:install` records a digest of the compiled sources and this re-derives it. Each half carries its own verdict — *absent*, *unresponsive*, *stale*, *unverifiable* or *matching* — because a healthy server reporting a clean pass over silently disabled hooks is the substitution this check exists to refuse, and an install nobody recorded must not read the same as one that was checked and matched. Not in `ci:local`: CI does not install either binary, and a check that cannot run must not look like one that passed |
 | `bun run check:coverage` | Validates both LCOV reports structurally and enforces the coverage floors (frontend 90% lines / 85% branches, Rust 80% lines); a report that cannot be parsed fails loudly rather than passing by default. `--json` emits the same verdict for a machine |
-| `bun run check:workflows` | Lints every workflow with actionlint; a missing actionlint exits 2 (could not run) rather than 1 (workflows are faulty). It also fails any job or step in a workflow the release gate reads (`ci.yml`, `coverage.yml`, taken from `release-state.mjs`) that can skip or fail silently — a job `if:`, `continue-on-error`, a `needs:` on a skippable job, a step `if:` other than `!cancelled()` or a platform selector, a matrix `exclude`, a job that calls a reusable workflow (`uses`) or has no `steps` — unless `RELEASE_GATE_ALLOWLIST` lists it with a reason, because the gate reads the run's conclusion and a skipped job leaves it `success` |
+| `bun run check:workflows` | Lints every workflow with actionlint; a missing actionlint exits 2 (could not run) rather than 1 (workflows are faulty). It also fails any job or step in a workflow the release gate reads (`ci.yml`, `coverage.yml`, taken from `release-state.mjs`) that can skip or fail silently — a job `if:` other than the one that leaves a job out of pull requests only (docs/CI.md), `continue-on-error`, a `needs:` on a skippable job, a step `if:` other than `!cancelled()`, `github.event_name != 'pull_request'` or a platform selector, a matrix `exclude`, a job that calls a reusable workflow (`uses`) or has no `steps` — unless `RELEASE_GATE_ALLOWLIST` lists it with a reason, because the gate reads the run's conclusion and a skipped job leaves it `success` |
 | `bun run release:notes -- --tag vX.Y.Z` | Prints the changelog section the release workflow will use as the release body; exits 1 if that tag has no section |
 | `bun run release:ready` | Checks that CI and coverage already succeeded for this commit, without creating or mutating a draft. Requires `RELEASE_TAG`, `RELEASE_COMMIT`, and `GH_REPO`. Run this before moving a `v*` tag; prepare cannot wait out an in-flight matrix |
 | `bun run ci:local` | Executes the complete local CI suite (format, clippy, tests, builds, coverage floors) in one command, then deletes the ~50 GiB coverage build unless `CI_LOCAL_KEEP_COVERAGE_BUILD=1`; exits 4 if every gate passed but it could not be removed. It does not run `bun audit` or `cargo deny` (`bun-audit.yml`), the Go `vet` and `-race` jobs, the scheduled deep and parallel-test workflows, or the Linux and Windows builds, which only CI runs |
@@ -411,6 +413,7 @@ several were added after the drift had already happened.
 | `sign-installers-limits` | A notarization wait with no limit, a verdict other than Accepted passing, or signed artifacts expiring before the builds they came from. |
 | `sign-macos-app` | The macOS signing job signing the main program before its helpers, or archiving `._` files into the signed app. Runs the job's own lines on stand-in programs (macOS only). |
 | `check-license-boundary` | A file, manifest or `REUSE.toml` entry under any proprietary Waylode licence id entering this repository. |
+| `ci-plan` | A pull request leaving out a suite its change can break, a check the ruleset requires not running, or a pull request filling the shared build cache. |
 | `install-scripts` | `distribution/install.sh` and `install.ps1` installing something they did not verify: a tampered archive or lockfile, a failed or missing Sigstore verifier, or disagreeing schema versions must leave nothing installed. |
 | `lappi-contract` | The mirrored Lappi bundle disagreeing with itself: the wire schema, the caller-record schema and the golden vectors share one set of constants. |
 | `release-versions` | The release-version grammar differing between languages. One fixture (`scripts/fixtures/release-versions.json`) drives the TypeScript, script and Rust parsers. |
@@ -426,6 +429,8 @@ check is something you would want to run on its own.
 A release is a `vX.Y.Z` tag on a commit whose `ci.yml` and `coverage.yml` push
 runs have already succeeded on GitHub. `release.yml` refuses any other commit,
 and `bun run release:ready` asks the same question without creating anything.
+When merges come quickly, `main` tests only some of its commits (docs/CI.md):
+tag one that has finished runs, or re-run its cancelled ones once no other run is waiting.
 Push the branch, wait for both workflows to go green on that commit, then push
 that one tag (`git push origin vX.Y.Z`; never `--tags`). The workflow builds
 a **draft**. Nothing is public until a person publishes it, after `verify`

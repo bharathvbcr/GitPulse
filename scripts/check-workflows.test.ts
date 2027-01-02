@@ -539,7 +539,15 @@ describe("check:workflows", () => {
     for (const name of ["rust-test-linux", "rust-test-windows", "rust-test-macos"]) {
       const job = jobs.get(name);
       expect(job, name).toBeDefined();
-      const install = job!.indexOf("- name: Install devmap");
+      // The Windows shards get the devmap their extras job built and checked.
+      if (name === "rust-test-windows") {
+        const builder = jobs.get("rust-test-windows-extras")!;
+        const built = builder.indexOf("- name: Install devmap");
+        expect(built, "the extras job installs devmap").toBeGreaterThan(-1);
+        expect(builder.indexOf("run: bun run check:vendor-schema"), "and checks its schema").toBeGreaterThan(built);
+        expect(builder.indexOf("name: devmap-windows\n"), "and hands it over").toBeGreaterThan(built);
+      }
+      const install = job!.indexOf(name === "rust-test-windows" ? "- name: Download the devmap the extras job built" : "- name: Install devmap");
       const schema = job!.indexOf("run: bun run check:vendor-schema");
       const nextest = job!.indexOf("- name: Rust Unit & Integration Tests (nextest shard)");
       expect(install, `${name} installs devmap`).toBeGreaterThan(-1);
@@ -851,8 +859,8 @@ describe("check:workflows", () => {
       expect(line).toContain("--test-threads=8");
       expect(line).not.toContain("--test-threads=1");
     }
-    // Often enough to catch a parallel-only flake the day it lands, not at release.
-    expect(parallel).toMatch(/^\s*push:\s*\n\s*branches:\s*\[main\]/m);
+    // Every night: often enough to catch a parallel-only flake the day it lands, not
+    // at release. Not on every push, which held a macOS runner for 90 min each time.
     expect(parallel).toMatch(/^\s*schedule:/m);
   });
 
@@ -1147,6 +1155,25 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
       "${{ matrix.os != 'macos-latest' && !cancelled() }}",
     ])("accepts the platform or cancellation form %s", (condition) => {
       expect(gate(step(condition)), condition).toEqual([]);
+    });
+
+    it("accepts a step left out of pull requests only", () => {
+      expect(gate(step("${{ github.event_name != 'pull_request' }}"))).toEqual([]);
+      expect(gate(step("${{ !cancelled() && github.event_name != 'pull_request' }}"))).toEqual([]);
+    });
+
+    it("accepts a job the plan can leave out of a pull request, and nothing close to it", () => {
+      const job = (condition: string) => gate(wf("  plan:", "    runs-on: x", "    steps:", "      - run: x", "  test:", "    needs: plan", `    if: ${condition}`, "    runs-on: x", "    steps:", "      - run: x", "  after:", "    needs: test", "    runs-on: x", "    steps:", "      - run: x"));
+      expect(job("${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.rust != 'false') }}")).toEqual([]);
+      for (const condition of [
+        // Skipped when the plan failed, or said nothing.
+        "${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.rust == 'true') }}",
+        "${{ github.event_name != 'pull_request' || needs.plan.outputs.rust != 'false' }}",
+        // Skipped on a push.
+        "${{ !cancelled() && (github.event_name == 'pull_request' || needs.plan.outputs.rust != 'false') }}",
+        "${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.rust != 'false' }}",
+        "${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan.outputs.rust != 'false') && false }}",
+      ]) expect(job(condition), condition).toHaveLength(2);
     });
 
     it.each([

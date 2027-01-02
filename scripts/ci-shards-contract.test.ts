@@ -147,6 +147,49 @@ export function linuxBuildProblems(workflows: Record<string, string>): string[] 
   return problems;
 }
 
+/** The rules the macOS archive follows (in `shardProblems`), for the suite the Windows extras job packs. */
+function windowsArchiveProblems(build: string, shards: string): string[] {
+  const problems: string[] = [];
+  const order = (text: string, ...patterns: RegExp[]) => {
+    const at = patterns.map((pattern) => text.search(pattern));
+    return at.every((index, i) => index >= 0 && (i === 0 || index > at[i - 1]));
+  };
+  const upload = (name: string, file: string) => new RegExp(`name: ${name}\\n\\s+path: ${file}\\n\\s+if-no-files-found: error`);
+  if (
+    !order(
+      build,
+      upload("devmap-windows", "\\S+/devmap\\.exe"),
+      /\n\s+run: cargo nextest archive --manifest-path src-tauri\/Cargo\.toml --locked --archive-file nextest-archive-windows\.tar\.zst\n/,
+      upload("nextest-archive-windows", "nextest-archive-windows\\.tar\\.zst"),
+      /\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json\b/,
+      /\n\s+tar -cf tauri-gen-windows\.tar -C src-tauri gen\n/,
+      upload("tauri-gen-windows", "tauri-gen-windows\\.tar"),
+    )
+  ) {
+    problems.push("rust-test-windows-extras: does not pack and upload devmap, the suite and src-tauri/gen for the shards, in that order, failing on a missing one");
+  }
+  if (!/\n    needs: \[rust-test-windows-extras, plan\]\n/.test(shards)) problems.push("rust-test-windows: does not need rust-test-windows-extras, so a shard can start before the suite is built");
+  if (
+    !order(
+      shards,
+      /name: devmap-windows\n/,
+      /name: nextest-archive-windows\n/,
+      /name: tauri-gen-windows\n/,
+      /\n\s+tar -xf tauri-gen-windows\.tar -C src-tauri\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json\b/,
+      /\n\s+run: cargo nextest run /,
+    )
+  ) {
+    problems.push("rust-test-windows: does not download devmap, the suite and src-tauri/gen and restore them before the tests run");
+  }
+  if (!/\n\s+run: cargo nextest run --archive-file nextest-archive-windows\.tar\.zst --extract-to src-tauri --extract-overwrite /.test(shards)) {
+    problems.push("rust-test-windows: the nextest run does not run the archive extracted at src-tauri/target, where its compile-time binary paths point");
+  }
+  if (/Swatinem\/rust-cache|\bcargo (test|build|install)\b/.test(shards)) problems.push("rust-test-windows: a shard builds or restores a Rust cache, though it runs a prebuilt suite");
+  const pin = (text: string) => /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(text)?.[1];
+  if (pin(build) !== pin(shards)) problems.push("rust-test-windows-extras and rust-test-windows pin different cargo-nextest versions");
+  return problems;
+}
+
 /** What ci.yml says about the shards, or why it says nothing usable. */
 export function shardProblems(ci: string, nextest: string): string[] {
   const problems: string[] = [];
@@ -170,8 +213,8 @@ export function shardProblems(ci: string, nextest: string): string[] {
     const runs = shards.split("\n").filter((line) => /\bcargo nextest run\b/.test(line));
     if (runs.length !== 1) problems.push(`${shardsId}: expected exactly one \`cargo nextest run\` line, found ${runs.length}`);
     const run = runs[0] ?? "";
-    const denominator = /--partition hash:\$\{\{ matrix\.shard \}\}\/(\d+)/.exec(run)?.[1];
-    if (!denominator) problems.push(`${shardsId}: the nextest run is not \`--partition hash:\${{ matrix.shard }}/N\`, so one job would run the whole suite`);
+    const denominator = /--partition (?:hash|slice):\$\{\{ matrix\.shard \}\}\/(\d+)/.exec(run)?.[1];
+    if (!denominator) problems.push(`${shardsId}: the nextest run is not \`--partition hash|slice:\${{ matrix.shard }}/N\`, so one job would run the whole suite`);
     if (!/--profile ci\b/.test(run)) problems.push(`${shardsId}: the nextest run does not use \`--profile ci\`, which is what keeps a shard serial`);
     if (!run.includes("--no-fail-fast")) problems.push(`${shardsId}: the nextest run can stop at its first failure`);
 
@@ -245,9 +288,11 @@ export function shardProblems(ci: string, nextest: string): string[] {
   if (!(buildLimit > 120)) problems.push(`rust-build-macos: timeout-minutes is ${buildLimit}, no more than the 120 the one-shot shard builds ran out of`);
   const macExtrasLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(jobText(ci, "rust-test-macos-extras"))?.[1]);
   if (!(macExtrasLimit > 120)) problems.push(`rust-test-macos-extras: timeout-minutes is ${macExtrasLimit}, no more than the 120 a run without a Rust cache used up`);
-  // A Windows shard builds the suite and runs its part of it, up to 108 min measured.
-  const windowsLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(jobText(ci, "rust-test-windows"))?.[1]);
-  if (!(windowsLimit > 120)) problems.push(`rust-test-windows: timeout-minutes is ${windowsLimit}, no more than the 120 a slow runner can use up`);
+  // The Windows extras job builds the suite for itself and the shards, which
+  // compiled it four more times before (139 min of run 53202291070).
+  const winExtrasLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(jobText(ci, "rust-test-windows-extras"))?.[1]);
+  if (!(winExtrasLimit > 120)) problems.push(`rust-test-windows-extras: timeout-minutes is ${winExtrasLimit}, no more than the 120 a slow runner can use up`);
+  problems.push(...windowsArchiveProblems(jobText(ci, "rust-test-windows-extras"), jobText(ci, "rust-test-windows")));
   const pin = (text: string) => /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(text)?.[1];
   if (!pin(macBuild) || pin(macBuild) !== pin(macShards)) problems.push("rust-build-macos and rust-test-macos pin different cargo-nextest versions");
 
@@ -371,7 +416,9 @@ function expectedPushJobNames(yamlText: string): string[] {
       }
     }
     for (const combo of combos) {
-      const rendered = template.replace(/\$\{\{\s*matrix\.([A-Za-z_][\w-]*)\s*\}\}/g, (_, axis) => combo[axis] ?? "");
+      // A name that differs for a draft pull request: a push has the other one.
+      const draft = /^\$\{\{ github\.event\.pull_request\.draft && '[^']*' \|\| '([^']*)' \}\}$/.exec(template);
+      const rendered = (draft?.[1] ?? template).replace(/\$\{\{\s*matrix\.([A-Za-z_][\w-]*)\s*\}\}/g, (_, axis) => combo[axis] ?? "");
       names.push(rendered);
     }
   }
@@ -426,7 +473,7 @@ describe("ci shards contract", () => {
     });
     it("a denominator that grew without the axis", () => {
       expect(broken("hash:${{ matrix.shard }}/3", "hash:${{ matrix.shard }}/4").length).toBeGreaterThan(0);
-      expect(broken("hash:${{ matrix.shard }}/4", "hash:${{ matrix.shard }}/5").length).toBeGreaterThan(0);
+      expect(broken("slice:${{ matrix.shard }}/4", "slice:${{ matrix.shard }}/5").length).toBeGreaterThan(0);
     });
     it("a completeness check that expects fewer shards", () => {
       has(broken("--shards 3", "--shards 2"), "expects 2 shards");
@@ -434,7 +481,7 @@ describe("ci shards contract", () => {
     });
     it("a run that is not partitioned", () => {
       has(broken(/ --partition hash:\$\{\{ matrix\.shard \}\}\/3/, ""), "whole suite");
-      has(broken(/ --partition hash:\$\{\{ matrix\.shard \}\}\/4/, ""), "whole suite");
+      has(broken(/ --partition slice:\$\{\{ matrix\.shard \}\}\/4/, ""), "whole suite");
     });
     it("a completeness job that can skip itself", () => {
       has(broken("  rust-test-complete:\n    name:", "  rust-test-complete:\n    if: ${{ !cancelled() }}\n    name:"), "job-level `if`");
@@ -455,7 +502,7 @@ describe("ci shards contract", () => {
       has(broken("--archive-file nextest-archive-macos.tar.zst --extract-to src-tauri --extract-overwrite ", "--manifest-path src-tauri/Cargo.toml --locked "), "does not run the archive");
     });
     it("a macOS archive extracted away from where its binary paths point", () => {
-      has(broken("--extract-to src-tauri ", ""), "extracted at src-tauri/target");
+      has(broken("nextest-archive-macos.tar.zst --extract-to src-tauri ", "nextest-archive-macos.tar.zst "), "extracted at src-tauri/target");
     });
     it("a macOS build held to the limit the one-shot builds ran out of", () => {
       has(broken(/(?<=\n  rust-build-macos:\n[\s\S]*?\n    timeout-minutes: )180\n/, "120\n"), "rust-build-macos: timeout-minutes is 120, no more than the 120");
@@ -463,14 +510,27 @@ describe("ci shards contract", () => {
     it("the macOS extras held to the limit a run without a Rust cache used up", () => {
       has(broken(/(?<=\n  rust-test-macos-extras:\n[\s\S]*?\n    timeout-minutes: )180\n/, "120\n"), "rust-test-macos-extras: timeout-minutes is 120, no more than the 120");
     });
-    it("a Windows shard held to a limit a slow runner can use up", () => {
-      has(broken(/(?<=\n  rust-test-windows:\n[\s\S]*?\n    timeout-minutes: )180\n/, "120\n"), "rust-test-windows: timeout-minutes is 120, no more than the 120");
+    it("the Windows extras, which build the suite, held to a limit a slow runner can use up", () => {
+      has(broken(/(?<=\n  rust-test-windows-extras:\n[\s\S]*?\n    timeout-minutes: )180\n/, "120\n"), "rust-test-windows-extras: timeout-minutes is 120, no more than the 120");
+    });
+    it("a Windows build that hands over less than the shards need", () => {
+      for (const [from, to] of [
+        ["--archive-file nextest-archive-windows.tar.zst\n", "--archive-file other.tar.zst\n"],
+        ["tar -cf tauri-gen-windows.tar -C src-tauri gen\n", "true\n"],
+        ["          name: devmap-windows\n          path: ~/.cache/gitpulse-ci/devmap/bin/devmap.exe\n", ""],
+      ]) has(broken(from, to), "rust-test-windows-extras: does not pack and upload");
+    });
+    it("a Windows shard that starts early, builds, or runs without what it needs", () => {
+      has(broken("    needs: [rust-test-windows-extras, plan]\n", "    needs: plan\n"), "does not need rust-test-windows-extras");
+      has(broken("--archive-file nextest-archive-windows.tar.zst --extract-to src-tauri --extract-overwrite ", "--manifest-path src-tauri/Cargo.toml --locked "), "rust-test-windows: the nextest run does not run the archive");
+      has(broken("tar -xf tauri-gen-windows.tar -C src-tauri\n", ""), "rust-test-windows: does not download devmap");
+      has(broken("      - name: Put devmap on the path\n", "      - name: x\n        run: cargo install devmap-cli\n      - name: Put devmap on the path\n"), "rust-test-windows: a shard builds");
     });
     it("a macOS build whose archive is never uploaded", () => {
       has(broken("          name: nextest-archive-macos\n          path:", "          name: nextest-archive\n          path:"), "does not upload nextest-archive-macos");
     });
     it("a macOS build that packs no generated manifest, or packs one it never checked", () => {
-      has(broken(/\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json[^\n]*/, ""), "nothing fails the build");
+      has(broken(/(?<=\n  rust-build-macos:\n[\s\S]*?)\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json[^\n]*/, ""), "nothing fails the build");
       has(broken("tar -cf tauri-gen-macos.tar -C src-tauri gen\n", "true\n"), "does not pack src-tauri/gen");
       has(broken("          name: tauri-gen-macos\n          path:", "          name: tauri-gen\n          path:"), "does not upload tauri-gen-macos");
     });
