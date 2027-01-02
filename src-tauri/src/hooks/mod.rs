@@ -61,6 +61,7 @@ use crate::harness::{self, PolicyStatus, ScopedVerdict};
 use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
+mod authority_gate;
 pub mod deliver;
 pub mod git_hooks;
 pub mod git_wrapper;
@@ -2002,7 +2003,10 @@ pub fn collision_facts(
 
 /// Gathers, then decides. The impure half of collision-guard.
 ///
-/// Two checks, in order. The write is first measured against the task scope
+/// A write that no limited handoff of the session allows is refused before
+/// anything else ([`authority_gate`]).
+///
+/// Then two checks, in order. The write is first measured against the task scope
 /// this checkout is bound to, through the same owner the command gate uses
 /// (`harness::check_file_in_scope`), and a write outside the plan is refused
 /// before any collision is looked for. Then the collision scan runs. Both share
@@ -2014,7 +2018,11 @@ pub fn run_collision_guard(input: &HookInput) -> HookOutput {
     if signal_guard::refuses(&spend) {
         return spend;
     }
-    merge_outputs(spend, collision_guard_live(input))
+    let limits = authority_gate::judge(input);
+    if signal_guard::refuses(&limits) {
+        return limits;
+    }
+    merge_outputs(merge_outputs(spend, limits), collision_guard_live(input))
 }
 
 /// [`run_collision_guard`] without the spend caps.
@@ -2093,8 +2101,9 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 ///
 /// One exception, and it is deliberate: the host-load refusal
 /// (`load_gate`), `shared_checkout_guard` in `Enforce` mode, a collision in
-/// a chat thread nobody is watching ([`refuse_unwatched`]) and a reached AI
-/// spend cap ([`spend_gate`]) are **not** passed through here. The refusals above are permission questions, which
+/// a chat thread nobody is watching ([`refuse_unwatched`]), a reached AI
+/// spend cap ([`spend_gate`]) and the limits of an accepted handoff
+/// ([`authority_gate`]) are **not** passed through here. The refusals above are permission questions, which
 /// bypass mode exists to stop asking. A load refusal protects the machine from
 /// every session at once, and `shared_checkout_guard = enforce` protects
 /// concurrent agents in a shared checkout from overwriting one another's
@@ -3672,7 +3681,8 @@ fn judge_command_for_approval_with(
 /// [`run_collision_guard`]'s judgement of a write that waits for a person's
 /// answer, without the spend caps: they are about the agent's next work, not
 /// about whether this write is sound. With no session named it records no
-/// claim. Judged as a `Write`: a request can be for a file that does not exist
+/// claim, and no limited handoff can be tied to it: what asks here is an agent
+/// without Waylode's hooks, and its request names no session to look one up by. Judged as a `Write`: a request can be for a file that does not exist
 /// yet, which an `Edit` never is.
 pub(crate) fn judge_write_for_approval(cwd: &str, file: &Path) -> ApprovalVerdict {
     ApprovalVerdict::of(collision_guard_live(&write_for_approval(cwd, file)))

@@ -25,9 +25,9 @@ use std::io::Read;
 use std::path::Path;
 
 /// Most bytes of unknown fields carried for one row, and for the file's own fields.
-const MAX_EXTRA_BYTES: usize = 2048;
+pub(super) const MAX_EXTRA_BYTES: usize = 2048;
 /// Most unknown fields carried for one row.
-const MAX_EXTRA_FIELDS: usize = 16;
+pub(super) const MAX_EXTRA_FIELDS: usize = 16;
 
 /// A row of a coordination file.
 pub(super) trait BusRow: Serialize {
@@ -114,6 +114,7 @@ impl BusRow for AgentBusMessage {
         "remote",
         "closes",
         "send_id",
+        "caused_by",
     ];
     const KEY: &'static str = "seq";
     fn key(&self) -> String {
@@ -177,6 +178,12 @@ impl BusRow for AgentWorkHandoff {
         "created_at_ms",
         "updated_at_ms",
         "expires_at_ms",
+        "authority",
+        "accepted_by",
+        "accepted_session",
+        "closed_by_peer",
+        "closed_by_proven",
+        "claims_moved",
         "lapsed",
         "thread_key",
         "seq",
@@ -545,6 +552,7 @@ mod tests {
             }),
             closes: Some(vec![1]),
             send_id: s(),
+            caused_by: s(),
         };
         let lane = AgentLaneClaim {
             agent_id: "a".into(),
@@ -593,6 +601,12 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             expires_at_ms: Some(1),
+            authority: Some(Default::default()),
+            accepted_by: s(),
+            accepted_session: s(),
+            closed_by_peer: s(),
+            closed_by_proven: Some(true),
+            claims_moved: true,
             lapsed: true,
             thread_key: "k".into(),
             seq: 1,

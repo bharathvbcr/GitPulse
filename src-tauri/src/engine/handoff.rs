@@ -98,6 +98,10 @@ pub struct HandoffEnvelope {
     pub steps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// What the receiver may edit, and until when, if it accepts. The record is what counts: this
+    /// says it to whoever reads the offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<agent_bus::HandoffAuthority>,
 }
 
 /// How a handoff ended, from the receiver's side. Anything else is refused when parsed.
@@ -969,32 +973,44 @@ pub fn authorize_result(
     from_peer: &str,
     status: ResultStatus,
 ) -> Result<String, String> {
+    authorize_answer(
+        &ask.from_agent,
+        ask.to_agent.as_deref(),
+        peers,
+        from_peer,
+        status,
+    )
+}
+
+/// [`authorize_result`] for the two ends of a handoff, wherever they are recorded.
+pub(crate) fn authorize_answer(
+    offerer: &str,
+    to: Option<&str>,
+    peers: &[agent_bus::PeerRecord],
+    from_peer: &str,
+    status: ResultStatus,
+) -> Result<String, String> {
     let from = from_peer.trim();
-    let to = ask.to_agent.as_deref();
     if to.is_some_and(|to| agent_bus::identity::acts_for(peers, to, from)) {
-        return Ok(ask.from_agent.clone());
+        return Ok(offerer.to_string());
     }
-    if status == ResultStatus::Cancelled
-        && agent_bus::identity::is_sender(peers, &ask.from_agent, from)
-    {
+    if status == ResultStatus::Cancelled && agent_bus::identity::is_sender(peers, offerer, from) {
         if let Some(worker) = to {
             return Ok(worker.to_string());
         }
         return Ok(from.to_string());
     }
     let note = if status == ResultStatus::Cancelled {
-        agent_bus::identity::role_sender_note(peers, &ask.from_agent, from)
+        agent_bus::identity::role_sender_note(peers, offerer, from)
     } else {
         ""
     };
     Err(match to {
         Some(to) => format!(
-            "from_peer {from} is not the peer this handoff was addressed to ({to}); only that peer may answer it, and the delegator ({}) may only cancel it. from_peer is self-asserted on this bus, so this guards against mistakes, not impersonation{note}",
-            ask.from_agent
+            "from_peer {from} is not the peer this handoff was addressed to ({to}); only that peer may answer it, and the delegator ({offerer}) may only cancel it. from_peer is self-asserted on this bus, so this guards against mistakes, not impersonation{note}"
         ),
         None => format!(
-            "this handoff names no addressee, so only its delegator ({}) may close it, and only as cancelled{note}",
-            ask.from_agent
+            "this handoff names no addressee, so only its delegator ({offerer}) may close it, and only as cancelled{note}"
         ),
     })
 }
@@ -1107,7 +1123,23 @@ pub fn open_handoffs(repo_path: &str) -> Result<Vec<OpenHandoff>, String> {
     Ok(open)
 }
 
-/// The newest asking message of a handoff thread, answered or not.
+/// The row a recorded handoff was offered with, while the bus still has it. It is known by its id,
+/// so what anybody posts on the thread afterwards is never taken for it.
+pub(crate) fn find_offer_row(
+    repo_path: &str,
+    handoff_id: &str,
+) -> Result<Option<AgentBusMessage>, String> {
+    let key = thread_key(handoff_id);
+    let page = agent_bus::read_thread_messages(repo_path, Some(&key), None, 0)
+        .map_err(crate::ipc_error::CommandError::into_message)?;
+    Ok(page
+        .messages
+        .into_iter()
+        .find(|m| m.kind == HANDOFF_KIND && m.msg_id.as_deref() == Some(handoff_id)))
+}
+
+/// The newest asking message of a handoff thread, answered or not. Any agent can post one, so for
+/// a handoff with a record it decides nothing: a kickoff, which has none, is answered by it.
 pub fn find_handoff_message(
     repo_path: &str,
     handoff_id: &str,
@@ -1218,6 +1250,7 @@ mod tests {
             acceptance: vec!["tests pass".into()],
             steps: vec!["run them".into()],
             notes: None,
+            authority: None,
         }
     }
 

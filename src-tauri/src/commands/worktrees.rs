@@ -2028,6 +2028,7 @@ pub async fn cmd_agent_handoff(
                     handoff_id,
                     transfer_claims: transfer_claims.unwrap_or(false),
                     include_change_brief: false,
+                    authority: None,
                     route: super::policy::app_route(),
                 },
             )

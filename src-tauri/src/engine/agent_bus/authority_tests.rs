@@ -1,0 +1,869 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::super::*;
+use super::*;
+
+const LEAD: &str = "claude:lead";
+const WORKER: &str = "claude:worker";
+const SID: &str = "aaaaaaaa-1111-4111-8111-111111111111";
+const OTHER_SID: &str = "bbbbbbbb-2222-4222-8222-222222222222";
+
+fn paths(of: &[&str]) -> Vec<String> {
+    of.iter().map(ToString::to_string).collect()
+}
+
+fn limit_on(of: &[&str]) -> HandoffAuthority {
+    HandoffAuthority {
+        paths: paths(of),
+        expires_at_ms: 1_000,
+        granted_by: LEAD.into(),
+        ..Default::default()
+    }
+}
+
+// ── paths ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_path_has_one_spelling_and_a_trick_is_refused() {
+    for (raw, kept) in [
+        ("src", "src"),
+        ("src/", "src"),
+        ("./src//lib.rs", "src/lib.rs"),
+        (" src/**/**/a ", "src/**/a"),
+        ("src*/", "src*/**"),
+        ("src/**/", "src/**"),
+        (".", "**"),
+        ("**/", "**"),
+    ] {
+        let clean = clean_path(raw).unwrap();
+        assert_eq!(clean, kept, "{raw:?}");
+        assert_eq!(clean_path(&clean).as_deref(), Ok(kept), "said twice");
+    }
+    for raw in [
+        "",
+        "  ",
+        "/etc/passwd",
+        "~/notes",
+        "~root",
+        "C:/x",
+        "..",
+        "../up",
+        "src/../../up",
+        "src/../lib",
+        "src\\lib.rs",
+        "..\\up",
+        "src/a\0b",
+        "src/a\nb",
+        "src/a\u{200b}b",
+        "src /a",
+        &"a".repeat(MAX_PATH_BYTES + 1),
+    ] {
+        assert!(
+            clean_path(raw).is_err_and(|why| why.starts_with("authority_invalid:")),
+            "{raw:?}"
+        );
+    }
+    let many: Vec<String> = (0..=MAX_PATHS).map(|n| format!("p{n}")).collect();
+    assert!(clean_paths(&many).is_err());
+    assert!(clean_paths(&many[1..]).is_ok());
+    let long: Vec<String> = (0..4).map(|n| format!("{n}{}", "x".repeat(200))).collect();
+    assert!(
+        clean_paths(&long).is_err(),
+        "over what an older build carries"
+    );
+}
+
+#[test]
+fn a_folder_covers_what_is_under_it_and_no_name_that_only_begins_alike() {
+    let inside = |of: &[&str], target: &str| allows_path(&paths(of), target);
+    assert!(inside(&["src"], "src/a/b.rs"));
+    assert!(inside(&["src/a.rs"], "src/a.rs"));
+    assert!(inside(&["src/*.rs"], "src/a.rs"));
+    assert!(inside(&["**/a.rs"], "a.rs"));
+    assert!(inside(&["src/**/test_*"], "src/x/y/test_one"));
+    for (of, target) in [
+        ("src", "src2/a.rs"),
+        ("src", "srcs"),
+        ("src", "SRC/a.rs"),
+        ("src", "other/src/a.rs"),
+        ("src/*.rs", "src/deep/a.rs"),
+        ("src/*", "src/deep/a.rs"),
+        ("src/a.rs", "src/a.rs2"),
+        ("src", "src/../up.rs"),
+        ("src", "src\\..\\up.rs"),
+        ("src", " src/a.rs"),
+        ("src", "src//a.rs"),
+        ("src", ""),
+    ] {
+        assert!(!inside(&[of], target), "{of} / {target:?}");
+    }
+    // Written by hand or by another build: not a spelling this one gives, so it matches nothing.
+    for of in ["src/", "/src", "src/../src", "./src"] {
+        assert!(!inside(&[of], "src/a.rs"), "{of}");
+    }
+}
+
+#[test]
+fn a_deep_file_and_a_pattern_of_many_stars_are_answered_at_once() {
+    let pattern = "**/a/".repeat(40) + "b";
+    let deep = "a/".repeat(MAX_TARGET_NAMES - 1) + "c";
+    let started = std::time::Instant::now();
+    assert!(!allows_path(&paths(&[&pattern]), &deep));
+    assert!(
+        !allows_path(&paths(&["**"]), &format!("a/{deep}")),
+        "deeper than is judged"
+    );
+    assert!(!covers(&names_of(&pattern), &names_of(&deep)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+// ── narrowing ────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_child_has_to_be_shown_to_fit_inside_its_parent() {
+    for (parent, child) in [
+        ("src", "src"),
+        ("src", "src/lib.rs"),
+        ("src", "src/**/*.rs"),
+        ("src/**", "src"),
+        ("**", "anything/at/all"),
+        ("**", "**/*.rs"),
+        ("**/*.rs", "**/*.rs"),
+        ("**/tests/**", "a/b/tests/**"),
+        ("src/*/x", "src/a*/x"),
+    ] {
+        assert!(
+            narrows(&limit_on(&[parent]), &limit_on(&[child])).is_ok(),
+            "{child} is inside {parent}"
+        );
+    }
+    for (parent, child) in [
+        ("src", "src2"),
+        ("src", "SRC"),
+        ("src", "**"),
+        ("src", "**/lib.rs"),
+        ("src", "s*"),
+        ("src", "*/lib.rs"),
+        ("src/*", "src/**"),
+        ("src/*", "src"),
+        ("src/a?.rs", "src/a*.rs"),
+        ("src/a", "src"),
+        ("**/*.rs", "src"),
+        // Only a path without wildcards means a folder's contents as well.
+        ("**/tests", "a/b/tests/**"),
+        // `src/a.rs` may also be a folder, and what is in it is not `src/*.rs`.
+        ("src/*.rs", "src/a.rs"),
+    ] {
+        assert!(
+            narrows(&limit_on(&[parent]), &limit_on(&[child])).is_err(),
+            "{child} is not shown to be inside {parent}"
+        );
+    }
+    let all = limit_on(&["src", "docs"]);
+    assert!(narrows(&all, &limit_on(&["docs/a.md", "src/b.rs"])).is_ok());
+    assert!(narrows(&all, &limit_on(&["docs/a.md", "b.rs"])).is_err());
+    assert!(
+        narrows(&all, &limit_on(&[])).is_err(),
+        "no paths is every path"
+    );
+    assert!(narrows(&limit_on(&[]), &all).is_ok());
+
+    let read_only = HandoffAuthority {
+        read_only: true,
+        ..limit_on(&["anywhere"])
+    };
+    assert!(narrows(&all, &read_only).is_ok(), "nothing fits everywhere");
+    assert!(narrows(&read_only, &limit_on(&["anywhere"])).is_err());
+
+    let later = HandoffAuthority {
+        expires_at_ms: 1_001,
+        ..limit_on(&["src"])
+    };
+    assert!(narrows(&all, &later).is_err());
+}
+
+/// Whatever is said to fit does: every path the child matches, its parent matches too.
+#[test]
+fn nothing_that_is_said_to_fit_reaches_further_than_its_parent() {
+    let names = ["a", "b", "*", "a*", "?", "**"];
+    let of_up_to_three = |names: &[&str]| -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        let mut last = vec![String::new()];
+        for _ in 0..3 {
+            last = last
+                .iter()
+                .flat_map(|head| names.iter().map(move |name| format!("{head}/{name}")))
+                .collect();
+            all.extend(last.iter().map(|path| path[1..].to_string()));
+        }
+        all
+    };
+    let patterns: BTreeSet<String> = of_up_to_three(&names)
+        .iter()
+        .map(|raw| clean_path(raw).unwrap())
+        .collect();
+    let files = of_up_to_three(&["a", "b", "ab"]);
+    let matched: Vec<(&String, Vec<bool>)> = patterns
+        .iter()
+        .map(|p| {
+            let one = std::slice::from_ref(p);
+            (p, files.iter().map(|file| allows_path(one, file)).collect())
+        })
+        .collect();
+    let mut fits = 0;
+    for (parent, wide) in &matched {
+        for (child, narrow) in &matched {
+            if !covers(&names_of(parent), &names_of(child)) {
+                continue;
+            }
+            fits += 1;
+            let escaped = narrow.iter().zip(wide).position(|(n, w)| *n && !*w);
+            assert!(
+                escaped.is_none(),
+                "{child} is said to fit {parent} and reaches {:?}",
+                escaped.map(|at| &files[at])
+            );
+        }
+    }
+    assert!(fits > patterns.len(), "more than each in itself");
+}
+
+fn under(id: &str, authority: HandoffAuthority, suspended: bool) -> Limit {
+    Limit {
+        handoff_id: id.into(),
+        authority,
+        suspended,
+    }
+}
+
+fn asks(of: Option<&[&str]>, read_only: Option<bool>, minutes: Option<u64>) -> AuthorityRequest {
+    AuthorityRequest {
+        paths: of.map(paths),
+        read_only,
+        ttl_minutes: minutes,
+    }
+}
+
+#[test]
+fn an_offer_by_a_limited_agent_carries_its_limit_or_a_narrower_one() {
+    let settle = |asked: Option<&AuthorityRequest>, limits: &[Limit]| {
+        super::settle(asked, limits, WORKER, 0)
+    };
+    assert_eq!(settle(None, &[]), Ok(None), "no limit is none");
+    let free = settle(Some(&asks(Some(&["src/"]), None, None)), &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(free.paths, ["src"]);
+    assert_eq!(free.expires_at_ms, DEFAULT_TTL_MINUTES * 60_000);
+    assert!(settle(Some(&asks(None, None, Some(5))), &[]).is_err());
+    assert!(settle(Some(&asks(Some(&[]), Some(false), None)), &[]).is_err());
+
+    let own = HandoffAuthority {
+        expires_at_ms: 600_000,
+        ..limit_on(&["src"])
+    };
+    let limits = [under("h-1", own.clone(), false)];
+    let inherited = settle(None, &limits).unwrap().unwrap();
+    assert_eq!(inherited.paths, own.paths);
+    assert_eq!(inherited.expires_at_ms, own.expires_at_ms);
+    assert_eq!(inherited.parent_handoff.as_deref(), Some("h-1"));
+    assert_eq!(inherited.granted_by, WORKER);
+    let empty = AuthorityRequest::default();
+    assert_eq!(settle(Some(&empty), &limits).unwrap().unwrap(), inherited);
+
+    let less = settle(Some(&asks(Some(&["src/a"]), None, Some(10))), &limits);
+    assert_eq!(less.unwrap().unwrap().expires_at_ms, 600_000);
+    let review = settle(Some(&asks(None, Some(true), None)), &limits);
+    assert_eq!(review.unwrap().unwrap().expires_at_ms, 600_000, "no later");
+    for wider in [
+        asks(Some(&["docs"]), None, None),
+        asks(Some(&["src", "docs"]), None, None),
+        asks(Some(&["src/a"]), None, Some(11)),
+    ] {
+        let why = settle(Some(&wider), &limits).unwrap_err();
+        assert!(why.starts_with("authority_refused:"), "{why}");
+    }
+    let read_only = HandoffAuthority {
+        read_only: true,
+        ..own.clone()
+    };
+    let reading = [under("h-r", read_only, false)];
+    assert!(settle(Some(&asks(None, Some(false), None)), &reading).is_err());
+    assert!(settle(None, &reading).unwrap().unwrap().read_only);
+
+    // Under two, it says which; under none that is not blocked, it waits.
+    let docs = HandoffAuthority {
+        expires_at_ms: 600_000,
+        ..limit_on(&["docs"])
+    };
+    let two = [limits[0].clone(), under("h-2", docs, false)];
+    assert!(settle(None, &two).unwrap_err().contains("h-1, h-2"));
+    let fits = settle(Some(&asks(Some(&["docs/a"]), None, None)), &two);
+    assert_eq!(
+        fits.unwrap().unwrap().parent_handoff.as_deref(),
+        Some("h-2")
+    );
+    assert!(settle(Some(&asks(Some(&["src/a", "docs/a"]), None, None)), &two).is_err());
+    let blocked = [under("h-1", own, true)];
+    assert!(settle(None, &blocked).unwrap_err().contains("'progress'"));
+}
+
+#[test]
+fn an_edit_is_allowed_by_any_one_of_the_open_limits() {
+    let src = under("h-1", limit_on(&["src"]), false);
+    let docs = under("h-2", limit_on(&["docs"]), false);
+    let both = [src.clone(), docs.clone()];
+    assert!(allows_edit(&both, Some("src/a.rs")));
+    assert!(allows_edit(&both, Some("docs/a.md")));
+    assert!(!allows_edit(&both, Some("a.rs")));
+    assert!(!allows_edit(&both, None), "outside the repository");
+    let blocked = [under("h-1", limit_on(&["src"]), true), docs];
+    assert!(!allows_edit(&blocked, Some("src/a.rs")));
+    let review = HandoffAuthority {
+        read_only: true,
+        ..limit_on(&[])
+    };
+    assert!(!allows_edit(
+        &[under("h-3", review, false)],
+        Some("src/a.rs")
+    ));
+    let only_a_time = [under("h-4", limit_on(&[]), false)];
+    assert!(allows_edit(&only_a_time, None), "no limit on paths");
+    let why = refusal(&[src], "/r/a.rs");
+    for said in [
+        "/r/a.rs",
+        "h-1",
+        "src",
+        "'complete'",
+        "'fail'",
+        "1970-01-01T00:00:01Z",
+    ] {
+        assert!(why.contains(said), "{said}: {why}");
+    }
+}
+
+// ── on the record ────────────────────────────────────────────────────────────────────
+
+struct Repo(tempfile::TempDir);
+
+impl Repo {
+    fn new() -> Self {
+        let dir = crate::test_support::git_repo();
+        crate::test_support::trust_repo(dir.path());
+        let repo = Self(dir);
+        for (id, sid) in [(LEAD, None), (WORKER, Some(SID))] {
+            repo.register(id, sid, None, None);
+        }
+        repo
+    }
+
+    fn path(&self) -> &str {
+        self.0.path().to_str().unwrap()
+    }
+
+    fn register(&self, id: &str, sid: Option<&str>, role: Option<&str>, turn: Option<&str>) {
+        let base = PeerUpsert {
+            peer_id: Some(id.into()),
+            provider: "claude".into(),
+            surface: "external_cli".into(),
+            provider_session_id: sid.map(str::to_string),
+            role: role.map(str::to_string),
+            turn_state: turn.map(str::to_string),
+            worktree_path: self.path().to_string(),
+            ..Default::default()
+        };
+        upsert_peer(self.path(), base).unwrap();
+    }
+
+    fn lanes(&self) -> PathBuf {
+        lanes_dir_for_repo(self.path()).unwrap().1
+    }
+
+    fn offer(&self, id: &str, to: &str, authority: Option<AuthorityRequest>) -> AgentWorkHandoff {
+        let offer = WorkHandoffOffer {
+            handoff_id: Some(id.into()),
+            title: "title".into(),
+            summary: "summary".into(),
+            from_peer: LEAD.into(),
+            to_peer: to.into(),
+            files: paths(&["src/a.rs"]),
+            symbols: paths(&["run"]),
+            transfer_claims: true,
+            authority,
+            ..Default::default()
+        };
+        create_work_handoff(self.path(), MessageOrigin::Agent, offer)
+            .unwrap()
+            .0
+    }
+
+    fn to(
+        &self,
+        who: &HandoffActor,
+        id: &str,
+        next: HandoffStatus,
+    ) -> Result<AgentWorkHandoff, String> {
+        let origin = MessageOrigin::Agent;
+        transition_work_handoff_as(self.path(), origin, who, id, next, None, None)
+            .map(|(handoff, _)| handoff)
+            .map_err(CommandError::into_message)
+    }
+
+    fn end(
+        &self,
+        who: &HandoffActor,
+        id: &str,
+        next: HandoffStatus,
+    ) -> Result<RecordedResult, String> {
+        let check = ResultCheck::default();
+        record_handoff_result(self.path(), who, id, next, None, None, check)
+            .map(|recorded| recorded.expect("a record"))
+            .map_err(CommandError::into_message)
+    }
+
+    /// Rewrites the stored record of `id`, as another build or the time would.
+    fn rewrite(&self, id: &str, change: impl FnOnce(&mut serde_json::Value)) {
+        let path = self.lanes().join(HANDOFFS_FILE);
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let rows = state["handoffs"].as_array_mut().unwrap();
+        change(rows.iter_mut().find(|h| h["handoff_id"] == id).unwrap());
+        fs::write(&path, state.to_string()).unwrap();
+    }
+
+    fn limits_of(&self, session: &str) -> Vec<String> {
+        let common = self.0.path().join(".git");
+        let limits = limits_on_session(&common, session, now_epoch_ms()).unwrap();
+        limits.into_iter().map(|l| l.handoff_id).collect()
+    }
+
+    /// Who holds a claim on the offered file, in the lanes and in the file-claims log.
+    fn holders(&self) -> (Vec<String>, Vec<Option<String>>) {
+        let lanes = list_lanes(self.path())
+            .unwrap()
+            .into_iter()
+            .filter(|lane| lane.claimed_files.iter().any(|f| f == "src/a.rs"))
+            .map(|lane| lane.agent_id)
+            .collect();
+        let logged = crate::insights::claims::read_for_worktree(
+            self.0.path(),
+            crate::insights::claims::now_ms(),
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter(|row| row.path == "src/a.rs")
+        .map(|row| row.run_id)
+        .collect();
+        (lanes, logged)
+    }
+
+    fn claim(&self, agent: &str) {
+        let (files, symbols) = (paths(&["src/a.rs"]), paths(&["run"]));
+        register_or_update_lane(self.path(), agent, "main", None, &[], &files, &symbols).unwrap();
+    }
+}
+
+fn on_src() -> Option<AuthorityRequest> {
+    Some(asks(Some(&["src"]), None, None))
+}
+
+fn worker() -> HandoffActor {
+    HandoffActor {
+        peer_id: WORKER.into(),
+        session_id: Some(SID.into()),
+        proven: true,
+    }
+}
+
+#[test]
+fn a_limited_handoff_is_moved_only_by_an_agent_shown_to_be_its_own() {
+    let repo = Repo::new();
+    let offered = repo.offer("h-1", WORKER, on_src());
+    let authority = offered.authority.clone().unwrap();
+    assert_eq!(
+        offered.expires_at_ms,
+        Some(authority.expires_at_ms),
+        "work cannot start once its limit is over"
+    );
+    let named = HandoffActor::named(WORKER);
+    let sessionless = HandoffActor {
+        session_id: None,
+        ..worker()
+    };
+    for who in [&named, &sessionless] {
+        let why = repo.to(who, "h-1", HandoffStatus::Accepted).unwrap_err();
+        assert!(why.starts_with("handoff_unproven:"), "{why}");
+    }
+    let person = transition_work_handoff(
+        repo.path(),
+        MessageOrigin::Person,
+        "developer",
+        "h-1",
+        HandoffStatus::Accepted,
+        None,
+        None,
+    );
+    assert!(person
+        .unwrap_err()
+        .message()
+        .starts_with("handoff_unproven:"));
+    // Done before it was accepted, the work would have been under no limit.
+    let early = repo.end(&worker(), "h-1", HandoffStatus::Completed);
+    assert!(early.unwrap_err().starts_with("handoff_not_accepted:"));
+    assert!(repo.limits_of(SID).is_empty(), "nothing holds before it");
+
+    let accepted = repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+    assert_eq!(accepted.accepted_by.as_deref(), Some(WORKER));
+    assert_eq!(accepted.accepted_session.as_deref(), Some(SID));
+    assert_eq!(repo.limits_of(&SID.to_uppercase()), ["h-1"]);
+    assert!(repo.limits_of(OTHER_SID).is_empty());
+
+    for next in [HandoffStatus::Completed, HandoffStatus::Blocked] {
+        let spoofed = repo.end(&named, "h-1", next).unwrap_err();
+        assert!(spoofed.starts_with("handoff_unproven:"), "{spoofed}");
+    }
+    let offerer = repo.to(&HandoffActor::named(LEAD), "h-1", HandoffStatus::Cancelled);
+    assert!(offerer.unwrap_err().starts_with("handoff_unproven:"));
+
+    repo.end(&worker(), "h-1", HandoffStatus::Blocked).unwrap();
+    assert_eq!(repo.limits_of(SID), ["h-1"], "blocked holds on");
+    repo.to(&worker(), "h-1", HandoffStatus::InProgress)
+        .unwrap();
+    let done = repo
+        .end(&worker(), "h-1", HandoffStatus::Completed)
+        .unwrap();
+    assert_eq!(done.handoff.closed_by_peer.as_deref(), Some(WORKER));
+    assert_eq!(done.handoff.closed_by_proven, Some(true));
+    assert!(repo.limits_of(SID).is_empty(), "over with the handoff");
+}
+
+/// A handoff to a role can be taken by whoever holds it, and after that only by who took it.
+#[test]
+fn what_one_holder_of_a_role_accepted_another_cannot_end() {
+    let repo = Repo::new();
+    repo.register("claude:b1", Some(OTHER_SID), Some("builder"), None);
+    repo.register(WORKER, Some(SID), Some("builder"), None);
+    let second = HandoffActor {
+        peer_id: "claude:b1".into(),
+        session_id: Some(OTHER_SID.into()),
+        proven: true,
+    };
+    for (id, authority) in [("h-limit", on_src()), ("h-free", None)] {
+        repo.offer(id, "builder", authority);
+        repo.to(&worker(), id, HandoffStatus::Accepted).unwrap();
+        for next in [HandoffStatus::Completed, HandoffStatus::Failed] {
+            let why = repo.end(&second, id, next).unwrap_err();
+            assert!(why.starts_with("handoff_accepted_by_another:"), "{why}");
+        }
+        let why = repo.to(&second, id, HandoffStatus::InProgress).unwrap_err();
+        assert!(why.starts_with("handoff_accepted_by_another:"), "{why}");
+    }
+    // The one that took it goes on when it has given up the role.
+    repo.register(WORKER, Some(SID), Some("reviewer"), None);
+    repo.end(&worker(), "h-limit", HandoffStatus::Completed)
+        .unwrap();
+    // A handoff without limits keeps taking the word of a caller nothing is known of.
+    let named = repo.end(
+        &HandoffActor::named(WORKER),
+        "h-free",
+        HandoffStatus::Failed,
+    );
+    assert_eq!(named.unwrap().handoff.closed_by_proven, Some(false));
+}
+
+/// A caller nothing is known of may go by a role. That binds the handoff to none of its holders.
+#[test]
+fn a_handoff_accepted_under_a_role_stays_with_its_addressee() {
+    let repo = Repo::new();
+    repo.register(WORKER, Some(SID), Some("builder"), None);
+    repo.offer("h-1", WORKER, None);
+    let accepted = repo.to(
+        &HandoffActor::named("builder"),
+        "h-1",
+        HandoffStatus::Accepted,
+    );
+    assert_eq!(accepted.unwrap().accepted_by, None);
+    repo.end(&HandoffActor::named(WORKER), "h-1", HandoffStatus::Failed)
+        .unwrap();
+}
+
+#[test]
+fn a_limit_holds_to_its_last_millisecond_and_not_at_its_end() {
+    let repo = Repo::new();
+    repo.offer("h-1", WORKER, on_src());
+    let accepted = repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+    let end = accepted.authority.as_ref().unwrap().expires_at_ms;
+    let held = |now: u64| {
+        let one = std::slice::from_ref(&accepted);
+        authority_for_session(one, &[], Some(SID), None, now).len()
+    };
+    assert_eq!((held(end - 1), held(end), held(end + 1)), (1, 0, 0));
+    // The peer keeps its limit in a new session of its own.
+    let one = std::slice::from_ref(&accepted);
+    let renewed = authority_for_session(one, &[], Some(OTHER_SID), Some(WORKER), end - 1);
+    assert_eq!(renewed.len(), 1);
+}
+
+#[test]
+fn a_limited_agent_cannot_offer_more_than_it_has_under_any_name() {
+    let repo = Repo::new();
+    repo.offer("h-1", WORKER, on_src());
+    repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+    let offer = |from: &str, id: &str, authority: Option<AuthorityRequest>| {
+        let offer = WorkHandoffOffer {
+            handoff_id: Some(id.into()),
+            title: "title".into(),
+            summary: "summary".into(),
+            from_peer: from.into(),
+            to_peer: "claude:third".into(),
+            authority,
+            offerer_session: Some(SID.into()),
+            ..Default::default()
+        };
+        create_work_handoff(repo.path(), MessageOrigin::Agent, offer)
+            .map(|(handoff, _)| handoff.authority)
+            .map_err(CommandError::into_message)
+    };
+    for (n, from) in [WORKER, "claude:a-name-nobody-has"].into_iter().enumerate() {
+        let inherited = offer(from, &format!("h-in-{n}"), None).unwrap().unwrap();
+        assert_eq!(inherited.paths, ["src"]);
+        assert_eq!(inherited.parent_handoff.as_deref(), Some("h-1"));
+        let wider = offer(
+            from,
+            &format!("h-wide-{n}"),
+            Some(asks(Some(&["**"]), None, None)),
+        );
+        assert!(wider.unwrap_err().starts_with("authority_refused:"));
+    }
+    let rows = read_messages(repo.path(), None, 0).unwrap().messages;
+    assert!(
+        rows.iter().all(|m| !m.body.contains("h-wide")),
+        "a refused offer reaches nobody"
+    );
+    let row = rows.iter().find(|m| m.body.contains("h-in-0")).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&row.body).unwrap();
+    assert_eq!(body["authority"]["paths"], serde_json::json!(["src"]));
+
+    repo.end(&worker(), "h-1", HandoffStatus::Completed)
+        .unwrap();
+    assert_eq!(offer(WORKER, "h-after", None), Ok(None), "free again");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_limit_names_no_protected_path_and_none_that_leads_out() {
+    let repo = Repo::new();
+    std::os::unix::fs::symlink("/etc", repo.0.path().join("out")).unwrap();
+    for path in [
+        "out",
+        "out/passwd",
+        ".git/hooks",
+        ".mcp.json",
+        ".claude/settings.json",
+    ] {
+        let why = asks(Some(&[path]), None, None).checked(repo.0.path());
+        assert!(why.is_err_and(|why| why.contains("protected")), "{path}");
+    }
+    for minutes in [0, MAX_TTL_MINUTES + 1] {
+        assert!(asks(Some(&["src"]), None, Some(minutes))
+            .checked(repo.0.path())
+            .is_err());
+    }
+    assert!(asks(Some(&["src"]), None, Some(1))
+        .checked(repo.0.path())
+        .is_ok());
+}
+
+/// A record of a build without limits has none, and one that such a build stripped has none left:
+/// what is missing is never made up.
+#[test]
+fn a_record_without_the_field_has_no_limit() {
+    let repo = Repo::new();
+    repo.offer("h-old", WORKER, on_src());
+    repo.to(&worker(), "h-old", HandoffStatus::Accepted)
+        .unwrap();
+    assert_eq!(repo.limits_of(SID), ["h-old"]);
+    repo.rewrite("h-old", |row| {
+        let row = row.as_object_mut().unwrap();
+        for new in [
+            "authority",
+            "accepted_by",
+            "accepted_session",
+            "claims_moved",
+        ] {
+            row.remove(new);
+        }
+    });
+    assert!(repo.limits_of(SID).is_empty());
+    let stored = get_work_handoff(repo.path(), "h-old").unwrap().unwrap();
+    assert_eq!((stored.authority, stored.accepted_by), (None, None));
+    repo.end(
+        &HandoffActor::named(WORKER),
+        "h-old",
+        HandoffStatus::Completed,
+    )
+    .expect("held to what its record says");
+}
+
+/// A build without these fields carries what it does not know, up to a size and a count. The
+/// longest a record can have stays inside both, so that build drops no limit.
+#[test]
+fn an_older_build_has_room_for_the_largest_limit() {
+    let (name, id) = ("p".repeat(128), "h".repeat(64));
+    let each = (MAX_PATHS_JSON_BYTES - 2) / 2 - 3;
+    let authority = HandoffAuthority {
+        paths: clean_paths(&["a".repeat(each.min(MAX_PATH_BYTES)), "b".repeat(200)]).unwrap(),
+        read_only: true,
+        expires_at_ms: u64::MAX,
+        granted_by: name.clone(),
+        parent_handoff: Some(id),
+    };
+    let paths = serde_json::to_string(&authority.paths).unwrap().len();
+    let fields = serde_json::json!({
+        "authority": authority, "accepted_by": name, "accepted_session": name,
+        "closed_by_peer": name, "closed_by_proven": false, "claims_moved": true,
+    });
+    let largest = fields.to_string().len() - paths + MAX_PATHS_JSON_BYTES;
+    assert!(largest < extras::MAX_EXTRA_BYTES, "{largest}");
+    assert!(fields.as_object().unwrap().len() < extras::MAX_EXTRA_FIELDS);
+}
+
+#[test]
+fn limits_that_cannot_be_read_are_an_error_and_not_an_answer() {
+    let repo = Repo::new();
+    repo.offer("h-1", WORKER, on_src());
+    repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+    let common = repo.0.path().join(".git");
+    let look = |session: &str| limits_on_session(&common, session, now_epoch_ms());
+    assert!(look("").is_err(), "nobody to look up");
+    // A status of a newer build, on a handoff this session accepted under limits.
+    repo.rewrite("h-1", |row| row["status"] = "paused".into());
+    assert!(look(SID).is_err_and(|why| why.contains("h-1")));
+    assert_eq!(look(OTHER_SID), Ok(Vec::new()));
+    repo.rewrite("h-1", |row| row["status"] = "accepted".into());
+    // Its own session is on the record, so the registry is not needed for it.
+    fs::write(repo.lanes().join(PEERS_FILE), "{").unwrap();
+    assert_eq!(look(SID).unwrap().len(), 1);
+    assert!(look(OTHER_SID).is_err());
+    fs::write(repo.lanes().join(HANDOFFS_FILE), "{").unwrap();
+    assert!(look(SID).is_err());
+    fs::remove_file(repo.lanes().join(HANDOFFS_FILE)).unwrap();
+    assert_eq!(look(SID), Ok(Vec::new()), "no handoffs at all");
+}
+
+// ── claims ───────────────────────────────────────────────────────────────────────────
+
+fn held_by(name: &str) -> (Vec<String>, Vec<Option<String>>) {
+    (vec![name.to_string()], vec![Some(name.to_string())])
+}
+
+/// Offers and accepts `id`, which moves the offerer's claims to the worker.
+fn claims_moved(repo: &Repo, id: &str, authority: Option<AuthorityRequest>) {
+    repo.claim(LEAD);
+    repo.offer(id, WORKER, authority);
+    repo.to(&worker(), id, HandoffStatus::Accepted).unwrap();
+    assert_eq!(repo.holders(), held_by(WORKER));
+}
+
+#[test]
+fn claims_of_a_limited_handoff_go_back_when_it_ends() {
+    for (id, next) in [
+        ("h-done", HandoffStatus::Completed),
+        ("h-failed", HandoffStatus::Failed),
+    ] {
+        let repo = Repo::new();
+        claims_moved(&repo, id, on_src());
+        repo.end(&worker(), id, HandoffStatus::Blocked).unwrap();
+        assert_eq!(repo.holders(), held_by(WORKER), "blocked work may resume");
+        let ended = repo.end(&worker(), id, next).unwrap().handoff;
+        assert!(!ended.claims_moved);
+        assert_eq!(repo.holders(), held_by(LEAD), "{id}");
+        let lanes = list_lanes(repo.path()).unwrap();
+        let lead = lanes.iter().find(|l| l.agent_id == LEAD).unwrap();
+        assert_eq!(lead.claimed_symbols, ["run"]);
+    }
+    // By the transition path as well, and by a person.
+    let repo = Repo::new();
+    claims_moved(&repo, "h-person", on_src());
+    transition_work_handoff(
+        repo.path(),
+        MessageOrigin::Person,
+        "developer",
+        "h-person",
+        HandoffStatus::Cancelled,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(repo.holders(), held_by(LEAD));
+}
+
+/// Of two agents that hold the role a handoff is for, the one that accepted it has the claims.
+#[test]
+fn claims_of_a_limited_handoff_to_a_role_go_to_who_accepted_it_and_back() {
+    let repo = Repo::new();
+    repo.register("claude:b1", Some(OTHER_SID), Some("builder"), None);
+    repo.register(WORKER, Some(SID), Some("builder"), None);
+    repo.claim(LEAD);
+    repo.offer("h-1", "builder", on_src());
+    repo.to(&worker(), "h-1", HandoffStatus::Accepted).unwrap();
+    assert_eq!(repo.holders(), held_by(WORKER));
+    repo.end(&worker(), "h-1", HandoffStatus::Failed).unwrap();
+    assert_eq!(repo.holders(), held_by(LEAD));
+}
+
+#[test]
+fn claims_of_a_limited_handoff_go_back_once_its_time_has_passed() {
+    let repo = Repo::new();
+    claims_moved(&repo, "h-1", on_src());
+    repo.offer("h-before", "claude:c", None);
+    assert_eq!(repo.holders(), held_by(WORKER), "its time has not passed");
+    repo.rewrite("h-1", |row| row["authority"]["expires_at_ms"] = 1.into());
+    // Any handoff write will do, as with a lapsed offer.
+    repo.offer("h-after", "claude:c", None);
+    assert_eq!(repo.holders(), held_by(LEAD));
+    // Once: what the offerer does with them next is its own affair.
+    release_lane(repo.path(), LEAD).unwrap();
+    repo.offer("h-later", "claude:c", None);
+    assert!(repo.holders().0.is_empty());
+}
+
+#[test]
+fn claims_of_an_offerer_that_is_gone_are_released() {
+    let repo = Repo::new();
+    claims_moved(&repo, "h-1", on_src());
+    repo.register(LEAD, None, None, Some("exited"));
+    repo.end(&worker(), "h-1", HandoffStatus::Completed)
+        .unwrap();
+    assert_eq!(repo.holders(), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn claims_the_receiver_gave_to_another_stay_there() {
+    let repo = Repo::new();
+    claims_moved(&repo, "h-1", on_src());
+    repo.register("claude:third", Some(OTHER_SID), None, None);
+    transfer_claims_atomic(
+        repo.path(),
+        WORKER,
+        "claude:third",
+        &paths(&["src/a.rs"]),
+        &paths(&["run"]),
+        None,
+    )
+    .unwrap();
+    repo.end(&worker(), "h-1", HandoffStatus::Completed)
+        .unwrap();
+    assert_eq!(repo.holders(), held_by("claude:third"));
+}
+
+#[test]
+fn claims_of_a_handoff_without_limits_stay_with_its_receiver() {
+    let repo = Repo::new();
+    claims_moved(&repo, "h-1", None);
+    repo.end(&worker(), "h-1", HandoffStatus::Completed)
+        .unwrap();
+    assert_eq!(repo.holders(), held_by(WORKER));
+}

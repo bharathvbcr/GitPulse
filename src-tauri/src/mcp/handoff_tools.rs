@@ -9,7 +9,9 @@
 //! so mailbox deposit, hop accounting and wake are the ones every other peer message gets.
 
 use super::{a2a, parse, AgentHandoffArgs, AgentResultArgs, AgentSendArgs, HANDOFF_ACTIONS};
-use crate::engine::agent_bus::{self, HandoffStatus, MessageOrigin, WorkHandoffOffer};
+use crate::engine::agent_bus::{
+    self, AuthorityRequest, HandoffStatus, MessageOrigin, WorkHandoffOffer,
+};
 use crate::engine::handoff::{
     self, HandoffEnvelope, OpenHandoff, ResultEnvelope, ResultStatus, RESULT_KIND,
 };
@@ -88,6 +90,8 @@ pub(crate) struct OfferParams {
     pub handoff_id: Option<String>,
     pub transfer_claims: bool,
     pub include_change_brief: bool,
+    /// The limits the receiver works under once it accepts.
+    pub authority: Option<AuthorityRequest>,
     /// How the command that keeps the uncommitted work is judged.
     pub route: HostRoute,
 }
@@ -114,6 +118,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     let agent = p.origin == MessageOrigin::Agent;
     // The checkout the offerer works in, for a change brief that names no other.
     let mut registered_in: Option<String> = None;
+    let mut offerer_session: Option<String> = None;
     // The record, the envelope and the row all name the offerer by its peer id, so the peer that
     // offered as "reviewer" is found, and answers, at every later step.
     let from_peer = if agent {
@@ -124,6 +129,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         }
         let actor = a2a::require_actor(&p.repo_path, &p.from_peer)?;
         registered_in = actor.worktree_path;
+        offerer_session = actor.session_id;
         actor.peer_id
     } else {
         p.from_peer.clone()
@@ -191,6 +197,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         acceptance: acceptance.clone(),
         steps: p.steps.clone(),
         notes: p.notes.clone(),
+        authority: None,
     };
     // Validated and sized with a stand-in work_oid, before any snapshot or ref exists.
     let body = envelope.to_body()?;
@@ -252,6 +259,8 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             transfer_claims: p.transfer_claims,
             expires_at_ms: None,
             change_brief,
+            authority: p.authority.clone(),
+            offerer_session,
         },
     )
     .map_err(CommandError::into_message)
@@ -260,6 +269,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             handoff::drop_work_ref(repo, &handoff_id);
         }
     })?;
+    envelope.authority = record.authority.clone();
     a2a::notify_in_process_waiters();
     Ok(Offered {
         record,
@@ -306,7 +316,31 @@ pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
     out["work_ref"] = json!(envelope.work_ref);
     out["work_oid"] = json!(envelope.work_oid);
     out["envelope"] = serde_json::to_value(envelope).map_err(|e| e.to_string())?;
+    out["authority_enforcement"] = offered
+        .record
+        .authority
+        .as_ref()
+        .map_or(Value::Null, |_| authority_enforcement());
     Ok(out)
+}
+
+/// Where the limits of an offer hold, for the agent that relies on them.
+fn authority_enforcement() -> Value {
+    json!({
+        "holds_from": "the receiver accepts, until the handoff ends or its authority's expires_at_ms; a blocked handoff allows no edits",
+        "enforced": [
+            "file edits with the host's own tools in Claude Code, Codex and Cursor sessions that have Waylode's edit guard on (the collision-guard hook)",
+            "waylode_checkpoint_restore and waylode_resolve_conflicts",
+        ],
+        "not_enforced": [
+            "shell commands: what one will write can't be known from its text",
+            "Cursor's own Delete tool, which the edit guard does not see",
+            "Antigravity sessions, and any session whose Waylode hooks are off or not trusted",
+            "agents the receiver starts, unless it hands them work with waylode_agent_handoff",
+            "sessions guarded by an older Waylode build",
+        ],
+        "note": "This is a limit on the receiver, not a grant: it allows nothing the receiver's own host refuses",
+    })
 }
 
 fn required_text(value: &Option<String>, what: &str, action: &str) -> Result<String, String> {
@@ -359,6 +393,14 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
                 handoff_id: a.handoff_id.clone(),
                 transfer_claims: a.transfer_claims.unwrap_or(false),
                 include_change_brief: a.include_change_brief.unwrap_or(false),
+                authority: (a.authority_paths.is_some()
+                    || a.authority_read_only.is_some()
+                    || a.authority_ttl_minutes.is_some())
+                .then(|| AuthorityRequest {
+                    paths: a.authority_paths.clone(),
+                    read_only: a.authority_read_only,
+                    ttl_minutes: a.authority_ttl_minutes,
+                }),
                 route: HostRoute::tool(McpTool::AgentHandoff, a.force_ignored.unwrap_or(false)),
                 repo_path: a.repo_path.clone(),
             })
@@ -423,13 +465,13 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
     let id = required_text(&a.handoff_id, "handoff_id", action)?;
     let actor = actor_of(a, action)?;
     agent_bus::require_agent_sender(&actor).map_err(CommandError::into_message)?;
-    let actor = a2a::require_actor(&a.repo_path, &actor)?.peer_id;
+    let actor = a2a::require_actor(&a.repo_path, &actor)?.on_handoff();
     let next = match action {
         "accept" => HandoffStatus::Accepted,
         "decline" => HandoffStatus::Declined,
         _ => HandoffStatus::InProgress,
     };
-    let (record, message) = agent_bus::transition_work_handoff(
+    let (record, message) = agent_bus::transition_work_handoff_as(
         &a.repo_path,
         MessageOrigin::Agent,
         &actor,
@@ -457,7 +499,12 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
             let moved = agent_bus::execute_claim_transfer(agent_bus::ClaimTransferRequest {
                 repo_path: a.repo_path.clone(),
                 from_peer: record.from_peer.clone(),
-                to_peer: record.to_peer.clone(),
+                // As an offer that transfers them: under limits, to the peer that took the work.
+                to_peer: record
+                    .accepted_by
+                    .clone()
+                    .filter(|_| record.authority.is_some())
+                    .unwrap_or_else(|| record.to_peer.clone()),
                 files: record.files.clone(),
                 symbols: record.symbols.clone(),
                 worktree_path: a
@@ -466,7 +513,15 @@ fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
                     .or_else(|| record.worktree_path.clone()),
             })
             .map_err(CommandError::into_message)?;
-            Some(json!(moved))
+            let mut moved = json!(moved);
+            // The handoff is accepted and the claims moved, so this is no error of the call.
+            if let Err(error) = agent_bus::note_claims_moved(&a.repo_path, &id) {
+                moved["warning"] = json!(format!(
+                    "the claims will not go back to their offerer on their own when the handoff ends: {}",
+                    error.into_message()
+                ));
+            }
+            Some(moved)
         } else {
             None
         }
@@ -551,14 +606,69 @@ pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
     })
 }
 
-/// The one way a handoff's addressee ends it, or its offerer cancels it. The row is checked
-/// before anything is posted (authority from the stored offer, the head against the stored
-/// base, the done gate); the result row is posted through `waylode_agent_send`; the handoff's
+/// What a result answers, as it was stored.
+struct Answered {
+    record: Option<agent_bus::AgentWorkHandoff>,
+    offerer: String,
+    to: Option<String>,
+    base: Option<String>,
+    /// Whether the offer came with a snapshot of uncommitted work.
+    shared_work: bool,
+    /// What the result replies to, while the bus still has it.
+    reply_id: Option<String>,
+}
+
+impl Answered {
+    /// The handoff's record where there is one. A handoff whose record made room for a newer one
+    /// is known by the row it was offered with, and a kickoff by the newest row that asked.
+    fn find(repo_path: &str, handoff_id: &str) -> Result<Option<Self>, String> {
+        let record = agent_bus::get_work_handoff(repo_path, handoff_id)
+            .map_err(CommandError::into_message)?;
+        let offer = handoff::find_offer_row(repo_path, handoff_id)?;
+        if let Some(record) = record {
+            return Ok(Some(Self {
+                offerer: record.from_peer.clone(),
+                to: Some(record.to_peer.clone()),
+                base: record.base_commit.clone(),
+                shared_work: record.work_ref.is_some(),
+                reply_id: offer.and_then(|row| row.msg_id),
+                record: Some(record),
+            }));
+        }
+        let had_record = agent_bus::handoff_status(repo_path, handoff_id)
+            .map_err(CommandError::into_message)?
+            .is_some();
+        let row = match offer.filter(|_| had_record) {
+            Some(row) => Some(row),
+            None => handoff::find_handoff_message(repo_path, handoff_id)?,
+        };
+        Ok(row.map(|ask| Self {
+            record: None,
+            offerer: ask.from_agent.clone(),
+            to: ask.to_agent.clone(),
+            base: handoff::base_oid_from_body(&ask.body),
+            shared_work: handoff::had_work_ref(&ask.body),
+            reply_id: Some(
+                OpenHandoff {
+                    thread_key: handoff::thread_key(handoff_id),
+                    ask,
+                }
+                .reply_id(),
+            ),
+        }))
+    }
+}
+
+/// The one way a handoff's addressee ends it, or its offerer cancels it. It is checked before
+/// anything is posted (who may answer and the base commit from the handoff's record, the head
+/// against that base, the done gate). Only a kickoff, which has no record, is checked against the
+/// row that asked: any agent can post on a handoff's thread, so a row decides nothing else. the result row is posted through `waylode_agent_send`; the handoff's
 /// record then moves to the status the result reports (a record already past it stays, and
 /// `record_note` says so); a verified done or a cancellation drops the snapshot ref.
 pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
     gate(&p.repo_path, &p.from_peer)?;
-    let from_peer = a2a::require_actor(&p.repo_path, &p.from_peer)?.peer_id;
+    let who = a2a::require_actor(&p.repo_path, &p.from_peer)?.on_handoff();
+    let from_peer = who.peer_id.clone();
     handoff::validate_handoff_id(&p.handoff_id)?;
     let status = p.status;
     let envelope = ResultEnvelope {
@@ -572,19 +682,34 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
     };
     envelope.to_body()?;
 
-    let ask = handoff::find_handoff_message(&p.repo_path, &p.handoff_id)?.ok_or_else(|| {
+    let answered = Answered::find(&p.repo_path, &p.handoff_id)?.ok_or_else(|| {
         format!(
             "no handoff {} is on the bus (it may have been evicted); a result needs the handoff it answers",
             p.handoff_id
         )
     })?;
-    // Who may answer comes from the stored row (from_peer is self-asserted on this bus).
+    // Who may answer comes from what was stored (from_peer is self-asserted on this bus).
     let peers = agent_bus::list_stored_peers(&p.repo_path).map_err(CommandError::into_message)?;
-    let recipient = handoff::authorize_result(&ask, &peers, &from_peer, status)?;
-    let is_addressee = ask
-        .to_agent
-        .as_deref()
-        .is_some_and(|to| agent_bus::identity::acts_for(&peers, to, &from_peer));
+    let accepted = answered
+        .record
+        .as_ref()
+        .is_some_and(|record| agent_bus::authority::is_accepter(record, &peers, &who));
+    let recipient = if accepted {
+        answered.offerer.clone()
+    } else {
+        handoff::authorize_answer(
+            &answered.offerer,
+            answered.to.as_deref(),
+            &peers,
+            &from_peer,
+            status,
+        )?
+    };
+    let is_addressee = accepted
+        || answered
+            .to
+            .as_deref()
+            .is_some_and(|to| agent_bus::identity::acts_for(&peers, to, &from_peer));
     if status == ResultStatus::Cancelled && !is_addressee {
         // The offerer is cancelling: it may only while the handoff is open.
         if let Ok(Some(standing)) = agent_bus::handoff_status(&p.repo_path, &p.handoff_id) {
@@ -596,10 +721,16 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
             }
         }
     }
+    if let Some(record) = &answered.record {
+        // The same rule is applied again when the record is written. Here it keeps a refused
+        // result from being posted.
+        agent_bus::authorize_handoff_actor(record, &peers, &who, handoff_status_of(status))
+            .map_err(CommandError::into_message)?;
+    }
     let repo = Path::new(&p.repo_path);
-    // The base is read from the stored handoff row, never from the result.
-    let base = handoff::base_oid_from_body(&ask.body);
-    let shared_work = handoff::had_work_ref(&ask.body);
+    // The base is read from the stored handoff, never from the result.
+    let base = answered.base.clone();
+    let shared_work = answered.shared_work;
     let (verified, reasons, commits_ahead) = match (&envelope.head_oid, &base) {
         (Some(head), Some(base)) => {
             let check = handoff::verify_descends(repo, base, head)?;
@@ -637,24 +768,21 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
         return Err(format!("done is refused: {}", reasons.join("; ")));
     }
 
-    let opening = OpenHandoff {
-        thread_key: handoff::thread_key(&p.handoff_id),
-        ask: ask.clone(),
-    };
     let sent = send(
         &p.repo_path,
         &from_peer,
         &recipient,
         &envelope.to_body()?,
         RESULT_KIND,
-        &opening.thread_key,
+        &handoff::thread_key(&p.handoff_id),
         None,
-        Some(&opening.reply_id()),
+        answered.reply_id.as_deref(),
     )?;
     // The record follows the result row; a record that cannot be written is reported, never
     // allowed to undo a row that is already on the bus.
     let recorded = agent_bus::record_handoff_result(
         &p.repo_path,
+        &who,
         &p.handoff_id,
         handoff_status_of(status),
         Some(&envelope.summary),
@@ -839,6 +967,7 @@ pub(super) fn kickoff_body(p: &KickoffParts<'_>) -> Result<KickoffBody, String> 
                 acceptance: Vec::new(),
                 steps: vec![p.instructions.to_string()],
                 notes: None,
+                authority: None,
             };
             envelope.validate()?;
             serde_json::to_value(&envelope).map_err(|e| e.to_string())?
@@ -895,18 +1024,53 @@ pub(super) fn notify_delegator(
     };
     // The delegator named the task in one form and the worker may name it in another: the filed
     // key, or the board id that key maps to.
+    // A handoff with a record is what the record says. The rows on its thread can be anybody's.
+    let records = match agent_bus::list_work_handoffs(repo_path, None, None) {
+        Ok(records) => records,
+        Err(error) => return Some(json!({"notified": false, "error": error.into_message()})),
+    };
+    let record_of = |o: &OpenHandoff| records.iter().find(|r| r.handoff_id == o.handoff_id());
     let ask = open.into_iter().rev().find(|o| {
-        o.task_id().is_some_and(|t| {
+        let task = match record_of(o) {
+            Some(record) => record.task_id.clone(),
+            None => o.task_id(),
+        };
+        task.is_some_and(|t| {
             t == task_ref || t == item_id || intake::item_id(repository_id, &t) == item_id
         })
     })?;
+    let record = record_of(&ask);
     let failed = |error: String| {
         Some(json!({"notified": false, "error": error, "thread_key": ask.thread_key}))
     };
-    let Some(worker) = ask.ask.to_agent.clone() else {
+    let Some(worker) = record
+        .map(|r| r.accepted_by.clone().unwrap_or_else(|| r.to_peer.clone()))
+        .or_else(|| ask.ask.to_agent.clone())
+    else {
         return failed("the handoff names no worker to report as".into());
     };
-    let work_dir = ask.worktree_path().unwrap_or_else(|| repo_path.to_string());
+    let who = match a2a::require_actor(repo_path, &worker) {
+        Ok(actor) => actor.on_handoff(),
+        Err(error) => return failed(error),
+    };
+    let (delegator, base, work_dir, reply_id) = match record {
+        Some(record) => (
+            record.from_peer.clone(),
+            record.base_commit.clone(),
+            None,
+            handoff::find_offer_row(repo_path, &record.handoff_id)
+                .ok()
+                .flatten()
+                .and_then(|row| row.msg_id),
+        ),
+        None => (
+            ask.ask.from_agent.clone(),
+            handoff::base_oid_from_body(&ask.ask.body),
+            ask.worktree_path(),
+            Some(ask.reply_id()),
+        ),
+    };
+    let work_dir = work_dir.unwrap_or_else(|| repo_path.to_string());
     let head = handoff::try_head_oid(Path::new(&work_dir));
     let mut evidence = Vec::new();
     let mut status = if board_status == "done" && !held {
@@ -927,7 +1091,7 @@ pub(super) fn notify_delegator(
         format!("Task {task_ref} was handed to a person for review.")
     };
     let mut recorded_check = agent_bus::ResultCheck::default();
-    if let (Some(head), Some(base)) = (&head, handoff::base_oid_from_body(&ask.ask.body)) {
+    if let (Some(head), Some(base)) = (&head, base) {
         match handoff::verify_descends(Path::new(&work_dir), &base, head) {
             Ok(check) if check.verified => {
                 recorded_check = agent_bus::ResultCheck {
@@ -964,22 +1128,31 @@ pub(super) fn notify_delegator(
         summary: truncate_bytes(&text, handoff::MAX_SUMMARY_BYTES),
         evidence,
     };
+    if let Some(record) = record {
+        let allowed = agent_bus::list_stored_peers(repo_path).and_then(|peers| {
+            agent_bus::authorize_handoff_actor(record, &peers, &who, handoff_status_of(status))
+        });
+        if let Err(error) = allowed {
+            return failed(error.into_message());
+        }
+    }
     let sent = envelope.to_body().and_then(|body| {
         send(
             repo_path,
             &worker,
-            &ask.ask.from_agent,
+            &delegator,
             &body,
             RESULT_KIND,
             &ask.thread_key,
             Some(&format!("res-{}", ask.ask.seq)),
-            Some(&ask.reply_id()),
+            reply_id.as_deref(),
         )
     });
     if sent.is_ok() {
         // The record follows the result row, as it does for a result the worker reports itself.
         let _ = agent_bus::record_handoff_result(
             repo_path,
+            &who,
             &ask.handoff_id(),
             handoff_status_of(status),
             Some(&envelope.summary),
@@ -991,7 +1164,7 @@ pub(super) fn notify_delegator(
         Ok(delivery) => Some(json!({
             "notified": true,
             "thread_key": ask.thread_key,
-            "to_peer": ask.ask.from_agent,
+            "to_peer": delegator,
             "status": status.as_str(),
             "delivery_outcome": delivery["delivery_outcome"],
         })),

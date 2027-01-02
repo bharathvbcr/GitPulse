@@ -1024,6 +1024,7 @@ mod judged {
             handoff_id: Some(id.into()),
             transfer_claims: false,
             include_change_brief: false,
+            authority: None,
             route,
         }
     }

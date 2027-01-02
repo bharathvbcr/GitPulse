@@ -1190,6 +1190,7 @@ fn work_done_on_an_offer_the_clock_closed_still_counts() {
 
     let done = record_handoff_result(
         bus.repo(),
+        &HandoffActor::named("claude:b"),
         "h-late",
         HandoffStatus::Completed,
         Some("done"),
@@ -3421,8 +3422,15 @@ fn a_result_ends_a_dropped_handoff_that_only_the_clock_had_closed() {
     ]);
     bus.write(HANDOFFS_FILE, &state);
     let report = |id: &str, status: HandoffStatus| {
-        let recorded =
-            record_handoff_result(bus.repo(), id, status, None, None, ResultCheck::default());
+        let recorded = record_handoff_result(
+            bus.repo(),
+            &HandoffActor::named("claude:b"),
+            id,
+            status,
+            None,
+            None,
+            ResultCheck::default(),
+        );
         assert!(recorded.unwrap().is_none(), "there is no record");
         handoff_status(bus.repo(), id).unwrap().unwrap()
     };

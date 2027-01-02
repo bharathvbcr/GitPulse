@@ -1868,6 +1868,7 @@ mod tests {
             remote: None,
             closes: None,
             send_id: None,
+            caused_by: None,
         };
         sync_graft_inbox_message(&ask, None);
 
@@ -1902,6 +1903,7 @@ mod tests {
             remote: None,
             closes: None,
             send_id: None,
+            caused_by: None,
         };
         sync_graft_inbox_message(&reply, None);
 

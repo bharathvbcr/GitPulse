@@ -11,6 +11,7 @@
 //! - [`analyze`]: ranks what may have made a step fail. Pure.
 //! - [`trials`]: recorded replays, and when they support or refute a suspect.
 //! - [`report`]: the two together, as the answer a caller gets.
+//! - [`agent_rows`]: the ledger rows of messages and handoffs between agents.
 //!
 //! Three rules hold everywhere here:
 //!
@@ -21,6 +22,7 @@
 //! 3. **A trace narrows, it does not prove.** What the analyzer finds by reading is a suspect. Only
 //!    recorded replays that change one input support or refute it.
 
+pub mod agent_rows;
 pub mod analyze;
 pub mod collect;
 pub mod digest;

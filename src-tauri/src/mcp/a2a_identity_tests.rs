@@ -40,7 +40,7 @@ impl Agent {
     }
 
     /// Runs `tool` as this agent.
-    fn try_call(&self, tool: &str, args: Value) -> Result<Value, String> {
+    pub(super) fn try_call(&self, tool: &str, args: Value) -> Result<Value, String> {
         let _ancestor = TestAncestor::bind(self.process.pid());
         handle_tool_call(tool, &args)
     }

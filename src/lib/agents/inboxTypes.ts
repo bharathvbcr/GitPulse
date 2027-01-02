@@ -69,6 +69,17 @@ export interface ReconciledPeer {
   liveness_reason?: string;
 }
 
+/** What a handoff limits its receiver's edits to while it is open (Rust `HandoffAuthority`). */
+export interface HandoffAuthority {
+  /** Repository-relative patterns; absent is no limit on paths. */
+  paths?: string[];
+  read_only: boolean;
+  expires_at_ms: number;
+  granted_by: string;
+  /** The limited handoff its offerer worked under. */
+  parent_handoff?: string;
+}
+
 export interface AgentWorkHandoff {
   handoff_id: string;
   title: string;
@@ -99,6 +110,15 @@ export interface AgentWorkHandoff {
   created_at_ms: number;
   updated_at_ms: number;
   expires_at_ms?: number;
+  authority?: HandoffAuthority;
+  /** Who accepted it, and the session that peer was shown to hold. */
+  accepted_by?: string;
+  accepted_session?: string;
+  /** The agent that ended or blocked it, and whether its process showed it to be that agent. */
+  closed_by_peer?: string;
+  closed_by_proven?: boolean;
+  /** Claims went to the receiver and have not been given back. */
+  claims_moved?: boolean;
   /** Computed on read: nobody accepted the offer in time and the next write closes it. */
   lapsed?: boolean;
   thread_key: string;
@@ -245,6 +265,8 @@ export interface AgentBusMessage {
   closes?: number[];
   /** The same on every copy of a message sent on a thread to several agents at once. */
   send_id?: string;
+  /** The `msg_id` of the message this one answers. */
+  caused_by?: string;
 }
 
 export type BusMessage = AgentBusMessage;

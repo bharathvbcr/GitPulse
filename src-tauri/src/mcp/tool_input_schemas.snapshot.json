@@ -842,6 +842,25 @@
         "minLength": 1,
         "type": "string"
       },
+      "authority_paths": {
+        "description": "On 'offer', limit the receiver's edits to these repository-relative globs ('*', '?', '**'; a plain path is that file or everything in that folder) while the handoff is open. Needs a receiver whose session is registered. Under a limited handoff yourself, you can only offer less than you were given, and an offer without limits carries yours. The answer's authority_enforcement says where limits hold (each item at most 256 bytes, UTF-8)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "authority_read_only": {
+        "description": "On 'offer', the receiver may edit no files while the handoff is open, as for a review",
+        "type": "boolean"
+      },
+      "authority_ttl_minutes": {
+        "description": "On 'offer', how long the limits hold, counted from the offer (default 1440 when another authority argument is given)",
+        "maximum": 10080,
+        "minimum": 1,
+        "type": "integer"
+      },
       "base_commit": {
         "description": "An optional check on 'offer': when given it must be the sender's HEAD (full or abbreviated commit id). The base a result is verified against is always HEAD at offer time (at most 128 bytes, UTF-8)",
         "maxLength": 128,

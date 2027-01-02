@@ -480,6 +480,7 @@ fn store_answer(
     for message in &answer.messages {
         show_in_app_inbox(&lanes_dir, message);
     }
+    record_message_rows(repo_path, &lanes_dir, post.origin, &answer.messages);
     Ok(answer)
 }
 
@@ -597,5 +598,6 @@ pub fn withdraw_open_ask(
     for message in &done.messages {
         show_in_app_inbox(&lanes_dir, message);
     }
+    record_message_rows(repo_path, &lanes_dir, origin, &done.messages);
     Ok(done)
 }

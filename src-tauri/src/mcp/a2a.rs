@@ -2948,6 +2948,21 @@ pub(super) struct Actor {
     pub(super) labels: agent_bus::MessageLabels,
     /// The checkout the peer is registered in.
     pub(super) worktree_path: Option<String>,
+    /// Whether the caller's own process shows it to be this peer, and not only its word.
+    pub(super) proven: bool,
+    /// The provider session the caller provably holds, whichever name it gave for itself.
+    pub(super) session_id: Option<String>,
+}
+
+impl Actor {
+    /// Who moves a handoff, as its record is checked against.
+    pub(super) fn on_handoff(&self) -> agent_bus::HandoffActor {
+        agent_bus::HandoffActor {
+            peer_id: self.peer_id.clone(),
+            session_id: self.session_id.clone(),
+            proven: self.proven,
+        }
+    }
 }
 
 /// The peer `name` stands for, once [`refuse_spoofed_sender`] has let the caller use it: the
@@ -2985,11 +3000,20 @@ fn actor_among(caller: &CallerIdentity, reconciled: &[ReconciledPeer], name: &st
             peer_id: p.record.peer_id.clone(),
             labels: agent_bus::MessageLabels::of(&p.record),
             worktree_path: Some(p.record.worktree_path.clone()).filter(|w| !w.trim().is_empty()),
+            proven: is_caller(p),
+            session_id: p
+                .record
+                .provider_session_id
+                .clone()
+                .filter(|_| is_caller(p))
+                .or(proven_sid.clone()),
         },
         None => Actor {
             peer_id: name.to_string(),
             labels: agent_bus::MessageLabels::default(),
             worktree_path: None,
+            proven: false,
+            session_id: proven_sid.clone(),
         },
     }
 }
@@ -3003,6 +3027,35 @@ pub(super) fn require_actor(repo_path: &str, name: &str) -> Result<Actor, String
     refuse_spoofed_sender(&caller, &reconciled, name)?;
     agent_bus::require_agent_sender(name).map_err(CommandError::into_message)?;
     Ok(actor_among(&caller, &reconciled, name))
+}
+
+/// Refuses a tool that writes files of `checkout` for its caller where a limited handoff the caller
+/// works under does not allow it, as the edit guard does for its own edits. `file` is the one it
+/// writes, relative to the checkout; `None` is whichever it finds to write. Limits that cannot be
+/// read refuse nothing, here as there.
+pub(super) fn refuse_limited_write(checkout: &str, file: Option<&str>) -> Result<(), String> {
+    use agent_bus::authority::{allows_edit, has_limits, limits_on_session, refusal};
+    let Ok(common) = crate::engine::git_cli::resolve_git_common_dir(Path::new(checkout)) else {
+        return Ok(());
+    };
+    if !has_limits(&common) {
+        return Ok(());
+    }
+    let reconciled =
+        agent_bus::list_reconciled_peers(checkout).map_err(CommandError::into_message)?;
+    let now = agent_bus::now_epoch_ms();
+    let limits: Vec<_> = caller_sessions(&resolve_caller_identity(), &reconciled)
+        .iter()
+        .filter_map(|session| limits_on_session(&common, session, now).ok())
+        .flatten()
+        .collect();
+    if limits.is_empty() || allows_edit(&limits, file) {
+        return Ok(());
+    }
+    Err(refusal(
+        &limits,
+        file.unwrap_or("files this tool picks itself"),
+    ))
 }
 
 /// [`require_caller_is`] for a call that makes, moves or drops claims.
@@ -4489,6 +4542,7 @@ fn collect_deduped_peer_inbox(
                                     remote: imported,
                                     closes: None,
                                     send_id: None,
+                                    caused_by: None,
                                 },
                                 false,
                                 false,
@@ -4529,6 +4583,7 @@ fn collect_deduped_peer_inbox(
                                     remote: None,
                                     closes: None,
                                     send_id: None,
+                                    caused_by: None,
                                 },
                                 false,
                                 bus_seq > 0,
@@ -4556,6 +4611,7 @@ fn collect_deduped_peer_inbox(
                             remote: None,
                             closes: None,
                             send_id: None,
+                            caused_by: None,
                         },
                         false,
                         false,

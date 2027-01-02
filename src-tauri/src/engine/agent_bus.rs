@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod asks;
+pub(crate) mod authority;
 mod extras;
 pub mod identity;
 pub mod remote;
@@ -56,6 +57,7 @@ pub use asks::{
     answer_open_ask, post_persons_reply, withdraw_open_ask, AskAnswer, AskWithdrawal, PersonsReply,
     ReplyEnds,
 };
+pub use authority::{AuthorityRequest, HandoffActor, HandoffAuthority};
 use identity::{
     acts_for, answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
     first_free, fitted_peer_id, identity_token, is_sender, is_session_form, job_id_from,
@@ -677,6 +679,24 @@ pub struct AgentWorkHandoff {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    /// What its receiver may edit, and until when. Absent is no limit. See [`authority`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<HandoffAuthority>,
+    /// The peer that accepted it, and the session that peer's process was shown to hold. From then
+    /// on they are who may end it, and not every peer that answers to `to_peer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_session: Option<String>,
+    /// The agent that ended or blocked it, and whether its process showed it to be that agent.
+    /// Absent where a person or the clock did, and on records from before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_by_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_by_proven: Option<bool>,
+    /// Claims went to the receiver of this limited handoff and have not been given back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claims_moved: bool,
     /// Set on what a read returns, never stored: the offer's time has passed and the next write
     /// closes it. A read does not change the file, so it says so instead.
     #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
@@ -901,6 +921,10 @@ pub struct WorkHandoffOffer {
     pub expires_at_ms: Option<u64>,
     /// What the offerer had changed, to go with the offer row.
     pub change_brief: Option<ChangeBrief>,
+    /// The limits the offer asks for.
+    pub authority: Option<AuthorityRequest>,
+    /// The session the offering caller provably holds: an offer stays inside the limits of it.
+    pub offerer_session: Option<String>,
 }
 
 /// Request payload for atomic non-nested file/symbol claim transfer between two peers.
@@ -1153,6 +1177,9 @@ pub struct AgentBusMessage {
     /// earlier build's included, is a message of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<String>,
+    /// The `msg_id` of the message this one answers, when its sender named one and the bus had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caused_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4313,6 +4340,15 @@ fn append_bus_message_in_lock(
     lanes_dir: &Path,
     prepared: PreparedBusMessage,
 ) -> Result<AgentBusMessage, CommandError> {
+    append_or_find_in_lock(lanes_dir, prepared).map(|(message, _)| message)
+}
+
+/// [`append_bus_message_in_lock`], and whether the row is new: an exact retry gets the one stored
+/// before.
+fn append_or_find_in_lock(
+    lanes_dir: &Path,
+    prepared: PreparedBusMessage,
+) -> Result<(AgentBusMessage, bool), CommandError> {
     let messages_path = lanes_dir.join(MESSAGES_FILE);
     let mut state = load_messages_for_write(lanes_dir, &messages_path)?;
 
@@ -4351,7 +4387,7 @@ fn append_bus_message_in_lock(
                 differs.push("thread_key");
             }
             if differs.is_empty() {
-                return Ok(existing.clone());
+                return Ok((existing.clone(), false));
             }
             return Err(CommandError::from(format!(
                 "msg_id '{want_id}' {ANOTHER_PAYLOAD} (mismatched: {})",
@@ -4469,6 +4505,13 @@ fn append_bus_message_in_lock(
         asks::closed_by(rows, &peers.peers, &prepared)
     });
 
+    // Another host's id names a message of that host, so an import keeps none.
+    let caused_by = prepared
+        .reply_to_id
+        .as_deref()
+        .filter(|_| prepared.origin != MessageOrigin::RemoteAgent)
+        .filter(|id| message_index_by_id(&state.messages, id).is_some())
+        .map(str::to_string);
     let seq = state.next_seq.saturating_add(1);
     if seq > MAX_JSON_SAFE_SEQ {
         return Err(CommandError::from(format!(
@@ -4504,6 +4547,7 @@ fn append_bus_message_in_lock(
         remote: prepared.remote,
         closes,
         send_id: prepared.send_id,
+        caused_by,
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
@@ -4512,7 +4556,7 @@ fn append_bus_message_in_lock(
         CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
     })?;
 
-    Ok(msg)
+    Ok((msg, true))
 }
 
 /// The one writer behind [`post_thread_message`] and [`post_peer_message_in_reply_to`].
@@ -4560,10 +4604,62 @@ fn post_message_locked(
         .map(str::to_string);
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, true, || {
-        append_bus_message_in_lock(&lanes_dir, prepared)
-    })
-    .inspect(|stored| show_in_app_inbox(&lanes_dir, stored))
+    let (stored, is_new) = with_bus_lock(&lanes_dir, true, || {
+        append_or_find_in_lock(&lanes_dir, prepared)
+    })?;
+    show_in_app_inbox(&lanes_dir, &stored);
+    if is_new && !system_notice {
+        record_message_rows(repo_path, &lanes_dir, origin, [&stored]);
+    }
+    Ok(stored)
+}
+
+/// Writes the ledger rows of messages that were stored, and never fails the send. Call it after the
+/// bus lock is released. The steward's directives are the host's own and get none.
+fn record_message_rows<'a>(
+    repo_path: &str,
+    lanes_dir: &Path,
+    origin: MessageOrigin,
+    stored: impl IntoIterator<Item = &'a AgentBusMessage>,
+) {
+    if origin == MessageOrigin::SystemSteward {
+        return;
+    }
+    // Without the lock, as each file is replaced whole. One that cannot be read leaves its part of
+    // the row unsaid.
+    let peers: PeersState =
+        read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP).unwrap_or_default();
+    let handoffs: HandoffsState =
+        read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP).unwrap_or_default();
+    for message in stored {
+        crate::trace::agent_rows::record_message(
+            repo_path,
+            origin,
+            message,
+            &peers.peers,
+            &handoffs.handoffs,
+        );
+    }
+}
+
+/// Writes the ledger rows of handoffs as they now stand, like [`record_message_rows`]. `actor` is
+/// who moved them; nobody when the clock did.
+fn record_handoff_rows<'a>(
+    repo_path: &str,
+    lanes_dir: &Path,
+    origin: MessageOrigin,
+    actor: Option<&str>,
+    moved: impl IntoIterator<Item = &'a AgentWorkHandoff>,
+) {
+    let mut moved = moved.into_iter().peekable();
+    if moved.peek().is_none() {
+        return;
+    }
+    let peers: PeersState =
+        read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP).unwrap_or_default();
+    for handoff in moved {
+        crate::trace::agent_rows::record_handoff(repo_path, origin, actor, handoff, &peers.peers);
+    }
 }
 
 /// Adds a stored row to the app's own inbox: an ask opens an entry, and what ends the last ask of
@@ -8486,7 +8582,7 @@ fn sanitize_optional_list(
 }
 
 fn handoff_bus_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> serde_json::Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "handoff_id": handoff.handoff_id,
         "status": handoff.status.as_str(),
         "title": handoff.title,
@@ -8507,7 +8603,11 @@ fn handoff_bus_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> serde_json:
         "result_summary": handoff.result_summary,
         "transfer_claims": handoff.transfer_claims,
         "dirty_files_warning": handoff.dirty_files_warning,
-    })
+    });
+    if let Some(authority) = &handoff.authority {
+        body["authority"] = serde_json::json!(authority);
+    }
+    body
 }
 
 /// What a text of an update row ends with when the row could not hold all of it.
@@ -8849,7 +8949,7 @@ pub fn create_work_handoff(
             worktree_path.as_deref().unwrap_or(repo_path),
         ))
     });
-    let envelope_body = match &base_oid {
+    let envelope = match &base_oid {
         Some(base) => {
             let envelope = crate::engine::handoff::HandoffEnvelope {
                 v: crate::engine::handoff::ENVELOPE_VERSION,
@@ -8871,18 +8971,25 @@ pub fn create_work_handoff(
                 acceptance: acceptance.clone(),
                 steps: steps.clone(),
                 notes: notes.clone(),
+                authority: None,
             };
-            Some(envelope.to_body().map_err(CommandError::from)?)
+            envelope.to_body().map_err(CommandError::from)?;
+            Some(envelope)
         }
         None => None,
     };
     let base_commit = base_commit.or_else(|| base_oid.clone());
     let expires_at_ms = offer
         .expires_at_ms
-        .or_else(|| Some(now.saturating_add(HANDOFF_DEFAULT_TTL_MS)));
+        .unwrap_or_else(|| now.saturating_add(HANDOFF_DEFAULT_TTL_MS));
 
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let (handoff, msg) = with_bus_lock(&lanes_dir, true, || {
+    let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let asked = offer
+        .authority
+        .as_ref()
+        .map(|asked| asked.checked(&repo))
+        .transpose()?;
+    let (handoff, msg, closed, returned) = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
         let mut state = load_handoffs_for_write(&lanes_dir)?;
         if state.has_id(&handoff_id) {
@@ -8891,6 +8998,19 @@ pub fn create_work_handoff(
             )));
         }
         let peers: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP)?;
+        // A person works under nobody's limit.
+        let limits = if origin == MessageOrigin::Agent {
+            authority::authority_for_session(
+                &state.handoffs,
+                &peers.peers,
+                offer.offerer_session.as_deref(),
+                Some(&from_peer),
+                now,
+            )
+        } else {
+            Vec::new()
+        };
+        let authority = authority::settle(asked.as_ref(), &limits, &from_peer, now)?;
         let mut closed = close_lapsed_offers(&mut state, now);
         closed.extend(make_room_for_handoff(
             &mut state,
@@ -8928,7 +9048,18 @@ pub fn create_work_handoff(
             dirty_files_warning: Vec::new(),
             created_at_ms: now,
             updated_at_ms: now,
-            expires_at_ms,
+            // Work nobody took up by the end of its limit would be done under none.
+            expires_at_ms: Some(
+                authority
+                    .as_ref()
+                    .map_or(expires_at_ms, |a| a.expires_at_ms.min(expires_at_ms)),
+            ),
+            authority,
+            accepted_by: None,
+            accepted_session: None,
+            closed_by_peer: None,
+            closed_by_proven: None,
+            claims_moved: false,
             lapsed: false,
             thread_key: thread_key.clone(),
             // The widest there is, until the offer row gives the real one.
@@ -8942,9 +9073,13 @@ pub fn create_work_handoff(
             &mut state,
             &handoff_id,
         )?;
-        let body = envelope_body
-            .clone()
-            .unwrap_or_else(|| handoff_bus_body(&handoff, &from_peer).to_string());
+        let body = match envelope {
+            Some(mut envelope) => {
+                envelope.authority = handoff.authority.clone();
+                envelope.to_body().map_err(CommandError::from)?
+            }
+            None => handoff_bus_body(&handoff, &from_peer).to_string(),
+        };
         let mut prepared = prepare_bus_message(
             origin,
             &from_peer,
@@ -8967,15 +9102,20 @@ pub fn create_work_handoff(
         if let Some(stored) = state.handoffs.last_mut() {
             stored.seq = msg.seq;
         }
+        let returned = authority::return_moved_claims(&lanes_dir, repo_path, &mut state, now);
         let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
         write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
         })?;
         announce_closed_offers(&lanes_dir, &closed);
-        Ok((handoff, msg))
+        Ok((handoff, msg, closed, returned))
     })?;
 
+    authority::log_returned_claims(&repo, returned, now);
     show_in_app_inbox(&lanes_dir, &msg);
+    record_message_rows(repo_path, &lanes_dir, origin, [&msg]);
+    record_handoff_rows(repo_path, &lanes_dir, origin, Some(&from_peer), [&handoff]);
+    record_handoff_rows(repo_path, &lanes_dir, origin, None, &closed);
     Ok((handoff, msg))
 }
 
@@ -9001,10 +9141,33 @@ pub fn transition_work_handoff(
     result_summary: Option<&str>,
     head_commit: Option<&str>,
 ) -> Result<(AgentWorkHandoff, AgentBusMessage), CommandError> {
+    transition_work_handoff_as(
+        repo_path,
+        origin,
+        &HandoffActor::named(actor_peer),
+        handoff_id,
+        next_status,
+        result_summary,
+        head_commit,
+    )
+}
+
+/// [`transition_work_handoff`] by an actor of whom more than the name may be known. A handoff that
+/// carries limits is moved by no agent that is not shown to be who it says, and accepted by nobody
+/// but the session that will work under them.
+pub fn transition_work_handoff_as(
+    repo_path: &str,
+    origin: MessageOrigin,
+    who: &HandoffActor,
+    handoff_id: &str,
+    next_status: HandoffStatus,
+    result_summary: Option<&str>,
+    head_commit: Option<&str>,
+) -> Result<(AgentWorkHandoff, AgentBusMessage), CommandError> {
     if origin == MessageOrigin::Agent {
-        require_agent_sender(actor_peer)?;
+        require_agent_sender(&who.peer_id)?;
     }
-    let actor = sanitize_token("actor_peer", actor_peer, 128)?;
+    let actor = sanitize_token("actor_peer", &who.peer_id, 128)?;
     let clean_id = sanitize_token("handoff_id", handoff_id, 64)?;
     let clean_result = result_summary
         .map(str::trim)
@@ -9026,15 +9189,17 @@ pub fn transition_work_handoff(
             return Err(state.missing(&clean_id));
         };
 
+        let mut accepter = None;
         if origin == MessageOrigin::Agent {
             let peers_state: PeersState =
                 read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-            authorize_handoff_actor(
-                &state.handoffs[idx],
-                &peers_state.peers,
-                &actor,
-                next_status,
-            )?;
+            authorize_handoff_actor(&state.handoffs[idx], &peers_state.peers, who, next_status)?;
+            accepter = authority::accepter_named(&peers_state.peers, &actor);
+        } else if next_status == HandoffStatus::Accepted && state.handoffs[idx].authority.is_some()
+        {
+            return Err(CommandError::from(format!(
+                "handoff_unproven: handoff '{clean_id}' carries limits, so the agent that will work under them has to accept it itself"
+            )));
         }
 
         let current = state.handoffs[idx].status;
@@ -9049,12 +9214,13 @@ pub fn transition_work_handoff(
             close_by_ttl(&mut state.handoffs[idx], now);
             let mut closed = vec![state.handoffs[idx].clone()];
             closed.extend(close_lapsed_offers(&mut state, now));
+            let returned = authority::return_moved_claims(&lanes_dir, repo_path, &mut state, now);
             let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
             write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
             })?;
             announce_closed_offers(&lanes_dir, &closed);
-            return Ok(None);
+            return Ok((None, closed, returned));
         }
 
         let mut updated = state.handoffs[idx].clone();
@@ -9079,10 +9245,19 @@ pub fn transition_work_handoff(
             );
             updated.verified = Some(false);
             updated.commits_ahead = None;
+            let agent = (origin == MessageOrigin::Agent).then_some(who);
+            updated.closed_by_peer = agent.map(|_| actor.clone());
+            updated.closed_by_proven = agent.map(|who| who.proven);
         } else {
             updated.closed_by = None;
             updated.verified = None;
             updated.commits_ahead = None;
+            updated.closed_by_peer = None;
+            updated.closed_by_proven = None;
+        }
+        if next_status == HandoffStatus::Accepted && origin == MessageOrigin::Agent {
+            updated.accepted_by = accepter;
+            updated.accepted_session = who.session_id.clone().filter(|_| who.proven);
         }
         // Settled before the update is posted and the claims move: a refused one leaves nothing
         // behind.
@@ -9113,6 +9288,12 @@ pub fn transition_work_handoff(
             false,
             handoff_labels(&updated),
         )?;
+        // Under limits they go to the peer that took the work, which is who they come back from.
+        let receiver = updated
+            .accepted_by
+            .as_deref()
+            .filter(|_| updated.authority.is_some())
+            .unwrap_or(&updated.to_peer);
         let planned_transfer = if next_status == HandoffStatus::Accepted
             && updated.transfer_claims
             && (!updated.files.is_empty() || !updated.symbols.is_empty())
@@ -9121,7 +9302,7 @@ pub fn transition_work_handoff(
                 &lanes_dir,
                 repo_path,
                 &updated.from_peer,
-                &updated.to_peer,
+                receiver,
                 &updated.files,
                 &updated.symbols,
                 updated.worktree_path.as_deref(),
@@ -9137,10 +9318,15 @@ pub fn transition_work_handoff(
             .map(PlannedClaimTransfer::write)
             .transpose()?;
         updated.seq = msg.seq;
+        updated.claims_moved |= bus_transfer.is_some() && updated.authority.is_some();
         for stored in &mut state.handoffs {
             if stored.handoff_id == clean_id {
-                stored.seq = msg.seq;
+                *stored = updated.clone();
             }
+        }
+        let returned = authority::return_moved_claims(&lanes_dir, repo_path, &mut state, now);
+        if let Some(stored) = state.handoffs.iter().find(|h| h.handoff_id == clean_id) {
+            updated.claims_moved = stored.claims_moved;
         }
 
         let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
@@ -9148,8 +9334,11 @@ pub fn transition_work_handoff(
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
         })?;
         announce_closed_offers(&lanes_dir, &closed);
-        Ok(Some((updated, msg, bus_transfer)))
+        Ok((Some((updated, msg, bus_transfer)), closed, returned))
     })?;
+    let (moved, closed, returned) = moved;
+    authority::log_returned_claims(&repo, returned, now);
+    record_handoff_rows(repo_path, &lanes_dir, origin, None, &closed);
     let Some((mut handoff, msg, bus_transfer_opt)) = moved else {
         return Err(CommandError::from(format!(
             "handoff_lapsed: the offer '{clean_id}' passed its time limit before anyone accepted it and is now cancelled; ask for a new one"
@@ -9201,7 +9390,33 @@ pub fn transition_work_handoff(
 
     release_work_ref_if_ended(&repo, &handoff);
     show_in_app_inbox(&lanes_dir, &msg);
+    record_message_rows(repo_path, &lanes_dir, origin, [&msg]);
+    record_handoff_rows(repo_path, &lanes_dir, origin, Some(&actor), [&handoff]);
     Ok((handoff, msg))
+}
+
+/// Remembers that the claims of the limited handoff `handoff_id` were moved to its receiver after
+/// it was accepted, so that they come back as those of an accept do.
+pub(crate) fn note_claims_moved(repo_path: &str, handoff_id: &str) -> Result<(), CommandError> {
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, false, || {
+        let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
+        let mut state = load_handoffs_for_write(&lanes_dir)?;
+        let open = |h: &&mut AgentWorkHandoff| h.handoff_id == handoff_id && h.status.is_open();
+        let Some(handoff) = state
+            .handoffs
+            .iter_mut()
+            .find(open)
+            .filter(|h| h.authority.is_some())
+        else {
+            return Ok(());
+        };
+        handoff.claims_moved = true;
+        let bytes = encode_handoffs(&handoffs_path, &mut state, handoff_id)?;
+        write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
+            CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
+        })
+    })
 }
 
 /// The one place a handoff's snapshot ref is released when its record ends (completed, failed,
@@ -9214,15 +9429,18 @@ fn release_work_ref_if_ended(repo: &Path, handoff: &AgentWorkHandoff) {
     }
 }
 
-/// Whether `actor` may move `handoff` to `next`. The addressee moves it; the offerer may only
-/// cancel, and only while it is still open.
-fn authorize_handoff_actor(
+/// Whether `who` may move `handoff` to `next`. The addressee moves it, and once one peer accepted
+/// it only that one; the offerer may only cancel, and only while it is still open. Limits ask for
+/// more ([`authority::refuse_unbound`]).
+pub(crate) fn authorize_handoff_actor(
     handoff: &AgentWorkHandoff,
     peers: &[PeerRecord],
-    actor: &str,
+    who: &HandoffActor,
     next: HandoffStatus,
 ) -> Result<(), CommandError> {
-    let is_addressee = acts_for(peers, &handoff.to_peer, actor);
+    let actor = who.peer_id.trim();
+    let is_addressee =
+        acts_for(peers, &handoff.to_peer, actor) || authority::is_accepter(handoff, peers, who);
     let is_offerer = is_sender(peers, &handoff.from_peer, actor);
     if next == HandoffStatus::Cancelled && is_offerer && !is_addressee {
         if !handoff.status.is_open() {
@@ -9231,10 +9449,10 @@ fn authorize_handoff_actor(
                 handoff.status.as_str()
             )));
         }
-        return Ok(());
+        return authority::refuse_unproven(handoff, who);
     }
     if is_addressee {
-        return Ok(());
+        return authority::refuse_unbound(handoff, peers, who, next);
     }
     Err(CommandError::from(format!(
         "only the addressee ({}) may move this handoff to {}; {actor} is not it{}",
@@ -9269,8 +9487,10 @@ pub struct RecordedResult {
 /// addressee was at work without saying so. `Ok(None)` when no record exists (a kickoff row, a
 /// handoff older than the records, or one whose record made room: [`handoff_status`] knows it, and
 /// says what the result reported when only the clock had closed it and the result ends it).
+/// `who` is held to the record here, under the lock, whatever was checked before.
 pub fn record_handoff_result(
     repo_path: &str,
+    who: &HandoffActor,
     handoff_id: &str,
     next: HandoffStatus,
     summary: Option<&str>,
@@ -9291,6 +9511,7 @@ pub fn record_handoff_result(
     let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let now = now_epoch_ms();
     let mut ended_without_record = false;
+    let mut returned = Vec::new();
     let recorded = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
         let mut state = load_handoffs_for_write(&lanes_dir)?;
@@ -9313,6 +9534,8 @@ pub fn record_handoff_result(
             }
             return Ok(None);
         };
+        let peers: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP)?;
+        authorize_handoff_actor(&state.handoffs[idx], &peers.peers, who, next)?;
         let current = if state.handoffs[idx].ended_by_clock() {
             HandoffStatus::Offered
         } else {
@@ -9341,10 +9564,14 @@ pub fn record_handoff_result(
             updated.closed_by = Some(CLOSED_BY_AGENT_RESULT.to_string());
             updated.verified = Some(check.verified);
             updated.commits_ahead = check.commits_ahead;
+            updated.closed_by_peer = Some(who.peer_id.clone());
+            updated.closed_by_proven = Some(who.proven);
         }
         if updated != state.handoffs[idx] {
             updated.updated_at_ms = now;
             state.handoffs[idx] = updated.clone();
+            returned = authority::return_moved_claims(&lanes_dir, repo_path, &mut state, now);
+            updated.claims_moved = state.handoffs[idx].claims_moved;
             let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
             write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
@@ -9355,8 +9582,16 @@ pub fn record_handoff_result(
             note,
         }))
     })?;
+    authority::log_returned_claims(&repo, returned, now);
     if let Some(done) = recorded.as_ref().filter(|r| r.note.is_none()) {
         release_work_ref_if_ended(&repo, &done.handoff);
+        record_handoff_rows(
+            repo_path,
+            &lanes_dir,
+            MessageOrigin::Agent,
+            Some(&who.peer_id),
+            [&done.handoff],
+        );
     }
     if ended_without_record {
         crate::engine::handoff::drop_work_ref(&repo, &clean_id);
@@ -15426,6 +15661,7 @@ mod tests {
             remote: None,
             closes: None,
             send_id: None,
+            caused_by: None,
         }
     }
 
@@ -18643,6 +18879,7 @@ mod tests {
         assert!(
             record_handoff_result(
                 repo,
+                &HandoffActor::named("agy:worker"),
                 "no-such",
                 HandoffStatus::Failed,
                 None,
@@ -18655,6 +18892,7 @@ mod tests {
         );
         let blocked = record_handoff_result(
             repo,
+            &HandoffActor::named("agy:worker"),
             "h-res",
             HandoffStatus::Blocked,
             Some("waiting"),
@@ -18671,6 +18909,7 @@ mod tests {
         assert!(blocked.note.is_none());
         let done = record_handoff_result(
             repo,
+            &HandoffActor::named("agy:worker"),
             "h-res",
             HandoffStatus::Completed,
             Some("done"),
@@ -18687,6 +18926,7 @@ mod tests {
         assert_eq!(done.handoff.head_commit.as_deref(), Some("abc1234"));
         let late = record_handoff_result(
             repo,
+            &HandoffActor::named("agy:worker"),
             "h-res",
             HandoffStatus::Blocked,
             Some("late"),
@@ -18752,6 +18992,7 @@ mod tests {
         .unwrap();
         record_handoff_result(
             repo,
+            &HandoffActor::named("agy:worker"),
             "h-auth",
             HandoffStatus::Completed,
             None,
@@ -18829,6 +19070,7 @@ mod tests {
 
         let verified = record_handoff_result(
             repo,
+            &HandoffActor::named("agy:worker"),
             "h-agent",
             HandoffStatus::Completed,
             Some("done"),
@@ -18904,6 +19146,7 @@ mod tests {
 
         record_handoff_result(
             repo,
+            &HandoffActor::named("agy:worker"),
             "r-result",
             HandoffStatus::Failed,
             None,

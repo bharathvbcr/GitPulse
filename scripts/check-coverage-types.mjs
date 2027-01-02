@@ -454,6 +454,7 @@ export const CONTRACTS = Object.freeze([
   { label: "daemon-status", rustPath: rust("daemon_lock.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["DaemonStatus"] },
   // Agent Inbox & Coordination Bus IPC contracts.
   { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },
+  { label: "agent-handoff-authority", rustPath: rust("engine", "agent_bus", "authority.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["HandoffAuthority"] },
   { label: "agent-bus-remote", rustPath: rust("engine", "agent_bus", "remote.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["RemoteOrigin"] },
   { label: "agent-change-brief", rustPath: rust("insights", "change_brief.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["ChangeBrief", "BriefFile", "BriefSymbol", "BriefImpact", "BriefFreshness", "BriefCollision", "BriefCollisions"] },
   { label: "launch-preflight", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("insights", "preflightTypes.ts"), structs: ["RadarScanError", "PreflightClaimHit", "PreflightDirtyHit", "PreflightSemanticHit", "PreflightOdbHit", "PreflightBranchDivergence", "LaunchPreflightVerdict"] },

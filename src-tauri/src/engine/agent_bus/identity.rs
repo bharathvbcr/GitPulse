@@ -302,7 +302,7 @@ pub(super) fn peer_named<'a>(peers: &'a [PeerRecord], name: &str) -> Option<&'a 
 /// the row and no time on the role. So the word is nobody's but a peer's that has it as its own
 /// name, and an agent that wrote under its role is not told apart from one that took that role
 /// later ([`role_sender_note`]).
-pub(super) fn peer_of_its_own_name<'a>(
+pub(crate) fn peer_of_its_own_name<'a>(
     peers: &'a [PeerRecord],
     name: &str,
 ) -> Option<&'a PeerRecord> {
