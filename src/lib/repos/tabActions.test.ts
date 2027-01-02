@@ -26,6 +26,7 @@ function buildHarness(paths: readonly { path: string; group?: string | null }[],
     workspace: emptyWorkspace(),
     sessions: {},
     workspaceError: null,
+    errorNotice: null,
   };
   for (const item of paths) {
     const opened = openTab(internal.workspace, item.path, OPTIONS, { activate: true });
@@ -480,6 +481,7 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
       workspace: emptyWorkspace(),
       sessions: {},
       workspaceError: null,
+      errorNotice: null,
     };
     const sessionBook = createSessionBook((a, b) => sameRepo(a, b, OPTIONS));
     let openEpoch = 0;

@@ -361,19 +361,22 @@ describe("App overlay wiring", () => {
     expect(postMountSource).toContain("interfaceStore.subscribe");
   });
 
-  it("forwards repoStore.error without tracking the diagnostics/toast/setError writes", () => {
+  it("forwards repoStore.errorNotice without tracking the diagnostics/toast/clearErrorNotice writes or clearing persistent repoStore.error", () => {
     const { script } = scriptAndTemplate(source);
     expect(script).toMatch(/import\s*\{[^}]*\buntrack\b[^}]*\}\s*from\s*"svelte"/);
-    const start = script.indexOf("const err = repoError;");
+    const start = script.indexOf("const notice = repoErrorNotice;");
     expect(start).toBeGreaterThan(-1);
-    const effect = script.slice(script.lastIndexOf("$effect", start), start + 280);
+    const effect = script.slice(script.lastIndexOf("$effect", start), start + 300);
     expect(effect).toContain("untrack(() => {");
     // The Diagnostics write goes through mirrorUserFacingError, which skips the
     // internal-fault sentence describeError already recorded.
     expect(effect.indexOf("mirrorUserFacingError(")).toBeGreaterThan(-1);
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("mirrorUserFacingError("));
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("toastStore.error"));
-    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("repoStore.setError(null)"));
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(
+      effect.indexOf("repoStore.clearErrorNotice(notice.id)"),
+    );
+    expect(effect).not.toContain("repoStore.setError(null)");
   });
 
   it("catches up the harness journal only on a genuine repository path change", () => {

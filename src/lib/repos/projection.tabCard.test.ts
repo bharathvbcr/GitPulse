@@ -36,6 +36,7 @@ function stateWith(sessions: ReturnType<typeof createSession>[], activeId: strin
     },
     sessions: Object.fromEntries(sessions.map((session) => [session.id, session])),
     workspaceError: null,
+    errorNotice: null,
   };
 }
 
