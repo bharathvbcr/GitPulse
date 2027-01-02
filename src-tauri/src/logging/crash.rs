@@ -2263,7 +2263,7 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 search: Box::new(|| Ok(b"[]".to_vec())),
                 create: Box::new(|| {
-                    Ok(b"https://github.com/bharathvbcr/GitPulse/issues/9\n".to_vec())
+                    Ok(b"https://github.com/bharathvbcr/WayLode/issues/9\n".to_vec())
                 }),
             }
         }
@@ -2336,7 +2336,7 @@ mod tests {
         assert_eq!(
             out,
             PostOutcome {
-                url: "https://github.com/bharathvbcr/GitPulse/issues/9".into(),
+                url: "https://github.com/bharathvbcr/WayLode/issues/9".into(),
                 already_posted: false
             }
         );
@@ -2362,7 +2362,7 @@ mod tests {
         let (d, s, m) = ready();
         let mut gh = Gh::new();
         gh.search = Box::new(|| {
-            Ok(br#"[{"number":4,"title":"t","url":"https://github.com/bharathvbcr/GitPulse/issues/4","state":"OPEN"}]"#.to_vec())
+            Ok(br#"[{"number":4,"title":"t","url":"https://github.com/bharathvbcr/WayLode/issues/4","state":"OPEN"}]"#.to_vec())
         });
         let run = |a: &[&str], t| gh.run(a, t);
         let out = post_in(
@@ -2373,7 +2373,7 @@ mod tests {
         )
         .unwrap();
         assert!(out.already_posted);
-        assert_eq!(out.url, "https://github.com/bharathvbcr/GitPulse/issues/4");
+        assert_eq!(out.url, "https://github.com/bharathvbcr/WayLode/issues/4");
         assert_eq!(gh.creates(), 0, "no second issue");
         assert_eq!(pending(d.path()), Loaded::Absent);
     }
@@ -2502,7 +2502,7 @@ mod tests {
         );
     }
 
-    const HIT_7: &str = r#"[{"number":7,"title":"t","url":"https://github.com/bharathvbcr/GitPulse/issues/7","state":"OPEN"}]"#;
+    const HIT_7: &str = r#"[{"number":7,"title":"t","url":"https://github.com/bharathvbcr/WayLode/issues/7","state":"OPEN"}]"#;
 
     #[test]
     fn a_plus_one_comment_goes_through_the_same_gate_and_consumes_the_marker() {
@@ -2730,7 +2730,7 @@ mod tests {
         assert_eq!(down.duplicates.status, DuplicateStatus::Unavailable);
         assert!(down.duplicates.reason.is_some() && down.duplicates.hits.is_empty());
         gh.search = Box::new(|| {
-            Ok(br#"[{"number":4,"title":"t","url":"https://github.com/bharathvbcr/GitPulse/issues/4","state":"OPEN"}]"#.to_vec())
+            Ok(br#"[{"number":4,"title":"t","url":"https://github.com/bharathvbcr/WayLode/issues/4","state":"OPEN"}]"#.to_vec())
         });
         let run = |a: &[&str], t| gh.run(a, t);
         let found = preflight_in(&ctx(&d, &s, &run, "2-2"), &signature(&m)).unwrap();

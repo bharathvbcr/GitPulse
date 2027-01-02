@@ -75,7 +75,7 @@ fi
 INSTALL_TIMEOUT="${DEVMAP_INSTALL_TIMEOUT:-1800}"
 DOWNLOAD_TIMEOUT="${DEVMAP_DOWNLOAD_TIMEOUT:-120}"
 RAW_BASE_ENV="${WAYLODE_RAW_BASE:-${GITPULSE_RAW_BASE:-}}"
-RAW_BASE="${RAW_BASE_ENV:-https://raw.githubusercontent.com/bharathvbcr/GitPulse/main}"
+RAW_BASE="${RAW_BASE_ENV:-https://raw.githubusercontent.com/bharathvbcr/WayLode/main}"
 DEVCOUNCIL_GIT="https://github.com/bharathvbcr/DevCouncil"
 DEVMAP_VERSION="${DEVMAP_VERSION:-v0.3.2}"
 DEVMAP_RELEASE_BASE="${DEVMAP_RELEASE_BASE:-https://github.com/bharathvbcr/DevCouncil/releases/download}"

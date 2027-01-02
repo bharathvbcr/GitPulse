@@ -27,6 +27,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   (resolution epoch 51), and some Go import links change. While a worktree record cannot
   be read, only a program you cannot change is run, and a `.devcouncil` in your home
   folder no longer makes the folders under it one project.
+- **Waylode's repository is now `bharathvbcr/WayLode`.** Downloads, updates, the install
+  scripts and their signature checks use that address. Links to the old one still
+  lead there.
+- **On a Mac, Waylode now needs Apple silicon.** The app, the command-line packages and
+  updates are no longer built for Intel Macs, and the install script says so. The Mac
+  files are named `_aarch64` instead of `_universal`.
 
 ### Added
 
@@ -820,9 +826,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `extensions.relativeWorktrees`; it stays after the worktree is removed, and Git
   older than 2.48 then refuses to open the repository. The undo steps are in
   `docs/ZERO_COPY_AGENTIC_WORKTREES.md`.
-- **The release workflow.** The tests run beside the platform builds, the two macOS
-  architectures compile side by side, and each platform has a time limit of its own. The
-  build jobs hold no token, and nothing is uploaded to the release before the tests have
+- **The release workflow.** The tests run beside the platform builds, and each
+  platform has a time limit of its own. The build jobs hold no token, and nothing is uploaded to the release before the tests have
   passed. The workflow attaches the checksums and SBOMs itself; GitHub refused them
   before.
 - **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** The mobile app's

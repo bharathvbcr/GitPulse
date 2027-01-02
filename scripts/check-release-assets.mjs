@@ -59,7 +59,7 @@ function unlessNightly(version, name) {
 /**
  * These are the installers emitted by the current five-runner matrix: twelve
  * for a stable release, ten for a beta (no rpm, see {@link rpmFor}). macOS
- * universal DMG and app archive; Linux RPM/AppImage/deb on x86_64 and
+ * DMG and app archive, for Apple silicon only; Linux RPM/AppImage/deb on x86_64 and
  * aarch64; and Windows MSI/NSIS on x64 and arm64. The ARM names are the Tauri
  * bundler's own arch spellings (deb/NSIS/MSI `arm64`, RPM/AppImage
  * `aarch64`), not a convention chosen here.
@@ -78,9 +78,9 @@ function unlessNightly(version, name) {
  */
 export const PLATFORM_INSTALLERS = Object.freeze({
   "macos-latest": (version) => [
-    `Waylode_${version}_universal.dmg`,
-    `Waylode_${version}_universal.app.tar.gz`,
-    ...unlessNightly(version, `Waylode_${version}_universal.pkg`),
+    `Waylode_${version}_aarch64.dmg`,
+    `Waylode_${version}_aarch64.app.tar.gz`,
+    ...unlessNightly(version, `Waylode_${version}_aarch64.pkg`),
   ],
   "ubuntu-22.04": (version) => [
     ...rpmFor(version, `Waylode-${version}-1.x86_64.rpm`), `Waylode_${version}_amd64.AppImage`, ...unlessNightly(version, `Waylode_${version}_amd64.deb`),
@@ -131,7 +131,6 @@ export const HEADLESS_CLI_ARCHIVES = Object.freeze({
   "x86_64-unknown-linux-musl": (version) => `waylode-cli-${version}-x86_64-unknown-linux-musl.tar.gz`,
   "aarch64-unknown-linux-musl": (version) => `waylode-cli-${version}-aarch64-unknown-linux-musl.tar.gz`,
   "aarch64-apple-darwin": (version) => `waylode-cli-${version}-aarch64-apple-darwin.tar.gz`,
-  "x86_64-apple-darwin": (version) => `waylode-cli-${version}-x86_64-apple-darwin.tar.gz`,
   "x86_64-pc-windows-msvc": (version) => `waylode-cli-${version}-x86_64-pc-windows-msvc.zip`,
   "aarch64-pc-windows-msvc": (version) => `waylode-cli-${version}-aarch64-pc-windows-msvc.zip`,
 });
@@ -196,7 +195,6 @@ export const PLATFORM_SUITE_ARCHIVES = Object.freeze({
   "x86_64-unknown-linux-musl": (version) => [`waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz`],
   "aarch64-unknown-linux-musl": (version) => [`waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz`],
   "aarch64-apple-darwin": (version) => [`waylode-suite-${version}-aarch64-apple-darwin.tar.gz`],
-  "x86_64-apple-darwin": (version) => [`waylode-suite-${version}-x86_64-apple-darwin.tar.gz`],
   "x86_64-pc-windows-msvc": (version) => [`waylode-suite-${version}-x86_64-pc-windows-msvc.zip`],
   "aarch64-pc-windows-msvc": (version) => [`waylode-suite-${version}-aarch64-pc-windows-msvc.zip`],
 });
@@ -386,8 +384,7 @@ export function releaseArtifactNames() {
 
 /**
  * Platform key to installer asset name, per version, in the plugin's
- * `{os}-{arch}-{installer}` form. The macOS archive is universal, so both Mac
- * architectures name it. Every signed installer has a key: the plugin answers
+ * `{os}-{arch}-{installer}` form. macOS has Apple silicon only. Every signed installer has a key: the plugin answers
  * TargetsNotFound on a machine whose installer has none. The MSI keys exist
  * only for a stable release: an MSI install is only auto-updated stable to
  * stable.
@@ -398,8 +395,7 @@ export function releaseArtifactNames() {
 export function platformAssets(version) {
   /** @type {Record<string, string>} */
   const keys = {
-    "darwin-aarch64-app": `Waylode_${version}_universal.app.tar.gz`,
-    "darwin-x86_64-app": `Waylode_${version}_universal.app.tar.gz`,
+    "darwin-aarch64-app": `Waylode_${version}_aarch64.app.tar.gz`,
     "windows-x86_64-nsis": `Waylode_${version}_x64-setup.exe`,
     "windows-aarch64-nsis": `Waylode_${version}_arm64-setup.exe`,
     "linux-x86_64-appimage": `Waylode_${version}_amd64.AppImage`,
@@ -807,12 +803,11 @@ export function declaredBinaryNames(cargoToml) {
 
 /** Bounds on what one bundle may cost to open. */
 const MAX_BUNDLE_BYTES = 512 * 1024 * 1024;
-/** A universal app with five fat binaries unpacks to roughly 150 MB; this is a gzip-bomb ceiling, not a target. */
+/** The macOS app unpacks to roughly 150 MB or less; this is a gzip-bomb ceiling, not a target. */
 const MAX_UNPACKED_BYTES = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES = 100_000;
 const EXTRACT_TIMEOUT_MS = 120_000;
 
-const MACHO_FAT_MAGIC = 0xcafebabe;
 const MACHO_MAGIC_64 = 0xfeedfacf;
 const MACHO_FILETYPE_EXECUTE = 2;
 const MACHO_CPU_ARM64 = 0x0100000c;
@@ -1231,63 +1226,47 @@ function judgeTarSourceMaps(entries) {
 }
 
 /**
- * Validates a universal fat Mach-O header and slice bounds against the file size.
+ * A released macOS program is a thin 64-bit arm64 executable. A universal file
+ * is refused too: it would carry an Intel half nobody built or tested.
  *
  * @param {Buffer} header
- * @param {number} totalSize
  * @returns {string | null}
  */
-function judgeUniversalMachOHeader(header, totalSize) {
-  if (header.length < 8 || header.readUInt32BE(0) !== MACHO_FAT_MAGIC) return "wrong-arch";
-  const count = header.readUInt32BE(4);
-  const headerEnd = 8 + count * 20;
-  if (count === 0 || count > 8 || headerEnd > header.length || headerEnd > totalSize) return "wrong-arch";
-  const cpus = [];
-  for (let index = 0; index < count; index += 1) {
-    const at = 8 + index * 20;
-    const offset = header.readUInt32BE(at + 8);
-    const size = header.readUInt32BE(at + 12);
-    if (size === 0 || offset < headerEnd || offset + size > totalSize) return "wrong-arch";
-    cpus.push(header.readUInt32BE(at));
-  }
-  const unique = new Set(cpus);
-  return unique.size === 2 && unique.has(MACHO_CPU_ARM64) && unique.has(MACHO_CPU_X86_64) && cpus.length === 2 ? null : "wrong-arch";
+function judgeArm64MachOHeader(header) {
+  const ok = header.length >= 16
+    && header.readUInt32LE(0) === MACHO_MAGIC_64
+    && header.readUInt32LE(4) === MACHO_CPU_ARM64
+    && header.readUInt32LE(12) === MACHO_FILETYPE_EXECUTE;
+  return ok ? null : "wrong-arch";
 }
 
-/**
- * A universal Mach-O must carry exactly an arm64 and an x86_64 slice, each
- * inside the file and past the fat header.
- *
- * @param {TarEntry} entry
- */
-function judgeUniversalMachO(entry) {
-  return judgeUniversalMachOHeader(entry.data, entry.data.length);
+/** @param {TarEntry} entry */
+function judgeArm64MachO(entry) {
+  return judgeArm64MachOHeader(entry.data);
 }
 
 /**
  * Checks a Mach-O executable on disk without reading the whole binary into memory.
- * When `requireUniversal` is true, requires a fat arm64+x86_64 header; otherwise
- * also accepts a thin 64-bit arm64 or x86_64 `MH_EXECUTE` slice for local builds.
+ * When `requireArm64` is true it must be what a release ships; otherwise a local
+ * build for an Intel Mac is accepted as well.
  *
  * @param {string} filePath
  * @param {number} fileSize
- * @param {boolean} requireUniversal
+ * @param {boolean} requireArm64
  * @returns {string | null}
  */
-function judgeMachOFile(filePath, fileSize, requireUniversal) {
+function judgeMachOFile(filePath, fileSize, requireArm64) {
   const fd = openSync(filePath, "r");
   try {
     const head = Buffer.alloc(Math.min(fileSize, 4096));
     const bytesRead = readSync(fd, head, 0, head.length, 0);
     const sample = head.subarray(0, bytesRead);
-    if (sample.length >= 8 && sample.readUInt32BE(0) === MACHO_FAT_MAGIC) {
-      return judgeUniversalMachOHeader(sample, fileSize);
-    }
+    if (judgeArm64MachOHeader(sample) === null) return null;
     if (
-      !requireUniversal
+      !requireArm64
       && sample.length >= 16
       && sample.readUInt32LE(0) === MACHO_MAGIC_64
-      && (sample.readUInt32LE(4) === MACHO_CPU_ARM64 || sample.readUInt32LE(4) === MACHO_CPU_X86_64)
+      && sample.readUInt32LE(4) === MACHO_CPU_X86_64
       && sample.readUInt32LE(12) === MACHO_FILETYPE_EXECUTE
     ) {
       return null;
@@ -1601,7 +1580,7 @@ function inspectWindowsInstaller(archive, format, arch, binaries, workDir, extra
  */
 
 /**
- * @typedef {{ asset: string, format: "app-tar" | "deb" | "msi" | "nsis", arch: "universal" | "x64" | "arm64" }} BundleSpec
+ * @typedef {{ asset: string, format: "app-tar" | "deb" | "msi" | "nsis", arch: "x64" | "arm64" }} BundleSpec
  */
 
 /**
@@ -1615,7 +1594,7 @@ export function bundleSpecs(version) {
   /** @type {BundleSpec[]} */
   const specs = [];
   for (const [platform, names] of Object.entries(PLATFORM_INSTALLERS)) {
-    const arch = platform.endsWith("-arm") ? "arm64" : platform.startsWith("macos-") ? "universal" : "x64";
+    const arch = platform.endsWith("-arm") || platform.startsWith("macos-") ? "arm64" : "x64";
     for (const asset of names(version)) {
       if (asset.endsWith(".app.tar.gz")) specs.push({ asset, format: "app-tar", arch });
       else if (asset.endsWith(".deb")) specs.push({ asset, format: "deb", arch });
@@ -1701,7 +1680,7 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
               ...judgeTarSourceMaps(entries),
             ];
             for (const [index, binary] of binaries.entries()) {
-              found.push(...judgeTarBinary(entries, wanted[index], binary, judgeUniversalMachO));
+              found.push(...judgeTarBinary(entries, wanted[index], binary, judgeArm64MachO));
             }
           }
         } else {
@@ -1730,13 +1709,13 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
  * every declared `[[bin]]` as an executable Mach-O under `Contents/MacOS/`, and no
  * `.map` files or `sourceMappingURL` references anywhere inside the bundle.
  *
- * @param {{ appPath: string, binaries: string[], universal?: boolean, maxUnpackedBytes?: number, expectedVersion?: string, expectedIdentifier?: string }} input
+ * @param {{ appPath: string, binaries: string[], requireArm64?: boolean, maxUnpackedBytes?: number, expectedVersion?: string, expectedIdentifier?: string }} input
  * @returns {{ ok: boolean, invalid: boolean, violations: string[] }}
  */
 export function inspectAppBundle({
   appPath,
   binaries,
-  universal = false,
+  requireArm64 = false,
   maxUnpackedBytes = MAX_UNPACKED_BYTES,
   expectedVersion,
   expectedIdentifier,
@@ -1781,7 +1760,7 @@ export function inspectAppBundle({
       else if (entry.size === 0) violations.push(`empty: ${binary}`);
       else if ((entry.mode & 0o111) === 0) violations.push(`not-executable: ${binary}`);
       else {
-        const problem = judgeMachOFile(entry.full, entry.size, universal);
+        const problem = judgeMachOFile(entry.full, entry.size, requireArm64);
         if (problem) violations.push(`${problem}: ${binary}`);
       }
     }
@@ -2060,12 +2039,12 @@ export function inspectHeadlessBundle({ archivePath, platform, maxUnpackedBytes 
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, headlessBundle: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, verifySignatures: string | null, scope: "all" | "macos" | "windows" | "linux", gpgVerify: boolean, requireAuthenticode: boolean, windowsDeclaredUnsigned: boolean }} */
-  const options = { tag: null, jsonPath: null, bundles: null, headlessBundle: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, verifySignatures: null, scope: "all", gpgVerify: false, requireAuthenticode: false, windowsDeclaredUnsigned: false };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, headlessBundle: string | null, platform: string | null, contents: string | null, app: string | null, arm64: boolean, bundleArgs: string | null, verifySignatures: string | null, scope: "all" | "macos" | "windows" | "linux", gpgVerify: boolean, requireAuthenticode: boolean, windowsDeclaredUnsigned: boolean }} */
+  const options = { tag: null, jsonPath: null, bundles: null, headlessBundle: null, platform: null, contents: null, app: null, arm64: false, bundleArgs: null, verifySignatures: null, scope: "all", gpgVerify: false, requireAuthenticode: false, windowsDeclaredUnsigned: false };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
-    if (flag === "--universal") {
-      options.universal = true;
+    if (flag === "--arm64") {
+      options.arm64 = true;
       continue;
     }
     if (flag === "--gpg-verify") {
@@ -2108,7 +2087,7 @@ function parseArgs(argv) {
     return options;
   }
   if (options.bundleArgs !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.headlessBundle || options.platform || options.contents || options.app || options.universal) {
+    if (options.tag || options.jsonPath || options.bundles || options.headlessBundle || options.platform || options.contents || options.app || options.arm64) {
       throw new Error("--bundle-args cannot be combined with another option");
     }
     return options;
@@ -2119,7 +2098,7 @@ function parseArgs(argv) {
     }
     return options;
   }
-  if (options.universal) throw new Error("--universal requires --app");
+  if (options.arm64) throw new Error("--arm64 requires --app");
   if (options.contents !== null) {
     if (!options.tag) throw new Error("--contents needs --tag");
     if (options.jsonPath || options.bundles || options.headlessBundle || options.platform) throw new Error("--contents cannot be combined with --json, --bundles, --headless-bundle or --platform");
@@ -2165,7 +2144,7 @@ export function usage() {
       { flag: "--bundles <json> --platform <label>", description: "instead: check one runner's tauri-action artifactPaths against the installers it must upload, at the src-tauri/tauri.conf.json version" },
       { flag: "--headless-bundle <path> --platform <label>", description: "instead: inspect a headless Linux .tar.gz bundle for exactly the four headless ELF binaries matching <label> (ubuntu-22.04 or ubuntu-22.04-arm) and no GUI binary or source maps" },
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
-      { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
+      { flag: "--app <path> [--arm64]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps (with --arm64, each built for Apple silicon alone, as released)" },
       { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
       { flag: "--verify-signatures <dir> --tag <tag>", description: "instead: verify macOS .pkg, Linux .asc GPG signatures, and OS-level signatures in <dir> before release upload (optional: --scope all|macos|windows|linux, --gpg-verify, --require-authenticode, or --windows-declared-unsigned to assert no Windows installer carries any Authenticode signature; the two are exclusive)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
@@ -2207,7 +2186,7 @@ export function main(argv = process.argv.slice(2)) {
       const result = inspectAppBundle({
         appPath: options.app,
         binaries: declaredBinaryNames(cargo),
-        universal: options.universal,
+        requireArm64: options.arm64,
         expectedVersion,
         expectedIdentifier,
       });

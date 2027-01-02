@@ -4,15 +4,15 @@
 # Tauri's macOS bundler copies every [[bin]] into Contents/MacOS, then signs
 # them in manifest order — main binary first. codesign treats that file as the
 # bundle executable once Info.plist is in place, and every other Mach-O in
-# the same directory is nested code that must already be signed. After lipo
-# those helpers have no signature, so the main-binary sign dies with
+# the same directory is nested code that must already be signed. A helper
+# without a signature makes the main-binary sign die with
 # `code object is not signed at all / In subcomponent: …/<helper>`.
 #
 # `scripts/tauri.mjs` puts this directory first on PATH for darwin builds, so
 # this wrapper runs instead of /usr/bin/codesign. It signs every sibling that
 # Cargo.toml declares, with the same identity and flags Tauri passed, then
 # the invocation Tauri actually asked for. The helper list is derived, never
-# written down — the same stale-list failure the lipo shim already closed.
+# written down, so a helper added later cannot be missed.
 set -euo pipefail
 
 self_dir=$(cd "$(dirname "$0")" && pwd -P)
