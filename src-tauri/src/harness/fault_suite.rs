@@ -18,8 +18,7 @@
 //! 8. `soak`: sustained reconnects + RPC load measuring RSS, open FDs, and recovery latency.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -492,35 +491,39 @@ pub fn run_suite(config: &FaultSuiteConfig) -> Result<FaultSuiteReport, String> 
     }
 }
 
-fn read_binary_version(binary: &Path) -> String {
-    match Command::new(binary).arg("--version").output() {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(" | ")
-        }
-        Ok(out) => format!("exit {}", out.status),
-        Err(e) => format!("error: {e}"),
-    }
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_impl {
     use super::*;
     use crate::harness::hosted::{self, HostPaths, HostPlan};
+    use crate::harness::protocol::{
+        OP_HELLO, OP_SERVE_STATUS, OP_SERVE_TAKEOVER, OP_WORK_ENHANCEMENTS_CONFIGURATION,
+    };
     use crate::harness::sidecar::ProfileConnection;
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
-    use std::process::{Child, Stdio};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    fn read_binary_version(binary: &Path) -> String {
+        match Command::new(binary).arg("--version").output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            }
+            Ok(out) => format!("exit {}", out.status),
+            Err(e) => format!("error: {e}"),
+        }
+    }
 
     const SESSIONS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
@@ -993,7 +996,7 @@ CREATE TABLE IF NOT EXISTS schedules (
                 .handshake()
                 .map_err(|e| format!("handshake 2 after SIGKILL: {}", e.message()))?;
             let _ = conn2
-                .call("work.enhancements.configuration", json!({}))
+                .call(OP_WORK_ENHANCEMENTS_CONFIGURATION, json!({}))
                 .map_err(|e| format!("post-recovery rpc failed: {}", e.message()))?;
             let recovery_ms = rec_start.elapsed().as_millis() as u64;
             let rec2 = hosted_record(&paths)?;
@@ -1065,7 +1068,7 @@ CREATE TABLE IF NOT EXISTS schedules (
 
             // Second client connects while conn1 holds controller -> E_CONTROLLER_BUSY.
             let (mut s2, mut r2) = connect_raw(&paths.socket, Duration::from_secs(5))?;
-            let busy = raw_rpc(&mut s2, &mut r2, "busy-1", "hello", json!({}))?;
+            let busy = raw_rpc(&mut s2, &mut r2, "busy-1", OP_HELLO, json!({}))?;
             if busy["ok"].as_bool() != Some(false)
                 || busy["error"]["code"].as_str() != Some("E_CONTROLLER_BUSY")
             {
@@ -1074,12 +1077,12 @@ CREATE TABLE IF NOT EXISTS schedules (
             }
 
             // Explicit handover via serve.takeover.
-            let takeover = raw_rpc(&mut s2, &mut r2, "take-1", "serve.takeover", json!({}))?;
+            let takeover = raw_rpc(&mut s2, &mut r2, "take-1", OP_SERVE_TAKEOVER, json!({}))?;
             if takeover["ok"].as_bool() != Some(true) {
                 kill_and_wait(pid1, libc::SIGTERM, Duration::from_secs(3));
                 return Err(format!("serve.takeover failed: {takeover}"));
             }
-            let st_s2 = raw_rpc(&mut s2, &mut r2, "st-s2", "serve.status", json!({}))?;
+            let st_s2 = raw_rpc(&mut s2, &mut r2, "st-s2", OP_SERVE_STATUS, json!({}))?;
             if st_s2["result"]["controller"].as_bool() != Some(true) {
                 kill_and_wait(pid1, libc::SIGTERM, Duration::from_secs(3));
                 return Err(format!(
@@ -1100,7 +1103,7 @@ CREATE TABLE IF NOT EXISTS schedules (
                 .handshake()
                 .map_err(|e| format!("handshake after disconnect: {}", e.message()))?;
             let _ = conn2
-                .call("work.enhancements.configuration", json!({}))
+                .call(OP_WORK_ENHANCEMENTS_CONFIGURATION, json!({}))
                 .map_err(|e| format!("rpc after re-adoption failed: {}", e.message()))?;
             let recovery_ms = rec_start.elapsed().as_millis() as u64;
             let rec2 = hosted_record(&paths)?;
@@ -1291,7 +1294,7 @@ CREATE TABLE IF NOT EXISTS schedules (
                 .map_err(|e| format!("connect slow client: {e:?}"))?;
             let _ = slow.set_write_timeout(Some(Duration::from_secs(2)));
             for i in 0..64 {
-                let req = json!({"id": format!("slow-{i}"), "op": "serve.status", "params": {}});
+                let req = json!({"id": format!("slow-{i}"), "op": OP_SERVE_STATUS, "params": {}});
                 if writeln!(slow, "{req}").is_err() {
                     break;
                 }
@@ -1301,7 +1304,7 @@ CREATE TABLE IF NOT EXISTS schedules (
             // Primary Waylode ProfileConnection must stay responsive while slow client is stalled.
             let op_start = Instant::now();
             for i in 0..10 {
-                conn.call("work.enhancements.configuration", json!({}))
+                conn.call(OP_WORK_ENHANCEMENTS_CONFIGURATION, json!({}))
                     .map_err(|e| format!("primary conn blocked at iter {i}: {}", e.message()))?;
             }
             let elapsed_ms = op_start.elapsed().as_millis() as u64;
@@ -1529,7 +1532,7 @@ CREATE TABLE IF NOT EXISTS schedules (
             }
 
             // Daemon must remain responsive to serve.status after write failure.
-            let status_ok = raw_rpc(&mut s, &mut r, "fd-st", "serve.status", json!({}))
+            let status_ok = raw_rpc(&mut s, &mut r, "fd-st", OP_SERVE_STATUS, json!({}))
                 .map(|v| v["ok"].as_bool() == Some(true))
                 .unwrap_or(false);
 
@@ -1628,7 +1631,7 @@ CREATE TABLE IF NOT EXISTS schedules (
                 libc::kill(pid as i32, libc::SIGCONT);
             }
 
-            let st = raw_rpc(&mut s, &mut r, "sw-status", "serve.status", json!({}))?;
+            let st = raw_rpc(&mut s, &mut r, "sw-status", OP_SERVE_STATUS, json!({}))?;
             let recovery_ms = wake_start.elapsed().as_millis() as u64;
             if st["ok"].as_bool() != Some(true) {
                 return Err(format!("serve.status after SIGCONT failed: {st}"));
@@ -1776,7 +1779,7 @@ CREATE TABLE IF NOT EXISTS schedules (
                 latencies.push(cycle_start.elapsed().as_millis() as u64);
 
                 for _ in 0..4 {
-                    match conn.call("work.enhancements.configuration", json!({})) {
+                    match conn.call(OP_WORK_ENHANCEMENTS_CONFIGURATION, json!({})) {
                         Ok(_) => rpc_calls += 1,
                         Err(_) => rpc_errors += 1,
                     }
