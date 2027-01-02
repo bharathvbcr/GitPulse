@@ -478,10 +478,13 @@ pub struct SolverFrontier {
 /// Output of a converged [`LaneSolver::solve_incremental_prefix`] pass.
 #[derive(Debug, Clone)]
 pub struct PrefixSolveResult {
-    /// Newly solved rows covering `new_prefix ++ cached_rows[0..converged_at_old_row]`.
+    /// Newly solved rows covering `new_prefix ++ cached_rows[replaced_old_prefix..converged_at_old_row]`.
     pub prefix_rows: Vec<VisualCommitRow>,
-    /// Number of newly prepended commits (`new_prefix.len()`).
+    /// Number of newly prepended/condensed prefix rows (`new_prefix.len()`).
     pub added_count: usize,
+    /// Number of leading rows in `cached_rows` replaced by `new_prefix`
+    /// (`0` for uncoarsened prefix prepends; `cut_row` for condensed boundary splices).
+    pub replaced_old_prefix: usize,
     /// Row index in `cached_rows` where active lanes and boundary reservations
     /// converged; `cached_rows[converged_at_old_row..kept_suffix_end]` is reused
     /// verbatim with shifted row indices.
@@ -1640,6 +1643,8 @@ impl LaneSolver {
         self.solve_incremental_prefix_source(
             prefix,
             &DenseCachedRows(cached_rows),
+            0,
+            None,
             max_commits,
             hint,
             old_mainline_id,
@@ -1669,6 +1674,8 @@ impl LaneSolver {
                 segments: cached_segments,
                 max_end_prefix: cached_max_end_prefix,
             },
+            0,
+            None,
             max_commits,
             hint,
             old_mainline_id,
@@ -1692,6 +1699,8 @@ impl LaneSolver {
         self.solve_incremental_prefix_source(
             prefix,
             session,
+            0,
+            None,
             max_commits,
             hint,
             old_mainline_id,
@@ -1699,10 +1708,39 @@ impl LaneSolver {
         )
     }
 
+    /// Replaces `session[0..replace_old_prefix]` with `prefix` and converges
+    /// into `session[replace_old_prefix..kept_suffix_end]`, used by bounded
+    /// boundary re-condensation on coarsened and linear-collapsed sessions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_incremental_prefix_replacing_session(
+        &mut self,
+        prefix: &[RawCommitNode],
+        session: &crate::graph::SolvedGraphSession,
+        replace_old_prefix: usize,
+        kept_suffix_end: usize,
+        hint: &MainlineHint,
+        old_mainline_id: Option<&str>,
+        frontier: Option<&SolverFrontier>,
+    ) -> Option<PrefixSolveResult> {
+        self.solve_incremental_prefix_source(
+            prefix,
+            session,
+            replace_old_prefix,
+            Some(kept_suffix_end),
+            usize::MAX,
+            hint,
+            old_mainline_id,
+            frontier,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn solve_incremental_prefix_source<C: CachedPrefixSource>(
         &mut self,
         prefix: &[RawCommitNode],
         cached: &C,
+        replace_old_prefix: usize,
+        explicit_kept_suffix_end: Option<usize>,
         max_commits: usize,
         hint: &MainlineHint,
         old_mainline_id: Option<&str>,
@@ -1715,7 +1753,7 @@ impl LaneSolver {
         }
         let k = prefix.len();
         let m = cached.len();
-        if k == 0 || m == 0 || max_commits == 0 || k >= max_commits {
+        if k == 0 || m == 0 || max_commits == 0 {
             return None;
         }
         if let Some(f) = frontier {
@@ -1723,12 +1761,24 @@ impl LaneSolver {
                 return None;
             }
         }
-        let old_mainline_id = old_mainline_id?;
-        let m_kept = m.min(max_commits - k);
-        if m_kept == 0 {
+        let m_kept = match explicit_kept_suffix_end {
+            Some(end) => {
+                if end > m || replace_old_prefix >= end {
+                    return None;
+                }
+                end
+            }
+            None => {
+                if k >= max_commits {
+                    return None;
+                }
+                m.min(max_commits - k)
+            }
+        };
+        if m_kept == 0 || replace_old_prefix >= m_kept {
             return None;
         }
-        let scan_limit = m_kept.min(MAX_PREFIX_CONVERGENCE_ROWS);
+        let scan_limit = m_kept.min(replace_old_prefix.saturating_add(MAX_PREFIX_CONVERGENCE_ROWS));
 
         let mut prefix_row_of: FxHashMap<&str, usize> =
             FxHashMap::with_capacity_and_hasher(k, Default::default());
@@ -1738,17 +1788,34 @@ impl LaneSolver {
             }
         }
 
-        let mut cached_prefix_map: FxHashMap<&str, usize> =
-            FxHashMap::with_capacity_and_hasher(scan_limit, Default::default());
-        for idx in 0..scan_limit {
+        // Preserve prior-row hints for surviving rows inside the replaced prefix
+        // (`0..replace_old_prefix`) so condensed boundary re-solves match full
+        // `solve_sparse_with_row_hints` bit-for-bit.
+        let mut old_prefix_hints: FxHashMap<&str, LaneHint> =
+            FxHashMap::with_capacity_and_hasher(replace_old_prefix, Default::default());
+        for idx in 0..replace_old_prefix {
+            let old_row = cached.row(idx);
+            if !old_row.id.is_empty() {
+                old_prefix_hints.entry(old_row.id).or_insert(LaneHint {
+                    column: old_row.lane,
+                    color: old_row.color_index,
+                });
+            }
+        }
+
+        let mut cached_prefix_map: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(
+            scan_limit - replace_old_prefix,
+            Default::default(),
+        );
+        for idx in replace_old_prefix..scan_limit {
             let id = cached.row(idx).id;
             if !id.is_empty() {
                 cached_prefix_map.entry(id).or_insert(idx);
             }
         }
 
-        // Verify no duplicate IDs between prefix and cached window, and find the
-        // deepest row in `cached` referenced by any parent of `prefix`.
+        // Verify no duplicate IDs between prefix and cached suffix, and find the
+        // deepest row in `cached[replace_old_prefix..]` referenced by any parent of `prefix`.
         let mut max_attach_old_row: Option<usize> = None;
         for (i, commit) in prefix.iter().enumerate() {
             if cached_prefix_map.contains_key(commit.id.as_str()) {
@@ -1775,13 +1842,18 @@ impl LaneSolver {
             }
         }
 
-        // Verify mainline continuity: the new mainline must either stay anchored
-        // at `old_mainline_id` or extend strictly forward through `prefix` into
-        // `old_mainline_id`.
-        let old_ml_row = *cached_prefix_map.get(old_mainline_id)?;
-        if !cached.row(old_ml_row).is_mainline {
-            return None;
-        }
+        // Verify mainline continuity: the new mainline must reach the topmost
+        // `is_mainline` anchor in `cached[replace_old_prefix..scan_limit]`.
+        let old_ml_row = if replace_old_prefix == 0 {
+            let old_mainline_id = old_mainline_id?;
+            let r = *cached_prefix_map.get(old_mainline_id)?;
+            if !cached.row(r).is_mainline {
+                return None;
+            }
+            r
+        } else {
+            (replace_old_prefix..scan_limit).find(|&idx| cached.row(idx).is_mainline)?
+        };
         let lookup_combined = |id: &str| -> Option<usize> {
             if id.is_empty() {
                 return None;
@@ -1789,13 +1861,18 @@ impl LaneSolver {
             if let Some(&r) = prefix_row_of.get(id) {
                 return Some(r);
             }
-            cached_prefix_map.get(id).map(|&r| k + r)
+            cached_prefix_map
+                .get(id)
+                .map(|&r| k + (r - replace_old_prefix))
         };
         let first_parent_combined = |row: usize| -> Option<usize> {
             let parent = if row < k {
                 prefix[row].parent_ids.first()?
             } else {
-                cached.row(row - k).parent_ids.first()?
+                cached
+                    .row(replace_old_prefix + (row - k))
+                    .parent_ids
+                    .first()?
             };
             lookup_combined(parent).filter(|&r| r > row)
         };
@@ -1830,7 +1907,7 @@ impl LaneSolver {
                 }
             }
         }
-        let old_ml_combined = k + old_ml_row;
+        let old_ml_combined = k + (old_ml_row - replace_old_prefix);
         if ml_tip > old_ml_combined || !chain_reaches(ml_tip, old_ml_combined) {
             return None;
         }
@@ -1839,7 +1916,7 @@ impl LaneSolver {
         // least past `old_ml_row` if mainline advanced through `prefix`).
         let mut c = match max_attach_old_row {
             Some(r) => (r + 1).min(scan_limit),
-            None => 1.min(scan_limit),
+            None => (replace_old_prefix + 1).min(scan_limit),
         };
         if ml_tip < old_ml_combined {
             c = c.max((old_ml_row + 1).min(scan_limit));
@@ -1849,11 +1926,13 @@ impl LaneSolver {
             match self.try_solve_prefix_at(
                 prefix,
                 cached,
+                replace_old_prefix,
                 c,
                 m_kept,
                 ml_tip,
                 frontier,
                 &prefix_row_of,
+                &old_prefix_hints,
                 &cached_prefix_map,
             ) {
                 PrefixAttempt::Converged(result) => return Some(result),
@@ -1871,16 +1950,19 @@ impl LaneSolver {
         &mut self,
         prefix: &[RawCommitNode],
         cached: &C,
+        replace_old_prefix: usize,
         c: usize,
         m_kept: usize,
         ml_tip: usize,
         frontier: Option<&SolverFrontier>,
         prefix_row_of: &FxHashMap<&str, usize>,
+        old_prefix_hints: &FxHashMap<&str, LaneHint>,
         cached_prefix_map: &FxHashMap<&str, usize>,
     ) -> PrefixAttempt {
         const NONE_SEG: usize = usize::MAX;
         let k = prefix.len();
-        let local_n = k + c;
+        let kept_in_local = c.saturating_sub(replace_old_prefix);
+        let local_n = k + kept_in_local;
         let window_end = local_n - 1;
 
         enum LocalConnSpec {
@@ -1920,8 +2002,8 @@ impl LaneSolver {
             cached_prefix_map
                 .get(id)
                 .copied()
-                .filter(|&r| r < c)
-                .map(|r| k + r)
+                .filter(|&r| r >= replace_old_prefix && r < c)
+                .map(|r| k + (r - replace_old_prefix))
         };
 
         // ---- Pass 0: reserve mainline within `0..local_n`.
@@ -1942,7 +2024,10 @@ impl LaneSolver {
                 let parent_opt = if cur < k {
                     prefix[cur].parent_ids.first()
                 } else {
-                    cached.row(cur - k).parent_ids.first()
+                    cached
+                        .row(replace_old_prefix + (cur - k))
+                        .parent_ids
+                        .first()
                 };
                 let Some(parent_id) = parent_opt else {
                     break;
@@ -1952,7 +2037,7 @@ impl LaneSolver {
                 } else {
                     // Check if mainline continues across `c` into `cached[c..m_kept]`.
                     if cur >= k {
-                        let old_j = cur - k;
+                        let old_j = replace_old_prefix + (cur - k);
                         if let Some(conn) = cached.row(old_j).connections.first() {
                             if !conn.is_dangling {
                                 let old_target = old_j + conn.to_row_offset as usize;
@@ -1979,7 +2064,7 @@ impl LaneSolver {
         }
 
         // Boundary targets in `cached_rows[c..m_kept]` that were spawned by a
-        // merge row in `cached_rows[0..c]`.
+        // merge row in `cached_rows[replace_old_prefix..c]`.
         let mut boundary_pending: FxHashMap<usize, usize> = FxHashMap::default();
         // For segments in `0..local_n` whose closing connector crosses `c`,
         // remember their expected `(lane, color)` from `cached_rows`.
@@ -1996,7 +2081,7 @@ impl LaneSolver {
                 let tip_id = if i < k {
                     prefix[i].id.as_str()
                 } else {
-                    cached.row(i - k).id
+                    cached.row(replace_old_prefix + (i - k)).id
                 };
                 segments.push(Segment::new(i, i, i).with_color_seed(tip_id));
                 seg_boundary.push(None);
@@ -2006,8 +2091,14 @@ impl LaneSolver {
             seg_of_row[i] = seg_id;
             segments[seg_id].last_row = i;
 
-            if i >= k {
-                let old_row = cached.row(i - k);
+            if i < k {
+                if seg_id != MAINLINE_SEGMENT && segments[seg_id].hint.is_none() {
+                    if let Some(&hint) = old_prefix_hints.get(prefix[i].id.as_str()) {
+                        segments[seg_id].hint = Some(hint);
+                    }
+                }
+            } else {
+                let old_row = cached.row(replace_old_prefix + (i - k));
                 if seg_id != MAINLINE_SEGMENT && segments[seg_id].hint.is_none() {
                     segments[seg_id].hint = Some(LaneHint {
                         column: old_row.lane,
@@ -2019,7 +2110,7 @@ impl LaneSolver {
             let parent_ids: &[String] = if i < k {
                 &prefix[i].parent_ids
             } else {
-                cached.row(i - k).parent_ids
+                cached.row(replace_old_prefix + (i - k)).parent_ids
             };
             let mut continues_below = false;
 
@@ -2071,7 +2162,7 @@ impl LaneSolver {
                         let parent_commit_id = if parent_row < k {
                             prefix[parent_row].id.as_str()
                         } else {
-                            cached.row(parent_row - k).id
+                            cached.row(replace_old_prefix + (parent_row - k)).id
                         };
                         let mut spawned_seg =
                             Segment::new(i, i + 1, parent_row).with_color_seed(parent_commit_id);
@@ -2098,7 +2189,7 @@ impl LaneSolver {
 
                 // For `i >= k`, inspect the cached row's connection to check
                 // whether this edge crosses `c` into `cached_rows[c..m_kept]`.
-                let old_j = i - k;
+                let old_j = replace_old_prefix + (i - k);
                 let old_row = cached.row(old_j);
                 let Some(old_conn) = old_row.connections.get(k_idx) else {
                     conn_specs_flat.push(LocalConnSpec::Dangling);
@@ -2114,7 +2205,7 @@ impl LaneSolver {
                     continue;
                 }
 
-                let target_row = k + old_target;
+                let target_row = k + (old_target - replace_old_prefix);
                 let target_visual = cached.row(old_target);
                 let target_lane = target_visual.lane;
                 let target_color = target_visual.color_index;
@@ -2489,7 +2580,7 @@ impl LaneSolver {
             } else if s != MAINLINE_SEGMENT {
                 let until = seg.alloc_until(window_end);
                 if until >= local_n {
-                    let leak_old = until - k;
+                    let leak_old = replace_old_prefix + (until - k);
                     max_leak_old_row =
                         Some(max_leak_old_row.map_or(leak_old, |cur| cur.max(leak_old)));
                 }
@@ -2658,7 +2749,7 @@ impl LaneSolver {
                     supernode: None,
                 });
             } else {
-                let old_row = cached.row(i - k);
+                let old_row = cached.row(replace_old_prefix + (i - k));
                 visual_rows.push(VisualCommitRow {
                     id: old_row.id.to_string(),
                     parent_ids: old_row.parent_ids.to_vec(),
@@ -2681,7 +2772,7 @@ impl LaneSolver {
         }
 
         // Verify exact active-lane convergence at the boundary row `c - 1`.
-        if c > 0 {
+        if c > replace_old_prefix {
             let boundary_row = &visual_rows[local_n - 1];
             let (cached_lanes, cached_colors) = cached.active_lanes_at(c - 1);
             if boundary_row.active_lanes != cached_lanes
@@ -2695,6 +2786,7 @@ impl LaneSolver {
         PrefixAttempt::Converged(PrefixSolveResult {
             prefix_rows: visual_rows,
             added_count: k,
+            replaced_old_prefix: replace_old_prefix,
             converged_at_old_row: c,
             kept_suffix_end: m_kept,
             frontier: SolverFrontier {

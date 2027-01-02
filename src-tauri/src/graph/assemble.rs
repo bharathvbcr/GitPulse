@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyzer::CommitFilter;
 use crate::graph::{
-    coarsen_history, collapse_linear_runs, decode_graph_binary, encode_graph_binary,
-    encode_solved_graph_binary, head_chain_ids, mainline_chain_ids, simplify_history_reporting,
-    BinaryGraphError, CoarsenOptions, GraphPayloadMeta, LaneHint, LanePolicy, LaneRowHint,
-    LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration, RefKind,
-    RefPriority, SolvedGraph, SolverFrontier, VisualCommitRow,
+    build_condensation_state, coarsen_history, collapse_linear_runs, decode_graph_binary,
+    encode_graph_binary, encode_solved_graph_binary, head_chain_ids, mainline_chain_ids,
+    simplify_history_reporting, BinaryGraphError, CoarsenOptions, CondensationKind,
+    CondensationState, GraphPayloadMeta, LaneHint, LanePolicy, LaneRowHint, LaneSolver,
+    LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration, RefKind, RefPriority,
+    SolvedGraph, SolverFrontier, VisualCommitRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,6 +599,17 @@ pub fn assemble_commit_graph_full_with_row_hints(
     (solved.into_payload(), frontier, assembly_notices)
 }
 
+/// Auxiliary condensation data emitted by
+/// [`assemble_commit_graph_full_solved_with_condensation`] so the session cache
+/// can store bounded raw head/tail buffers and exact per-block raw
+/// [`crate::graph::CommitSequenceDigest`]s without cloning the full raw window.
+#[derive(Debug, Clone)]
+pub struct CondensationAssemblyInfo {
+    pub state: CondensationState,
+    pub raw_commits: Vec<RawCommitNode>,
+    pub emit_raw_indices: Vec<usize>,
+}
+
 /// Sparse counterpart to [`assemble_commit_graph_full_with_row_hints`] that
 /// returns a compact [`SolvedCommitGraphPayload`] directly without
 /// materializing dense per-row `active_lanes` / `active_lane_colors`.
@@ -605,6 +617,38 @@ pub fn assemble_commit_graph_full_with_row_hints(
 /// `lane_policy` places the branches; the empty one leaves that to the solver.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_full_solved_with_row_hints(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    prior_rows: &[impl LaneRowHint],
+    coarsen: &CoarsenOptions,
+    collapse_options: &LinearRunCollapseOptions,
+    lane_policy: LanePolicy,
+) -> (SolvedCommitGraphPayload, SolverFrontier, Vec<String>) {
+    let (payload, frontier, notices, _cond) = assemble_commit_graph_full_solved_with_condensation(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        prior_rows,
+        coarsen,
+        collapse_options,
+        lane_policy,
+    );
+    (payload, frontier, notices)
+}
+
+/// Full sparse graph assembly that also returns [`CondensationAssemblyInfo`]
+/// when unfiltered supernode coarsening or linear-run collapsing ran.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_full_solved_with_condensation(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -616,7 +660,12 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
     coarsen: &CoarsenOptions,
     collapse_options: &LinearRunCollapseOptions,
     mut lane_policy: LanePolicy,
-) -> (SolvedCommitGraphPayload, SolverFrontier, Vec<String>) {
+) -> (
+    SolvedCommitGraphPayload,
+    SolverFrontier,
+    Vec<String>,
+    Option<CondensationAssemblyInfo>,
+) {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
         raw_commits.truncate(max_commits);
@@ -660,7 +709,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
     // A commit HEAD's lane was moved to is kept out of a folded run, as HEAD is.
     let kept_head = lane_policy.head_tip.clone().or_else(|| head_id.clone());
     let mut solver = LaneSolver::new(12).with_policy(lane_policy);
-    let (graph, frontier) = if run_linear_collapse {
+    let (graph, frontier, condensation_info) = if run_linear_collapse {
         let mut pinned_ids: HashSet<&str> =
             HashSet::with_capacity(refs.len() + hint.branch_tips.len() + 2);
         for r in &refs {
@@ -684,6 +733,22 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
             assembly_notices.push(note.clone());
             notes.notices.push(note);
         }
+        let cond_info = filter.is_empty().then(|| {
+            let state = build_condensation_state(
+                CondensationKind::LinearCollapse,
+                &raw_commits,
+                collapsed.collapsed_runs,
+                collapsed.collapsed_commits,
+                &refs,
+                kept_head.as_deref(),
+                &hint,
+            );
+            CondensationAssemblyInfo {
+                state,
+                raw_commits,
+                emit_raw_indices: collapsed.emit_raw_indices,
+            }
+        });
         let (mut solved, frontier) =
             solver.solve_sparse_with_row_hints(collapsed.commits, &hint, prior_rows);
         if collapsed.run_metadata.len() == solved.rows.len() {
@@ -691,7 +756,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
                 row.collapsed_run = meta;
             }
         }
-        (solved, frontier)
+        (solved, frontier, cond_info)
     } else if coarsen.should_activate(raw_commits.len()) {
         let mut coarsened =
             coarsen_history(&raw_commits, &refs, kept_head.as_deref(), &hint, coarsen);
@@ -699,6 +764,22 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
             assembly_notices.push(note.clone());
             notes.notices.push(note);
         }
+        let cond_info = filter.is_empty().then(|| {
+            let state = build_condensation_state(
+                CondensationKind::Coarsen,
+                &raw_commits,
+                coarsened.collapsed_spans,
+                coarsened.collapsed_commits,
+                &refs,
+                kept_head.as_deref(),
+                &hint,
+            );
+            CondensationAssemblyInfo {
+                state,
+                raw_commits,
+                emit_raw_indices: coarsened.emit_raw_indices,
+            }
+        });
 
         let (mut solved, frontier) =
             solver.solve_sparse_with_row_hints(coarsened.commits, &hint, prior_rows);
@@ -709,9 +790,10 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
                 }
             }
         }
-        (solved, frontier)
+        (solved, frontier, cond_info)
     } else {
-        solver.solve_sparse_with_row_hints(raw_commits, &hint, prior_rows)
+        let (solved, frontier) = solver.solve_sparse_with_row_hints(raw_commits, &hint, prior_rows);
+        (solved, frontier, None)
     };
     let mainline_id = graph
         .rows
@@ -741,7 +823,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
         total_rows: None,
         max_lane: None,
     };
-    (payload, frontier, assembly_notices)
+    (payload, frontier, assembly_notices, condensation_info)
 }
 
 /// Encodes a [`CommitGraphPayload`] into the compact `GPBG` v1 binary wire format.

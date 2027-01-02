@@ -134,6 +134,8 @@ impl LinearRunCollapseOptions {
 pub struct CollapsedHistory {
     /// Commits handed to [`crate::graph::LaneSolver`].
     pub commits: Vec<RawCommitNode>,
+    /// Raw input index corresponding to each emitted row in `commits`.
+    pub emit_raw_indices: Vec<usize>,
     /// Parallel to `commits`: `Some(meta)` for collapsed summary rows, `None` for normal rows.
     pub run_metadata: Vec<Option<CollapsedLinearRun>>,
     /// Number of linear chains collapsed into summary rows.
@@ -144,19 +146,15 @@ pub struct CollapsedHistory {
 }
 
 impl CollapsedHistory {
-    /// Plain-text completeness notice describing collapsed linear runs, or `None`
-    /// when no commits were collapsed.
-    pub fn notice(&self) -> Option<String> {
-        if self.collapsed_runs == 0 {
+    /// Formats the plain-text completeness notice describing collapsed linear
+    /// runs, or `None` when no commits were collapsed.
+    pub fn format_notice(collapsed_runs: usize, collapsed_commits: usize) -> Option<String> {
+        if collapsed_runs == 0 {
             return None;
         }
-        let hidden = self.collapsed_commits.saturating_sub(self.collapsed_runs);
-        let run_word = if self.collapsed_runs == 1 {
-            "run"
-        } else {
-            "runs"
-        };
-        let commit_word = if self.collapsed_commits == 1 {
+        let hidden = collapsed_commits.saturating_sub(collapsed_runs);
+        let run_word = if collapsed_runs == 1 { "run" } else { "runs" };
+        let commit_word = if collapsed_commits == 1 {
             "commit"
         } else {
             "commits"
@@ -164,8 +162,14 @@ impl CollapsedHistory {
         Some(format!(
             "Collapsed {} unlabelled linear {} ({} {}, {} rows hidden) to keep history responsive. \
              Expand any summary row inline or disable linear-run collapsing in Settings.",
-            self.collapsed_runs, run_word, self.collapsed_commits, commit_word, hidden,
+            collapsed_runs, run_word, collapsed_commits, commit_word, hidden,
         ))
+    }
+
+    /// Plain-text completeness notice describing collapsed linear runs, or `None`
+    /// when no commits were collapsed.
+    pub fn notice(&self) -> Option<String> {
+        Self::format_notice(self.collapsed_runs, self.collapsed_commits)
     }
 }
 
@@ -193,6 +197,7 @@ pub fn collapse_linear_runs(
     if !options.should_collapse(n) {
         return CollapsedHistory {
             commits: commits.to_vec(),
+            emit_raw_indices: (0..n).collect(),
             run_metadata: vec![None; n],
             collapsed_runs: 0,
             collapsed_commits: 0,
@@ -322,6 +327,7 @@ pub fn collapse_linear_runs(
     if collapsed_runs == 0 {
         return CollapsedHistory {
             commits: commits.to_vec(),
+            emit_raw_indices: (0..n).collect(),
             run_metadata: vec![None; n],
             collapsed_runs: 0,
             collapsed_commits: 0,
@@ -330,6 +336,7 @@ pub fn collapse_linear_runs(
 
     let kept_len = n - (collapsed_commits - collapsed_runs);
     let mut out_commits = Vec::with_capacity(kept_len);
+    let mut emit_raw_indices = Vec::with_capacity(kept_len);
     let mut out_meta = Vec::with_capacity(kept_len);
 
     for i in 0..n {
@@ -353,19 +360,232 @@ pub fn collapse_linear_runs(
                 author_email: head_commit.author_email.clone(),
                 summary,
             });
+            emit_raw_indices.push(i);
             out_meta.push(Some(meta));
         } else {
             out_commits.push(commits[i].clone());
+            emit_raw_indices.push(i);
             out_meta.push(None);
         }
     }
 
     CollapsedHistory {
         commits: out_commits,
+        emit_raw_indices,
         run_metadata: out_meta,
         collapsed_runs,
         collapsed_commits,
     }
+}
+
+/// Description of an external in-window commit sitting strictly below the
+/// boundary cut, supplied to [`collapse_linear_runs_bounded`].
+#[derive(Debug, Clone)]
+pub(crate) struct CollapseBoundarySentinel {
+    pub raw_id: String,
+    /// True when this sentinel is guaranteed NOT `interior_eligible` in the
+    /// full graph (pinned, non-single-parent, or dangling parent).
+    pub cannot_absorb_linear: bool,
+}
+
+/// Outcome of bounded linear-run collapsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BoundedCollapseOutcome {
+    Collapsed(CollapsedHistory),
+    BoundaryTouched(String),
+}
+
+/// Runs linear-run collapsing on `local_commits` with `sentinels` representing
+/// external in-window parents below the boundary cut. Always evaluates with
+/// collapsing active (caller already checked `options.should_collapse(full_len)`).
+pub(crate) fn collapse_linear_runs_bounded(
+    local_commits: &[RawCommitNode],
+    sentinels: &[CollapseBoundarySentinel],
+    pinned_ids: &HashSet<&str>,
+    options: &LinearRunCollapseOptions,
+) -> BoundedCollapseOutcome {
+    let local_n = local_commits.len();
+    if local_n == 0 {
+        return BoundedCollapseOutcome::Collapsed(CollapsedHistory {
+            commits: Vec::new(),
+            emit_raw_indices: Vec::new(),
+            run_metadata: Vec::new(),
+            collapsed_runs: 0,
+            collapsed_commits: 0,
+        });
+    }
+    let total_n = local_n + sentinels.len();
+    let min_run_len = options.min_run_len.max(2);
+
+    let mut row_of: HashMap<&str, usize> = HashMap::with_capacity(total_n);
+    for (i, commit) in local_commits.iter().enumerate() {
+        if !commit.id.is_empty() {
+            row_of.entry(commit.id.as_str()).or_insert(i);
+        }
+    }
+    for (s_idx, s) in sentinels.iter().enumerate() {
+        if !s.raw_id.is_empty() {
+            row_of.entry(s.raw_id.as_str()).or_insert(local_n + s_idx);
+        }
+    }
+
+    let mut in_degree: Vec<usize> = vec![0; total_n];
+    for (i, commit) in local_commits.iter().enumerate() {
+        for parent in &commit.parent_ids {
+            if !parent.is_empty() {
+                if let Some(&p_row) = row_of.get(parent.as_str()) {
+                    if p_row > i {
+                        in_degree[p_row] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let expanded: HashSet<&str> = options
+        .expanded_runs
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut head_eligible: Vec<bool> = vec![false; total_n];
+    let mut interior_eligible: Vec<bool> = vec![false; total_n];
+    let mut single_parent_row: Vec<Option<usize>> = vec![None; total_n];
+    for (i, commit) in local_commits.iter().enumerate() {
+        if commit.id.is_empty() || row_of.get(commit.id.as_str()) != Some(&i) {
+            continue;
+        }
+        if pinned_ids.contains(commit.id.as_str()) {
+            continue;
+        }
+        if in_degree[i] == 0 || commit.parent_ids.len() != 1 {
+            continue;
+        }
+        let parent = &commit.parent_ids[0];
+        if parent.is_empty() {
+            continue;
+        }
+        if let Some(&p_row) = row_of.get(parent.as_str()) {
+            if p_row > i {
+                head_eligible[i] = true;
+                interior_eligible[i] = in_degree[i] == 1;
+                single_parent_row[i] = Some(p_row);
+            }
+        }
+    }
+
+    let mut consumed: Vec<bool> = vec![false; total_n];
+    let mut dropped: Vec<bool> = vec![false; local_n];
+    let mut summary_for: Vec<Option<(usize, CollapsedLinearRun)>> = vec![None; local_n];
+    let mut collapsed_runs = 0usize;
+    let mut collapsed_commits = 0usize;
+    let mut run_buf: Vec<usize> = Vec::new();
+
+    for i in 0..local_n {
+        if !head_eligible[i] || consumed[i] {
+            continue;
+        }
+        run_buf.clear();
+        consumed[i] = true;
+        run_buf.push(i);
+        let mut cur = i;
+        while let Some(next) = single_parent_row[cur] {
+            if next >= local_n {
+                let sentinel = &sentinels[next - local_n];
+                if !sentinel.cannot_absorb_linear {
+                    return BoundedCollapseOutcome::BoundaryTouched(sentinel.raw_id.clone());
+                }
+                break;
+            }
+            if interior_eligible[next] && !consumed[next] {
+                consumed[next] = true;
+                run_buf.push(next);
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        if run_buf.len() < min_run_len {
+            continue;
+        }
+        let is_expanded = !expanded.is_empty()
+            && run_buf
+                .iter()
+                .any(|&idx| expanded.contains(local_commits[idx].id.as_str()));
+        if is_expanded {
+            continue;
+        }
+
+        let head = run_buf[0];
+        let tail = *run_buf.last().expect("run has at least min_run_len items");
+        let count = run_buf.len();
+        for &idx in &run_buf[1..] {
+            dropped[idx] = true;
+        }
+        let meta = CollapsedLinearRun {
+            count,
+            start_id: local_commits[head].id.clone(),
+            end_id: local_commits[tail].id.clone(),
+            end_timestamp: local_commits[tail].timestamp,
+        };
+        summary_for[head] = Some((tail, meta));
+        collapsed_runs += 1;
+        collapsed_commits += count;
+    }
+
+    if collapsed_runs == 0 {
+        return BoundedCollapseOutcome::Collapsed(CollapsedHistory {
+            commits: local_commits.to_vec(),
+            emit_raw_indices: (0..local_n).collect(),
+            run_metadata: vec![None; local_n],
+            collapsed_runs: 0,
+            collapsed_commits: 0,
+        });
+    }
+
+    let kept_len = local_n - (collapsed_commits - collapsed_runs);
+    let mut out_commits = Vec::with_capacity(kept_len);
+    let mut emit_raw_indices = Vec::with_capacity(kept_len);
+    let mut out_meta = Vec::with_capacity(kept_len);
+
+    for i in 0..local_n {
+        if dropped[i] {
+            continue;
+        }
+        if let Some((tail, meta)) = summary_for[i].take() {
+            let head_commit = &local_commits[i];
+            let tail_commit = &local_commits[tail];
+            let summary = format!(
+                "{} linear commits ({}..{})",
+                meta.count,
+                short_sha(&meta.start_id),
+                short_sha(&meta.end_id)
+            );
+            out_commits.push(RawCommitNode {
+                id: head_commit.id.clone(),
+                parent_ids: tail_commit.parent_ids.clone(),
+                timestamp: head_commit.timestamp,
+                author_name: head_commit.author_name.clone(),
+                author_email: head_commit.author_email.clone(),
+                summary,
+            });
+            emit_raw_indices.push(i);
+            out_meta.push(Some(meta));
+        } else {
+            out_commits.push(local_commits[i].clone());
+            emit_raw_indices.push(i);
+            out_meta.push(None);
+        }
+    }
+
+    BoundedCollapseOutcome::Collapsed(CollapsedHistory {
+        commits: out_commits,
+        emit_raw_indices,
+        run_metadata: out_meta,
+        collapsed_runs,
+        collapsed_commits,
+    })
 }
 
 #[cfg(test)]

@@ -5,15 +5,38 @@
 
 use super::*;
 use crate::graph::{
-    assemble_commit_graph_full_solved_with_row_hints, encode_commit_graph_slice,
-    global_graph_cache, next_session_handle, reorder_mainline_first, resolve_lane_policy,
-    CommitGraphSlice, GraphOrder, LaneLayout, LanePolicy, LaneSolver, MainlineHint, SessionKey,
-    SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
+    encode_commit_graph_slice, global_graph_cache, next_session_handle, reorder_mainline_first,
+    resolve_lane_policy, CommitGraphSlice, GraphOrder, LaneLayout, LanePolicy, LaneSolver,
+    MainlineHint, SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
 };
 pub use crate::graph::{window_key_from_session, window_key_with_digest};
 use crate::ipc_error::{CommandError, IpcErrorKind};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static FULL_HISTORY_WALKS_BY_REPO: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+/// Returns the number of full `GitReader::read_commit_history_paged_with_refs`
+/// walks executed for `repo_path` in this process. Used by integration tests
+/// to verify that incremental prefix splices execute zero full `git log` walks.
+pub fn commit_graph_full_walk_count_for_repo(repo_path: &str) -> usize {
+    FULL_HISTORY_WALKS_BY_REPO
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|map| map.get(repo_path).copied())
+        .unwrap_or(0)
+}
+
+fn record_full_history_walk(repo_path: &str) {
+    if let Ok(mut map) = FULL_HISTORY_WALKS_BY_REPO
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        *map.entry(repo_path.to_string()).or_insert(0) += 1;
+    }
+}
 
 pub use crate::graph::assemble::{
     assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_full_solved,
@@ -542,12 +565,6 @@ fn try_incremental_splice(
             .then_some(SpliceOutcome::ReuseCached);
     }
 
-    if cached.metadata.is_coarsened_or_collapsed {
-        // New commits arrived on a coarsened/collapsed session: fall back to a
-        // full walk so supernode spans are recomputed cleanly.
-        return None;
-    }
-
     let prefix_parents: HashSet<&str> = prefix
         .iter()
         .flat_map(|c| c.parent_ids.iter().map(String::as_str))
@@ -885,6 +902,7 @@ fn commit_graph_page_full_wire(
         // spawn, so the walk puts it in force on whichever thread runs it.
         let walk_cancel = crate::engine::process::read_cancel::current();
         let run_walk = |walk_refs: Option<&[String]>| {
+            record_full_history_walk(&repo_path);
             #[cfg(test)]
             let _carried = injected.clone().map(crate::sysload::inject_governor);
             let _cancellable = crate::engine::process::read_cancel::enter(walk_cancel.as_ref());
@@ -1182,75 +1200,36 @@ fn commit_graph_page_full_wire(
             }
         }
 
-        // Fast path 2: incremental prefix-only re-solve on an uncoarsened
-        // unified `SolvedGraphSession`. Solves only `prefix` + convergence zone
+        // Fast path 2: incremental prefix-only re-solve on a unified
+        // `SolvedGraphSession` (both uncoarsened and coarsened/linear-collapsed
+        // sessions). Solves only `prefix` + bounded boundary/convergence zone
         // and shifts `span_edges`/`max_target_prefix` in place; falls back
-        // automatically to a full `LaneSolver::solve_with_row_hints` pass if
-        // convergence fails or the mainline anchor changes.
+        // cleanly to a full walk / `LaneSolver::solve_with_row_hints` pass if
+        // convergence fails, boundary buffers are exceeded, or the mainline
+        // anchor changes.
         let mut fallback_spliced_raw: Option<Vec<RawCommitNode>> = None;
         if let Some(SpliceOutcome::Prefix(prefix)) = splice_outcome {
             if let Some(cached) = cached_session.take() {
-                let effective_after = prefix.len().saturating_add(cached.len()).min(max_commits);
+                let old_raw_len = cached
+                    .metadata
+                    .condensation
+                    .as_ref()
+                    .map_or(cached.len(), |c| c.raw_len);
+                let effective_after = prefix.len().saturating_add(old_raw_len).min(max_commits);
                 let coarsen_after = coarsen_options.should_activate(effective_after);
                 let collapse_after = collapse_opts.should_collapse(effective_after);
-                let prefix_solved = if !coarsen_after && !collapse_after {
-                    LaneSolver::new(12).solve_incremental_prefix_session(
-                        &prefix,
-                        &cached,
-                        max_commits,
-                        &resolved_mainline.hint,
-                        cached.metadata.mainline_id.as_deref(),
-                        cached.metadata.frontier.as_ref(),
-                    )
-                } else {
-                    None
-                };
 
-                if let Some(solved) = prefix_solved {
+                if cached.metadata.is_coarsened_or_collapsed && (coarsen_after || collapse_after) {
                     let old_handle = cached.handle.clone();
-                    let new_has_more = prefix.len().saturating_add(cached.len()) > max_commits
-                        || cached.metadata.has_more;
-                    let new_probe_tail = if prefix.len().saturating_add(cached.len()) > max_commits
-                    {
-                        let probe_old_idx = max_commits.saturating_sub(prefix.len());
-                        cached.row(probe_old_idx).map(raw_from_solved_row)
-                    } else {
-                        cached.metadata.probe_tail.clone()
-                    };
-                    let new_mainline_id = solved
-                        .prefix_rows
-                        .iter()
-                        .find(|r| r.is_mainline)
-                        .map(|r| r.id.clone())
-                        .or_else(|| cached.metadata.mainline_id.clone());
-                    let new_mainline_name = new_mainline_id
-                        .as_deref()
-                        .and_then(|id| resolved_mainline.name_for(id, &refs));
-
-                    // Remove from global cache before `apply_incremental_prefix`
-                    // so `Arc::try_unwrap` moves suffix rows without cloning.
+                    // Remove from global cache before `try_splice_condensed_session`
+                    // so `Arc::try_unwrap` moves suffix blocks without cloning.
                     let removed_from_cache = global_graph_cache()
                         .lock()
                         .ok()
                         .and_then(|mut cache| cache.remove_by_handle(&old_handle));
                     drop(removed_from_cache);
 
-                    let new_metadata = SessionMetadata {
-                        tip_ids: tip_ids.clone().unwrap_or_default(),
-                        history_rewrite_stamp: rewrite_stamp_before,
-                        mainline_id: new_mainline_id.clone(),
-                        mainline_name: new_mainline_name.clone(),
-                        mainline_signature: current_mainline_sig,
-                        has_more: new_has_more,
-                        probe_tail: new_probe_tail,
-                        pinned_ref_digest: None,
-                        is_coarsened_or_collapsed: false,
-                        assembly_notices: Vec::new(),
-                        window_hash: 0,
-                        frontier: Some(solved.frontier),
-                    };
-
-                    match SolvedGraphSession::apply_incremental_prefix(
+                    match crate::graph::try_splice_condensed_session(
                         cached,
                         next_session_handle(),
                         SessionKey {
@@ -1258,8 +1237,19 @@ fn commit_graph_page_full_wire(
                             view_key: view,
                             graph_token: None,
                         },
-                        solved,
-                        new_metadata,
+                        &prefix,
+                        max_commits,
+                        &refs,
+                        head_id.as_deref(),
+                        &resolved_mainline.hint,
+                        current_mainline_sig,
+                        |id| resolved_mainline.name_for(id, &refs),
+                        Some(current_pinned_digest),
+                        tip_ids.clone().unwrap_or_default(),
+                        rewrite_stamp_before,
+                        &coarsen_options,
+                        &collapse_opts,
+                        12,
                     ) {
                         Ok(mut updated_session) => {
                             let settled = tokenable
@@ -1287,6 +1277,13 @@ fn commit_graph_page_full_wire(
                                 updated_session.metadata.history_rewrite_stamp = None;
                             }
                             updated_session.key.graph_token = graph_token.clone();
+
+                            let new_has_more = updated_session.metadata.has_more;
+                            let new_mainline_id = updated_session.metadata.mainline_id.clone();
+                            let new_mainline_name = updated_session.metadata.mainline_name.clone();
+                            notes
+                                .notices
+                                .extend(updated_session.metadata.assembly_notices.clone());
 
                             let total_rows = updated_session.len();
                             let max_lane = updated_session.max_lane;
@@ -1333,54 +1330,210 @@ fn commit_graph_page_full_wire(
                             }));
                         }
                         Err(prior_back) => {
-                            // Tail-truncation dangling-tail conflict: reconstruct
-                            // raw commits from `prefix ++ prior_back.rows` and
-                            // fall back to full `solve_with_row_hints`.
-                            let mut spliced = Vec::with_capacity(
-                                prefix
-                                    .len()
-                                    .saturating_add(prior_back.len())
-                                    .saturating_add(1)
-                                    .min(fetch_limit),
-                            );
-                            spliced.extend(prefix);
-                            let remaining = fetch_limit.saturating_sub(spliced.len());
-                            spliced.extend(
-                                prior_back
-                                    .iter_rows()
-                                    .take(remaining)
-                                    .map(raw_from_solved_row),
-                            );
-                            if spliced.len() < fetch_limit {
-                                if let Some(probe) = prior_back.metadata.probe_tail.as_ref() {
-                                    spliced.push(probe.clone());
-                                }
-                            }
-                            fallback_spliced_raw = Some(spliced);
+                            // Boundary re-condensation could not prove a clean cut
+                            // within bounded buffers: leave `fallback_spliced_raw`
+                            // as `None` so we run a full history walk + assembly,
+                            // while keeping `prior_back` for lane continuity hints.
                             cached_session = Some(prior_back);
                         }
                     }
-                } else {
-                    // Convergence budget exceeded, mainline anchor shifted, or
-                    // coarsening/collapse activated: reconstruct raw commits
-                    // from `prefix ++ cached.rows` without re-running git log
-                    // and fall back to full `solve_with_row_hints`.
-                    let mut spliced = Vec::with_capacity(
-                        prefix
-                            .len()
-                            .saturating_add(cached.len())
-                            .saturating_add(1)
-                            .min(fetch_limit),
-                    );
-                    spliced.extend(prefix);
-                    let remaining = fetch_limit.saturating_sub(spliced.len());
-                    spliced.extend(cached.iter_rows().take(remaining).map(raw_from_solved_row));
-                    if spliced.len() < fetch_limit {
-                        if let Some(probe) = cached.metadata.probe_tail.as_ref() {
-                            spliced.push(probe.clone());
+                } else if !cached.metadata.is_coarsened_or_collapsed {
+                    let prefix_solved = if !coarsen_after && !collapse_after {
+                        LaneSolver::new(12).solve_incremental_prefix_session(
+                            &prefix,
+                            &cached,
+                            max_commits,
+                            &resolved_mainline.hint,
+                            cached.metadata.mainline_id.as_deref(),
+                            cached.metadata.frontier.as_ref(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    if let Some(solved) = prefix_solved {
+                        let old_handle = cached.handle.clone();
+                        let new_has_more = prefix.len().saturating_add(cached.len()) > max_commits
+                            || cached.metadata.has_more;
+                        let new_probe_tail =
+                            if prefix.len().saturating_add(cached.len()) > max_commits {
+                                let probe_old_idx = max_commits.saturating_sub(prefix.len());
+                                cached.row(probe_old_idx).map(raw_from_solved_row)
+                            } else {
+                                cached.metadata.probe_tail.clone()
+                            };
+                        let new_mainline_id = solved
+                            .prefix_rows
+                            .iter()
+                            .find(|r| r.is_mainline)
+                            .map(|r| r.id.clone())
+                            .or_else(|| cached.metadata.mainline_id.clone());
+                        let new_mainline_name = new_mainline_id
+                            .as_deref()
+                            .and_then(|id| resolved_mainline.name_for(id, &refs));
+
+                        // Remove from global cache before `apply_incremental_prefix`
+                        // so `Arc::try_unwrap` moves suffix rows without cloning.
+                        let removed_from_cache = global_graph_cache()
+                            .lock()
+                            .ok()
+                            .and_then(|mut cache| cache.remove_by_handle(&old_handle));
+                        drop(removed_from_cache);
+
+                        let new_metadata = SessionMetadata {
+                            tip_ids: tip_ids.clone().unwrap_or_default(),
+                            history_rewrite_stamp: rewrite_stamp_before,
+                            mainline_id: new_mainline_id.clone(),
+                            mainline_name: new_mainline_name.clone(),
+                            mainline_signature: current_mainline_sig,
+                            has_more: new_has_more,
+                            probe_tail: new_probe_tail,
+                            pinned_ref_digest: None,
+                            is_coarsened_or_collapsed: false,
+                            assembly_notices: Vec::new(),
+                            window_hash: 0,
+                            frontier: Some(solved.frontier),
+                            condensation: None,
+                        };
+
+                        match SolvedGraphSession::apply_incremental_prefix(
+                            cached,
+                            next_session_handle(),
+                            SessionKey {
+                                repo_path: repo_path.clone(),
+                                view_key: view,
+                                graph_token: None,
+                            },
+                            solved,
+                            new_metadata,
+                        ) {
+                            Ok(mut updated_session) => {
+                                let settled = tokenable
+                                    && stamp_before.is_some()
+                                    && graph_stamp(&repo_path, ref_scope) == stamp_before;
+                                let rewrite_settled = rewrite_stamp_before.is_some()
+                                    && crate::engine::ref_cache::history_rewrite_fingerprint(
+                                        Path::new(&repo_path),
+                                    ) == rewrite_stamp_before;
+                                let window_hash = window_key_from_session(
+                                    &updated_session,
+                                    &refs,
+                                    default_branch.as_deref(),
+                                    head_id.as_deref(),
+                                );
+                                let graph_token = if settled {
+                                    current.map(|(stamp, content)| {
+                                        issued_token(view, stamp, content, window_hash, issued)
+                                    })
+                                } else {
+                                    None
+                                };
+                                updated_session.metadata.window_hash = window_hash;
+                                if !rewrite_settled {
+                                    updated_session.metadata.history_rewrite_stamp = None;
+                                }
+                                updated_session.key.graph_token = graph_token.clone();
+
+                                let total_rows = updated_session.len();
+                                let max_lane = updated_session.max_lane;
+                                let session = if let Ok(mut cache) = global_graph_cache().lock() {
+                                    cache.insert_session(updated_session)
+                                } else {
+                                    Arc::new(updated_session)
+                                };
+
+                                if let Some(viewport_count) = viewport_rows {
+                                    let initial = session.slice(0, viewport_count.max(1));
+                                    return Ok(CommitGraphWirePayload::Dense(CommitGraphPayload {
+                                        rows: initial.rows,
+                                        head_id,
+                                        refs,
+                                        has_more: new_has_more,
+                                        warnings: notes.warnings,
+                                        notices: notes.notices,
+                                        mainline_id: new_mainline_id,
+                                        mainline_name: new_mainline_name,
+                                        graph_token,
+                                        unchanged: false,
+                                        window_unchanged: false,
+                                        handle: Some(session.handle.clone()),
+                                        total_rows: Some(total_rows),
+                                        max_lane: Some(max_lane),
+                                    }));
+                                }
+                                return Ok(CommitGraphWirePayload::Sparse(
+                                    SolvedCommitGraphPayload {
+                                        graph: session.to_solved_graph(),
+                                        head_id,
+                                        refs,
+                                        has_more: new_has_more,
+                                        warnings: notes.warnings,
+                                        notices: notes.notices,
+                                        mainline_id: new_mainline_id,
+                                        mainline_name: new_mainline_name,
+                                        graph_token,
+                                        unchanged: false,
+                                        window_unchanged: false,
+                                        handle: None,
+                                        total_rows: None,
+                                        max_lane: None,
+                                    },
+                                ));
+                            }
+                            Err(prior_back) => {
+                                // Tail-truncation dangling-tail conflict: reconstruct
+                                // raw commits from `prefix ++ prior_back.rows` and
+                                // fall back to full `solve_with_row_hints`.
+                                let mut spliced = Vec::with_capacity(
+                                    prefix
+                                        .len()
+                                        .saturating_add(prior_back.len())
+                                        .saturating_add(1)
+                                        .min(fetch_limit),
+                                );
+                                spliced.extend(prefix);
+                                let remaining = fetch_limit.saturating_sub(spliced.len());
+                                spliced.extend(
+                                    prior_back
+                                        .iter_rows()
+                                        .take(remaining)
+                                        .map(raw_from_solved_row),
+                                );
+                                if spliced.len() < fetch_limit {
+                                    if let Some(probe) = prior_back.metadata.probe_tail.as_ref() {
+                                        spliced.push(probe.clone());
+                                    }
+                                }
+                                fallback_spliced_raw = Some(spliced);
+                                cached_session = Some(prior_back);
+                            }
                         }
+                    } else {
+                        // Convergence budget exceeded, mainline anchor shifted, or
+                        // coarsening/collapse activated: reconstruct raw commits
+                        // from `prefix ++ cached.rows` without re-running git log
+                        // and fall back to full `solve_with_row_hints`.
+                        let mut spliced = Vec::with_capacity(
+                            prefix
+                                .len()
+                                .saturating_add(cached.len())
+                                .saturating_add(1)
+                                .min(fetch_limit),
+                        );
+                        spliced.extend(prefix);
+                        let remaining = fetch_limit.saturating_sub(spliced.len());
+                        spliced.extend(cached.iter_rows().take(remaining).map(raw_from_solved_row));
+                        if spliced.len() < fetch_limit {
+                            if let Some(probe) = cached.metadata.probe_tail.as_ref() {
+                                spliced.push(probe.clone());
+                            }
+                        }
+                        fallback_spliced_raw = Some(spliced);
+                        cached_session = Some(cached);
                     }
-                    fallback_spliced_raw = Some(spliced);
+                } else {
+                    // Condensation state changed (e.g. condensed -> uncondensed):
+                    // fall back to full walk.
                     cached_session = Some(cached);
                 }
             }
@@ -1510,8 +1663,8 @@ fn commit_graph_page_full_wire(
             .as_deref()
             .map(|s| s.iter_rows().collect())
             .unwrap_or_default();
-        let (mut payload, frontier, assembly_notices) =
-            assemble_commit_graph_full_solved_with_row_hints(
+        let (mut payload, frontier, assembly_notices, condensation_info) =
+            crate::graph::assemble_commit_graph_full_solved_with_condensation(
                 raw_commits,
                 max_commits,
                 &post_filter,
@@ -1552,6 +1705,13 @@ fn commit_graph_page_full_wire(
                 && payload.graph_token.is_some()
                 && settled_rewrite_stamp.is_some());
         if should_cache_session {
+            let (condensation_state, raw_digest_source) = match condensation_info {
+                Some(info) => (
+                    Some(info.state),
+                    Some((info.raw_commits, info.emit_raw_indices)),
+                ),
+                None => (None, None),
+            };
             let metadata = SessionMetadata {
                 tip_ids: tip_ids.unwrap_or_default(),
                 history_rewrite_stamp: settled_rewrite_stamp,
@@ -1565,20 +1725,28 @@ fn commit_graph_page_full_wire(
                 assembly_notices,
                 window_hash: window.unwrap_or(0),
                 frontier: Some(frontier),
+                condensation: condensation_state,
             };
+            let raw_digest_ref = raw_digest_source
+                .as_ref()
+                .map(|(raw, emit)| (raw.as_slice(), emit.as_slice()));
             let total_rows = payload.graph.rows.len();
             if let Some(viewport_count) = viewport_rows {
                 let slice_count = viewport_count.max(1);
                 if let Ok(mut cache) = global_graph_cache().lock() {
                     let full_graph = std::mem::take(&mut payload.graph);
-                    let session = cache.insert_solved_with_metadata(
-                        SessionKey {
-                            repo_path,
-                            view_key: view,
-                            graph_token: payload.graph_token.clone(),
-                        },
-                        full_graph,
-                        metadata,
+                    let session = cache.insert_session(
+                        SolvedGraphSession::from_solved_graph_with_raw_digests(
+                            next_session_handle(),
+                            SessionKey {
+                                repo_path,
+                                view_key: view,
+                                graph_token: payload.graph_token.clone(),
+                            },
+                            full_graph,
+                            metadata,
+                            raw_digest_ref,
+                        ),
                     );
                     let initial = session.slice(0, slice_count);
                     let mut dense = payload.into_payload();
@@ -1589,7 +1757,8 @@ fn commit_graph_page_full_wire(
                     return Ok(CommitGraphWirePayload::Dense(dense));
                 }
             } else if let Ok(mut cache) = global_graph_cache().lock() {
-                cache.insert_solved_with_metadata(
+                cache.insert_session(SolvedGraphSession::from_solved_graph_with_raw_digests(
+                    next_session_handle(),
                     SessionKey {
                         repo_path,
                         view_key: view,
@@ -1597,7 +1766,8 @@ fn commit_graph_page_full_wire(
                     },
                     payload.graph.clone(),
                     metadata,
-                );
+                    raw_digest_ref,
+                ));
             }
         }
         Ok(CommitGraphWirePayload::Sparse(payload))
