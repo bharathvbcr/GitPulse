@@ -9,7 +9,7 @@ This page describes the design. It does not list open findings: those are
 tracked privately until a fix ships (see [Findings](#findings)). The hosted
 Waylode Labs services are modelled in the private Labs repository.
 
-Last full review of the surfaces below: 2026-12-25, by reading source on Linux.
+Last full review of the surfaces below: 2026-12-30, by reading source on Linux.
 What that review did not run is under [Not yet verified](#not-yet-verified).
 
 ## What is protected
@@ -54,8 +54,11 @@ grants are the second one.
 | Repository Markdown | Raw HTML escaped, active URL schemes refused, remote pictures withheld, links handled by the app |
 | Repository HTML and SVG | HTML in a sandboxed frame without scripts; SVG as an image |
 | Navigation | The app's webview stays on its own origin |
-| Browser sessions | A plain web view with no IPC bridge, separate storage, no new windows |
+| Browser sessions | A plain web view with no IPC bridge, separate storage and no new windows; user sessions default to `Reach::AnySite` (`http`, `https`, `about:blank`, plus `about:srcdoc`, `blob:` and `data:` frames) with opt-in `Reach::LocalOnly` in Settings, while agent-initiated URLs stay restricted to loopback via `check_agent_url` (`src-tauri/src/browser/policy.rs`, `src-tauri/src/browser/mod.rs`) |
 | File paths | Repository-relative joins that refuse `..`, absolute paths, Git metadata and links that leave the repository (`src-tauri/src/engine/git_cli.rs`) |
+| Binary and archive viewers | Listing-only inspection with no extraction, traversal flagging, and bounded entry and inflation limits (`src-tauri/crates/waylode-explorer/src/formats/archive.rs`, `src-tauri/src/asset/archive.rs`) |
+| VS Code extension themes | Declarative `.vsix` parsing without extraction or execution, SHA-256 consent binding, fail-closed approval loading, and safe-mode disablement (`src-tauri/src/vscode_ext/mod.rs`, `src-tauri/crates/waylode-explorer/src/vscode/`) |
+| Organization policy | Admin-owned OS paths, symlink rejection, fail-closed `PolicyLoadOutcome::Rejected` handling, and closed `LOCKABLE` table enforcement (`src-tauri/src/enterprise_policy.rs`, `src-tauri/src/enterprise_policy/locks.rs`) |
 
 ### 2. Repositories and agents
 
@@ -71,6 +74,8 @@ admitted to Git and read tools only.
 | `waylode-mcp` | The same trust gate; it can never grant trust |
 | Agent shell commands | The harness gate reads the command line. It is not a sandbox; isolation is opted into separately |
 | Messages between agents | Rendered as quoted data with control characters removed, and marked when no person wrote them |
+| Mavi delegation | Parent-mode bounds, `DelegateConsent`, worktree isolation, wake and message limits, and custom ACP review refusal (`src-tauri/src/mavi/delegate.rs`) |
+| Codex and ACP threads | Host-owned permission mode mapping, explicit bypass acknowledgement, `procguard` spawning, bounded NDJSON frames, and fail-closed permission timeouts (`src-tauri/src/mavi/codex.rs`, `src-tauri/src/acp/mod.rs`) |
 | Remote runners over SSH | Validated destinations, quoting, strict host keys |
 | Local sockets | Peer user checked; no socket where that check is unavailable |
 
@@ -111,6 +116,7 @@ Waylode Primary runs no server and opens no relay connection by default.
 | Downgrade | Refused (`src-tauri/src/desktop/updater.rs`) |
 | Update payload | Digest and signature checked before it is written |
 | Headless suite | Sigstore identity bound to the tag; a missing verifier fails |
+| Portable bundles | Zero-Git-spawn ID reads, sanitized `PATH` resolution, SHA-256 verification, suite signature checks, and exclusion of secrets and hooks (`src-tauri/src/portable_repo_id.rs`, `scripts/cloud/portable.sh`) |
 | Companion tools | A built-in pin or a signed manifest (`src-tauri/src/tool_install/release.rs`) |
 | Workflows | Actions pinned to commits, read-only by default; signing secrets only in the `release-signing` environment |
 | Dependencies | `cargo deny`, `bun audit`, dependency review; unknown registries and Git sources refused |
