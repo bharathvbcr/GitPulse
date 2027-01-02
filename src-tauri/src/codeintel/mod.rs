@@ -4568,9 +4568,13 @@ pub(crate) mod tests {
     #[test]
     fn devmap_home_override_is_observed_in_an_isolated_process() {
         if let Some(expected) = std::env::var_os("GITPULSE_DEVMAP_HOME_CHILD") {
+            let expected_state = devmap_extract::paths::scoped_home_state_dir(
+                Path::new(&expected),
+                Path::new("/ignored/repository"),
+            );
             assert_eq!(
                 devmap_db_path("/ignored/repository"),
-                PathBuf::from(expected).join("codeintel/devmap.sqlite")
+                expected_state.join("codeintel/devmap.sqlite")
             );
             return;
         }

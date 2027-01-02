@@ -400,17 +400,24 @@ pub fn provision_worktree_devmap(
     }
 
     let anchor_state = devmap_query::paths::state_dir(&anchor);
-    let Ok(anchor_rel_state) = anchor_state.strip_prefix(&anchor) else {
+    let resolved_target_state = devmap_query::paths::state_dir(&worktree);
+    if anchor_state == resolved_target_state {
         return Ok(DevmapWorktreeProvision::skipped(
-            "DEVMAP_HOME points outside the anchor worktree",
+            "anchor and target worktree resolve to the same DevMap state directory",
             start,
         ));
-    };
-    let Some(anchor_state_name) = plain_single_dir_component(anchor_rel_state) else {
-        return Ok(DevmapWorktreeProvision::skipped(
-            "anchor DevMap state directory is not a top-level worktree directory",
-            start,
-        ));
+    }
+    let anchor_in_repo_state_name = match anchor_state.strip_prefix(&anchor) {
+        Ok(anchor_rel_state) => match plain_single_dir_component(anchor_rel_state) {
+            Some(name) => Some(name),
+            None => {
+                return Ok(DevmapWorktreeProvision::skipped(
+                    "anchor DevMap state directory is not a top-level worktree directory",
+                    start,
+                ));
+            }
+        },
+        Err(_) => None,
     };
 
     let anchor_db = devmap_query::paths::store_path(&anchor);
@@ -447,34 +454,56 @@ pub fn provision_worktree_devmap(
     };
     drop(anchor_store);
 
-    let target_state_name = if worktree.join(devmap_query::paths::STATE_DIR).is_dir() {
-        devmap_query::paths::STATE_DIR
-    } else if worktree
-        .join(devmap_query::paths::LEGACY_STATE_DIR)
-        .is_dir()
-    {
-        devmap_query::paths::LEGACY_STATE_DIR
-    } else {
-        anchor_state_name
-    };
+    let (target_state, target_in_repo_state_name) =
+        match resolved_target_state.strip_prefix(&worktree) {
+            Ok(rel) => {
+                let name = if worktree.join(devmap_query::paths::STATE_DIR).is_dir()
+                    && rel == Path::new(devmap_query::paths::STATE_DIR)
+                {
+                    devmap_query::paths::STATE_DIR
+                } else if worktree
+                    .join(devmap_query::paths::LEGACY_STATE_DIR)
+                    .is_dir()
+                    && rel == Path::new(devmap_query::paths::LEGACY_STATE_DIR)
+                {
+                    devmap_query::paths::LEGACY_STATE_DIR
+                } else if rel == Path::new(devmap_query::paths::STATE_DIR) {
+                    anchor_in_repo_state_name.unwrap_or(devmap_query::paths::STATE_DIR)
+                } else {
+                    match plain_single_dir_component(rel) {
+                        Some(name) => name,
+                        None => {
+                            return Ok(DevmapWorktreeProvision::skipped(
+                            "target DevMap state directory is not a top-level worktree directory",
+                            start,
+                        ));
+                        }
+                    }
+                };
+                (worktree.join(name), Some(name))
+            }
+            Err(_) => (resolved_target_state, None),
+        };
 
-    // Ahead of every write below: a linked folder would take them into another
-    // checkout's index.
-    for path in [
-        worktree.join(target_state_name).join("codeintel"),
-        devmap_query::paths::store_path(&worktree),
-    ] {
-        if let Some(reason) = super::leads_outside(&worktree, &path) {
-            return Ok(DevmapWorktreeProvision::skipped(reason, start));
+    if let Some(target_state_name) = target_in_repo_state_name {
+        // Ahead of every write below: a linked folder would take them into another
+        // checkout's index.
+        for path in [
+            target_state.join("codeintel"),
+            devmap_query::paths::store_path(&worktree),
+        ] {
+            if let Some(reason) = super::leads_outside(&worktree, &path) {
+                return Ok(DevmapWorktreeProvision::skipped(reason, start));
+            }
         }
-    }
 
-    let exclude = ensure_dir_excluded(&worktree, target_state_name, DEVMAP_EXCLUDE_MARKER);
-    if !exclude.is_clean() {
-        return Err(CommandError::from(format!(
-            "refusing to seed DevMap into {} because {target_state_name}/ is not git-ignored: {exclude:?}",
-            worktree.display()
-        )));
+        let exclude = ensure_dir_excluded(&worktree, target_state_name, DEVMAP_EXCLUDE_MARKER);
+        if !exclude.is_clean() {
+            return Err(CommandError::from(format!(
+                "refusing to seed DevMap into {} because {target_state_name}/ is not git-ignored: {exclude:?}",
+                worktree.display()
+            )));
+        }
     }
 
     // The lane's own map, when it is already there and readable.
@@ -503,7 +532,6 @@ pub fn provision_worktree_devmap(
         super::OwnMap::Replaceable => {}
     }
 
-    let target_state = worktree.join(target_state_name);
     let target_codeintel = target_state.join("codeintel");
     fs::create_dir_all(&target_codeintel).map_err(|e| {
         CommandError::from(format!(
@@ -595,8 +623,12 @@ pub fn provision_worktree_devmap(
                 }
                 let _ = fs::remove_file(&target_csr);
             }
+            let anchor_excluded = match anchor_in_repo_state_name {
+                Some(name) => ensure_dir_excluded(&anchor, name, DEVMAP_EXCLUDE_MARKER).is_clean(),
+                None => true,
+            };
             if !anchor_csr.is_file()
-                && ensure_dir_excluded(&anchor, anchor_state_name, DEVMAP_EXCLUDE_MARKER).is_clean()
+                && anchor_excluded
                 && materialize_csr_from_store(&seeded_store, &anchor_csr)
                 && !target_csr.exists()
                 && reflink_copy_file(&anchor_csr, &target_csr).is_ok()
@@ -799,17 +831,24 @@ pub fn provision_worktree_devmap_zero_copy(
     }
 
     let anchor_state = devmap_query::paths::state_dir(&anchor);
-    let Ok(anchor_rel_state) = anchor_state.strip_prefix(&anchor) else {
+    let resolved_target_state = devmap_query::paths::state_dir(&worktree);
+    if anchor_state == resolved_target_state {
         return Ok(DevmapWorktreeProvision::skipped(
-            "DEVMAP_HOME points outside the anchor worktree",
+            "anchor and target worktree resolve to the same DevMap state directory",
             start,
         ));
-    };
-    let Some(anchor_state_name) = plain_single_dir_component(anchor_rel_state) else {
-        return Ok(DevmapWorktreeProvision::skipped(
-            "anchor DevMap state directory is not a top-level worktree directory",
-            start,
-        ));
+    }
+    let anchor_in_repo_state_name = match anchor_state.strip_prefix(&anchor) {
+        Ok(anchor_rel_state) => match plain_single_dir_component(anchor_rel_state) {
+            Some(name) => Some(name),
+            None => {
+                return Ok(DevmapWorktreeProvision::skipped(
+                    "anchor DevMap state directory is not a top-level worktree directory",
+                    start,
+                ));
+            }
+        },
+        Err(_) => None,
     };
 
     let anchor_db = devmap_query::paths::store_path(&anchor);
@@ -844,36 +883,61 @@ pub fn provision_worktree_devmap_zero_copy(
         }
     };
     let anchor_csr = Store::csr_sidecar_path(&anchor_db);
-    if !anchor_csr.is_file()
-        && ensure_dir_excluded(&anchor, anchor_state_name, DEVMAP_EXCLUDE_MARKER).is_clean()
-    {
+    let anchor_excluded = match anchor_in_repo_state_name {
+        Some(name) => ensure_dir_excluded(&anchor, name, DEVMAP_EXCLUDE_MARKER).is_clean(),
+        None => true,
+    };
+    if !anchor_csr.is_file() && anchor_excluded {
         let _ = materialize_csr_from_store(&anchor_store, &anchor_csr);
     }
     drop(anchor_store);
 
-    let target_state_name = if worktree.join(devmap_query::paths::STATE_DIR).is_dir() {
-        devmap_query::paths::STATE_DIR
-    } else if worktree
-        .join(devmap_query::paths::LEGACY_STATE_DIR)
-        .is_dir()
-    {
-        devmap_query::paths::LEGACY_STATE_DIR
-    } else {
-        anchor_state_name
-    };
+    let (target_state, target_in_repo_state_name) =
+        match resolved_target_state.strip_prefix(&worktree) {
+            Ok(rel) => {
+                let name = if worktree.join(devmap_query::paths::STATE_DIR).is_dir()
+                    && rel == Path::new(devmap_query::paths::STATE_DIR)
+                {
+                    devmap_query::paths::STATE_DIR
+                } else if worktree
+                    .join(devmap_query::paths::LEGACY_STATE_DIR)
+                    .is_dir()
+                    && rel == Path::new(devmap_query::paths::LEGACY_STATE_DIR)
+                {
+                    devmap_query::paths::LEGACY_STATE_DIR
+                } else if rel == Path::new(devmap_query::paths::STATE_DIR) {
+                    anchor_in_repo_state_name.unwrap_or(devmap_query::paths::STATE_DIR)
+                } else {
+                    match plain_single_dir_component(rel) {
+                        Some(name) => name,
+                        None => {
+                            return Ok(DevmapWorktreeProvision::skipped(
+                            "target DevMap state directory is not a top-level worktree directory",
+                            start,
+                        ));
+                        }
+                    }
+                };
+                (worktree.join(name), Some(name))
+            }
+            Err(_) => (resolved_target_state, None),
+        };
 
-    let exclude = ensure_dir_excluded(&worktree, target_state_name, DEVMAP_EXCLUDE_MARKER);
-    if !exclude.is_clean() {
-        return Err(CommandError::from(format!(
-            "refusing to write DevMap stack lease into {} because {target_state_name}/ is not git-ignored: {exclude:?}",
-            worktree.display()
-        )));
+    if let Some(target_state_name) = target_in_repo_state_name {
+        let exclude = ensure_dir_excluded(&worktree, target_state_name, DEVMAP_EXCLUDE_MARKER);
+        if !exclude.is_clean() {
+            return Err(CommandError::from(format!(
+                "refusing to write DevMap stack lease into {} because {target_state_name}/ is not git-ignored: {exclude:?}",
+                worktree.display()
+            )));
+        }
     }
 
-    // Create the excluded target state directory before `provision_stacked_worktree`
+    // Create the target state directory before `provision_stacked_worktree`
     // so `devmap_extract::paths::state_dir(&worktree)` picks `target_state_name` even
-    // when the anchor uses `.devmap` (`LEGACY_STATE_DIR`).
-    let target_codeintel = worktree.join(target_state_name).join("codeintel");
+    // when the anchor uses `.devcouncil` (`LEGACY_STATE_DIR`), or creates the
+    // external scoped directory under an absolute `DEVMAP_HOME`.
+    let target_codeintel = target_state.join("codeintel");
     fs::create_dir_all(&target_codeintel).map_err(|e| {
         CommandError::from(format!(
             "failed to create {}: {e}",
@@ -5135,6 +5199,103 @@ mod tests {
         assert!(
             overlap.is_empty(),
             "disjoint hunk edits to alpha and beta in src/shared.rs must produce zero CSR overlap, got {overlap:?}"
+        );
+    }
+
+    #[test]
+    fn provision_worktree_devmap_succeeds_under_external_absolute_devmap_home() {
+        let lock = crate::test_support::env::env_serial();
+        let external_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&lock)
+            .set(devmap_extract::paths::HOME_ENV, external_home.path());
+
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path();
+        crate::test_support::trust_repo(anchor);
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("lane-external-cow");
+        git(
+            anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane/external-cow",
+                wt.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&wt);
+
+        let report =
+            provision_worktree_devmap(anchor, &wt).expect("provision under external DEVMAP_HOME");
+        assert!(report.seeded, "{report:?}");
+
+        let anchor_state = devmap_query::paths::state_dir(anchor);
+        let target_state = devmap_query::paths::state_dir(&wt);
+        assert_ne!(anchor_state, target_state);
+        assert!(
+            target_state.starts_with(
+                external_home
+                    .path()
+                    .join(devmap_extract::paths::WORKTREES_DIR)
+            ),
+            "target state {} should live under {}/worktrees",
+            target_state.display(),
+            external_home.path().display()
+        );
+        assert!(devmap_query::paths::store_path(&wt).is_file());
+        assert!(
+            !wt.join(devmap_query::paths::STATE_DIR).exists(),
+            "external DEVMAP_HOME must not create an in-repo .devmap directory"
+        );
+    }
+
+    #[test]
+    fn provision_worktree_devmap_zero_copy_succeeds_under_external_absolute_devmap_home() {
+        let lock = crate::test_support::env::env_serial();
+        let external_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&lock)
+            .set(devmap_extract::paths::HOME_ENV, external_home.path());
+
+        let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
+        let anchor = anchor_dir.path();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("lane-external-zero-copy");
+        git(
+            anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane/external-zero-copy",
+                wt.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&wt);
+
+        let report = provision_worktree_devmap_zero_copy(anchor, &wt)
+            .expect("zero-copy provision under external DEVMAP_HOME");
+        assert!(report.seeded, "{report:?}");
+        assert!(report.zero_copy_base_ref, "{report:?}");
+        assert!(!report.is_cow);
+
+        let target_state = devmap_query::paths::state_dir(&wt);
+        assert!(
+            target_state.starts_with(
+                external_home
+                    .path()
+                    .join(devmap_extract::paths::WORKTREES_DIR)
+            ),
+            "target state {} should live under {}/worktrees",
+            target_state.display(),
+            external_home.path().display()
+        );
+        assert!(devmap_extract::paths::stack_lease_path(&wt).is_file());
+        assert!(
+            !wt.join(devmap_query::paths::STATE_DIR).exists(),
+            "external DEVMAP_HOME must not create an in-repo .devmap directory"
         );
     }
 }
