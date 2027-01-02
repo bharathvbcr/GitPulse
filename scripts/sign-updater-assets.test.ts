@@ -182,7 +182,13 @@ describe("the signed update metadata", () => {
     const text = readFileSync(path.join(dir, name), "utf8");
     const publicKey = parseUpdaterPublicKey(pubkey);
     expect(() => verifyUpdaterSignature({ content: Buffer.from(text), name, version, sigText, publicKey })).not.toThrow();
-    for (const [field, from, to] of [["critical", '"critical": false', '"critical": true'], ["min_supported", '"min_supported": null', '"min_supported": "9.9.9"'], ["channels", '"stable",', ""], ["notes_sha256", /"notes_sha256": "(.)/, '"notes_sha256": "0']] as const) {
+    for (const [field, from, to] of [
+      ["critical", '"critical": false', '"critical": true'],
+      ["min_supported", '"min_supported": null', '"min_supported": "9.9.9"'],
+      ["channels", '"stable",', ""],
+      ["notes_sha256", /"notes_sha256": "(.)/, '"notes_sha256": "0'],
+      ["notes_url", '"notes_url": "https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.6"', '"notes_url": "https://evil.example/notes"'],
+    ] as const) {
       const bad = text.replace(from as string, to as string);
       expect(bad, field).not.toBe(text);
       expect(() => verifyUpdaterSignature({ content: Buffer.from(bad), name, version, sigText, publicKey }), field).toThrow(/does not verify/);
@@ -191,12 +197,16 @@ describe("the signed update metadata", () => {
 
   it("validateUpdateMeta refuses a field that does not belong to the version", () => {
     const meta = buildUpdateMeta({ version: "0.2.6", notes, payloadSha256: () => "a".repeat(64) });
+    expect(meta.notes_url).toBe("https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.6");
     const text = serializeUpdateMeta(meta);
     expect(() => validateUpdateMeta(text, "0.2.7")).toThrow(/is for "0.2.6"/);
     expect(() => validateUpdateMeta(text.replace('"schema": 1', '"schema": 2'), "0.2.6")).toThrow(/schema/);
     expect(() => validateUpdateMeta(text.replace('"critical": false', '"critical": "no"'), "0.2.6")).toThrow(/critical/);
     expect(() => validateUpdateMeta(text.replace('"min_supported": null', '"min_supported": "x"'), "0.2.6")).toThrow(/min_supported/);
     expect(() => validateUpdateMeta(text.replace("windows-x86_64-nsis", "windows-x86_64-exe"), "0.2.6")).toThrow(/platform keys/);
+    expect(() => validateUpdateMeta(text.replace(meta.notes_url, "https://evil.example/releases/tag/v0.2.6"), "0.2.6")).toThrow(/notes_url/);
+    expect(() => validateUpdateMeta(text.replace(meta.notes_url, "https://github.com/bharathvbcr/WayLode/releases/tag/v0.2.7"), "0.2.6")).toThrow(/notes_url/);
+    expect(() => validateUpdateMeta(text, "0.2.6", { repo: "bharathvbcr/waylode-releases" })).toThrow(/notes_url/);
     expect(() => validateUpdateMeta("{", "0.2.6")).toThrow(/not JSON/);
   });
 

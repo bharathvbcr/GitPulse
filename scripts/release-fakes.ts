@@ -107,7 +107,7 @@ export function fakeGitHub(options: { hook?: (method: string, endpoint: string) 
   const rolling = () => releases.get(ROLLING_TAG);
   const asset = (name: string) => rolling()?.assets.find((a) => a.name === name);
   return {
-    gh, releases, calls, state, asset,
+    gh, repo, releases, calls, state, asset,
     channelFile: (channel: string) => { const a = asset(`${channel}.json`); return a ? JSON.parse(a.bytes) : null; },
     channelVersion: (channel: string) => { const a = asset(`${channel}.json`); return a ? (JSON.parse(a.bytes).version as string) : null; },
     nextId: () => nextId++,
@@ -117,6 +117,7 @@ export function fakeGitHub(options: { hook?: (method: string, endpoint: string) 
 export type ReleaseSpec = {
   version: string;
   tag?: string;
+  repo?: string;
   notes?: string;
   draft?: boolean;
   minSupported?: string | null;
@@ -147,7 +148,7 @@ export function addSignedRelease(g: ReturnType<typeof fakeGitHub>, key: TestKey,
   for (const name of signedInstallerNames(version)) {
     assets.set(`${name}.sig`, minisign(key, name, version, { data: Buffer.from(bytes(name)) }));
   }
-  const meta = buildUpdateMeta({ version, notes, minSupported: spec.minSupported ?? null, critical: spec.critical ?? false, payloadSha256: (file) => sha256(bytes(file)) });
+  const meta = buildUpdateMeta({ version, notes, minSupported: spec.minSupported ?? null, critical: spec.critical ?? false, payloadSha256: (file) => sha256(bytes(file)), repo: spec.repo ?? g.repo });
   if (spec.edition !== undefined) meta.edition = spec.edition;
   const metaText = serializeUpdateMeta(meta);
   const metaName = updateMetaName(version);

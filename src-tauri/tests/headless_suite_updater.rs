@@ -134,6 +134,7 @@ fn build_headless_manifest(
             sha256: archive_sha,
         },
     );
+    let base_url = "https://github.com/bharathvbcr/WayLode";
     let meta = SignedUpdateMeta {
         schema: 1,
         version: version.to_string(),
@@ -141,6 +142,7 @@ fn build_headless_manifest(
         min_supported: None,
         critical: false,
         notes_sha256: sha256_hex(notes.as_bytes()),
+        notes_url: Some(format!("{base_url}/releases/tag/v{version}")),
         platforms: meta_platforms,
     };
     let meta_json = serde_json::to_string_pretty(&meta).unwrap();
@@ -152,7 +154,6 @@ fn build_headless_manifest(
         meta_json.as_bytes(),
     );
 
-    let base_url = "https://github.com/bharathvbcr/WayLode";
     let mut platforms = BTreeMap::new();
     platforms.insert(
         platform_key,
@@ -707,20 +708,32 @@ fn an_earlier_backup_outlives_every_update_that_did_not_pass_its_check() {
     std::fs::write(bin_dir.join("wl"), b"never-checked-wl").unwrap();
     std::fs::write(backup.join("wl"), b"last-good-wl").unwrap();
 
-    let (_, _, pubkey) = test_minisign_keypair();
+    let (sk, key_id, pubkey) = test_minisign_keypair();
     let keyring = UpdaterKeyring::new(pubkey, None).expect("valid test keyring");
-    let extracted = staging_dir.join("suite");
-    std::fs::create_dir_all(&extracted).unwrap();
-    std::fs::write(extracted.join("wl"), b"new-wl").unwrap();
+    let archive_bytes = build_tar_gz(&[("wl", b"new-wl")]);
+    let archive_sha = sha256_hex(&archive_bytes);
+    let archive_name = "waylode-linux-x86_64-headless-suite-1.0.0.tar.gz";
+    let asset = SuiteLockAsset {
+        name: archive_name.to_string(),
+        url: format!(
+            "https://github.com/bharathvbcr/WayLode/releases/download/v1.0.0/{archive_name}"
+        ),
+        sha256: archive_sha.clone(),
+        format: "tar.gz".to_string(),
+        binaries: vec!["wl".to_string()],
+    };
+    let extracted = stage_and_extract_verified_suite_archive(&staging_dir, &asset, &archive_bytes)
+        .expect("stage verified suite archive");
+    let archive_sig = minisign_ed(&sk, &key_id, archive_name, "1.0.0", &archive_bytes);
     let staged = StagedUpdate {
         version: "1.0.0".to_string(),
         channel: ReleaseChannel::OssStable,
         platform: "linux-x86_64-headless-suite".to_string(),
-        file_name: "suite".to_string(),
-        sha256: String::new(),
-        signature: String::new(),
+        file_name: archive_name.to_string(),
+        sha256: archive_sha,
+        signature: archive_sig,
         staged_path: extracted,
-        size_bytes: 0,
+        size_bytes: archive_bytes.len() as u64,
         staged_at_unix: 0,
         is_downgrade: false,
     };
@@ -1049,6 +1062,9 @@ fn build_desktop_only_manifest(
         min_supported: None,
         critical: false,
         notes_sha256: sha256_hex(notes.as_bytes()),
+        notes_url: Some(format!(
+            "https://github.com/bharathvbcr/WayLode/releases/tag/v{version}"
+        )),
         platforms: meta_platforms,
     };
     let meta_json = serde_json::to_string(&meta).unwrap();
@@ -1582,5 +1598,69 @@ fn custom_prefix_detection_uses_absolute_waylode_bin_dir_or_colocated_companions
             None,
         ),
         "unknown"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn headless_suite_apply_rejects_tampered_staged_binary_without_modifying_install_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging_dir = dir.path().join("staging");
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(bin_dir.join("wl"), b"original-wl").unwrap();
+    std::fs::write(bin_dir.join("wayloded"), b"original-wayloded").unwrap();
+
+    let (sk, key_id, pubkey) = test_minisign_keypair();
+    let keyring = UpdaterKeyring::new(pubkey, None).unwrap();
+    let archive_bytes = build_tar_gz(&[("wl", b"good-new-wl"), ("wayloded", b"good-new-d")]);
+    let archive_sha = sha256_hex(&archive_bytes);
+    let archive_name = "waylode-linux-x86_64-headless-suite-1.0.0.tar.gz";
+    let asset = SuiteLockAsset {
+        name: archive_name.to_string(),
+        url: format!(
+            "https://github.com/bharathvbcr/WayLode/releases/download/v1.0.0/{archive_name}"
+        ),
+        sha256: archive_sha.clone(),
+        format: "tar.gz".to_string(),
+        binaries: vec!["wl".to_string(), "wayloded".to_string()],
+    };
+    let extracted = stage_and_extract_verified_suite_archive(&staging_dir, &asset, &archive_bytes)
+        .expect("stage verified suite archive");
+    let archive_sig = minisign_ed(&sk, &key_id, archive_name, "1.0.0", &archive_bytes);
+
+    // Tamper with one binary in the staged directory after extraction.
+    std::fs::write(extracted.join("wl"), b"evil-tampered-wl").unwrap();
+
+    let staged = StagedUpdate {
+        version: "1.0.0".to_string(),
+        channel: ReleaseChannel::OssStable,
+        platform: "linux-x86_64-headless-suite".to_string(),
+        file_name: archive_name.to_string(),
+        sha256: archive_sha,
+        signature: archive_sig,
+        staged_path: extracted,
+        size_bytes: archive_bytes.len() as u64,
+        staged_at_unix: 0,
+        is_downgrade: false,
+    };
+
+    let err = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxHeadlessSuite,
+        &bin_dir,
+        "0.2.0",
+        &keyring,
+        &BusyWorkloadSnapshot::default(),
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, UpdaterError::PayloadDigestMismatch { .. }));
+    assert_eq!(std::fs::read(bin_dir.join("wl")).unwrap(), b"original-wl");
+    assert_eq!(
+        std::fs::read(bin_dir.join("wayloded")).unwrap(),
+        b"original-wayloded"
     );
 }
