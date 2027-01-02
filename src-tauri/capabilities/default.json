@@ -493,6 +493,7 @@
     "allow-cmd-auto-resolve-conflict",
     "allow-cmd-auto-resolve-all-conflicts",
     "allow-cmd-save-export",
+    "allow-cmd-export-archive",
     "allow-cmd-scan-coverage",
     "allow-cmd-scan-deps-health",
     "allow-cmd-scan-secrets",

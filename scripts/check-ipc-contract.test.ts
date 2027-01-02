@@ -567,9 +567,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_sparse_checkout_add")).toBe(true);
     expect(found.has("cmd_sparse_checkout_disable")).toBe(true);
     // 669 with cmd_intent_to_add and cmd_set_executable_mode.
-    expect(found.size).toBe(669);
     expect(found.has("cmd_intent_to_add")).toBe(true);
     expect(found.has("cmd_set_executable_mode")).toBe(true);
+    // 670 with cmd_export_archive (git archive, to a path the native panel picks).
+    expect(found.size).toBe(670);
+    expect(found.has("cmd_export_archive")).toBe(true);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
     expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);
