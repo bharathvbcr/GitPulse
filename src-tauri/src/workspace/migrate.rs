@@ -108,6 +108,10 @@ pub struct RebindOptions {
     pub old_root: PathBuf,
     pub new_root: PathBuf,
     pub config_dir: PathBuf,
+    /// Common Git directory of the checkout on the source host. Needed when that
+    /// checkout was a linked worktree: `workbench.sqlite` names the family by
+    /// `local:<common_git_dir>`, and family `ledger.sqlite` rows may name the
+    /// primary checkout instead of `old_root`.
     pub old_common_git_dir: Option<PathBuf>,
 }
 
@@ -174,6 +178,8 @@ pub struct ArchiveManifest {
     pub format_version: u32,
     pub exported_at_unix: u64,
     pub source_repo_root: String,
+    /// Canonical common Git directory of the exported checkout, so a linked
+    /// worktree keeps its family identity across hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_common_git_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1204,17 +1210,12 @@ fn rebind_ledger_staged(
         .map_err(|e| format!("cannot begin ledger transaction: {e}"))?;
 
     // Collect every distinct old -> new path pair to recompute fnv1a64 worktree_keys.
-    let mut key_map: BTreeMap<String, String> = BTreeMap::new();
-    let old_root_key = crate::ledger::transcript_key(old_root);
-    let old_primary_key = old_primary_root.map(crate::ledger::transcript_key);
-    let new_root_key = crate::ledger::transcript_key(new_root);
-    if old_root_key != new_root_key {
-        key_map.insert(old_root_key.clone(), new_root_key.clone());
-    }
-    if let Some(ref primary_key) = old_primary_key {
-        if *primary_key != new_root_key {
-            key_map.insert(primary_key.clone(), new_root_key.clone());
-        }
+    // Pairs under `old_root` and pairs only under the primary checkout are kept
+    // apart: both can map to one new path, and the packed worktree's own rows win.
+    let mut keys = LedgerKeyMaps::default();
+    record_key_mapping(&mut keys.from_old_root, old_root, new_root);
+    if let Some(primary) = old_primary_root {
+        record_key_mapping(&mut keys.from_old_primary, primary, new_root);
     }
 
     let mut counts = LedgerRebindCounts {
@@ -1244,7 +1245,7 @@ fn rebind_ledger_staged(
         {
             let s = path_to_utf8(&rewritten, "rewritten event repo_path")?;
             if s != repo_path {
-                record_key_mapping(&mut key_map, Path::new(&repo_path), &rewritten);
+                keys.record(Path::new(&repo_path), old_root, &rewritten);
                 new_repo = s;
                 changed = true;
             }
@@ -1256,7 +1257,7 @@ fn rebind_ledger_staged(
             {
                 let s = path_to_utf8(&rewritten, "rewritten event worktree_path")?;
                 if s != *wt {
-                    record_key_mapping(&mut key_map, Path::new(wt), &rewritten);
+                    keys.record(Path::new(wt), old_root, &rewritten);
                     new_wt = Some(s);
                     changed = true;
                 }
@@ -1279,7 +1280,7 @@ fn rebind_ledger_staged(
         old_root,
         old_primary_root,
         new_root,
-        &mut key_map,
+        &mut keys,
     )?;
     for table in [
         "fleet_metrics",
@@ -1294,15 +1295,15 @@ fn rebind_ledger_staged(
                 old_root,
                 old_primary_root,
                 new_root,
-                &mut key_map,
+                &mut keys,
             )?;
         }
     }
 
     // Recompute fnv1a64 worktree_key values across all four cursor/watermark tables.
-    // Apply `old_root_key` first so the packed worktree's own cursor/watermark takes
-    // precedence when both the linked worktree and primary checkout have rows in the
-    // family ledger; colliding `old_primary_key` rows are then ignored and cleaned up.
+    // `old_root` keys go first and, as ever, stop the rebind if the destination
+    // already holds the same row. A primary-checkout row that collides with one the
+    // packed worktree (or the destination) already has is superseded and dropped.
     for table in [
         "transcript_cursors",
         "reflog_watermarks",
@@ -1310,50 +1311,25 @@ fn rebind_ledger_staged(
         "transcript_baselines",
     ] {
         if table_exists(&tx, table)? {
-            if let Some(new_key) = key_map.get(&old_root_key) {
+            for (old_key, new_key) in &keys.from_old_root {
                 let sql = format!("UPDATE {table} SET worktree_key = ?1 WHERE worktree_key = ?2");
-                let changed = tx
-                    .execute(&sql, rusqlite::params![new_key, &old_root_key])
-                    .map_err(|e| format!("failed to update {table}.worktree_key: {e}"))?;
-                counts.worktree_keys_updated += changed;
-            }
-            if let Some(ref primary_key) = old_primary_key {
-                if *primary_key != old_root_key {
-                    if let Some(new_key) = key_map.get(primary_key) {
-                        let sql = format!(
-                            "UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"
-                        );
-                        let changed = tx
-                            .execute(&sql, rusqlite::params![new_key, primary_key])
-                            .map_err(|e| format!("failed to update {table}.worktree_key: {e}"))?;
-                        counts.worktree_keys_updated += changed;
-                        let del = format!("DELETE FROM {table} WHERE worktree_key = ?1");
-                        tx.execute(&del, rusqlite::params![primary_key])
-                            .map_err(|e| format!("failed to clean up {table}.worktree_key: {e}"))?;
-                    }
-                }
-            }
-            for (old_key, new_key) in &key_map {
-                if *old_key == old_root_key || old_primary_key.as_deref() == Some(old_key.as_str())
-                {
-                    continue;
-                }
-                let sql = if old_primary_root.is_some() {
-                    format!(
-                        "UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"
-                    )
-                } else {
-                    format!("UPDATE {table} SET worktree_key = ?1 WHERE worktree_key = ?2")
-                };
-                let changed = tx
+                counts.worktree_keys_updated += tx
                     .execute(&sql, rusqlite::params![new_key, old_key])
                     .map_err(|e| format!("failed to update {table}.worktree_key: {e}"))?;
-                counts.worktree_keys_updated += changed;
-                if old_primary_root.is_some() {
-                    let del = format!("DELETE FROM {table} WHERE worktree_key = ?1");
-                    tx.execute(&del, rusqlite::params![old_key])
-                        .map_err(|e| format!("failed to clean up {table}.worktree_key: {e}"))?;
+            }
+            for (old_key, new_key) in &keys.from_old_primary {
+                if keys.from_old_root.contains_key(old_key) {
+                    continue;
                 }
+                let sql = format!(
+                    "UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"
+                );
+                counts.worktree_keys_updated += tx
+                    .execute(&sql, rusqlite::params![new_key, old_key])
+                    .map_err(|e| format!("failed to update {table}.worktree_key: {e}"))?;
+                let del = format!("DELETE FROM {table} WHERE worktree_key = ?1");
+                tx.execute(&del, rusqlite::params![old_key])
+                    .map_err(|e| format!("failed to clean up {table}.worktree_key: {e}"))?;
             }
         }
     }
@@ -1363,6 +1339,24 @@ fn rebind_ledger_staged(
     conn.close()
         .map_err(|(_, e)| format!("failed to close staged ledger.sqlite: {e}"))?;
     Ok(counts)
+}
+
+/// Old -> new `worktree_key` pairs, by which source root the path was under.
+#[derive(Default)]
+struct LedgerKeyMaps {
+    from_old_root: BTreeMap<String, String>,
+    from_old_primary: BTreeMap<String, String>,
+}
+
+impl LedgerKeyMaps {
+    fn record(&mut self, old_path: &Path, old_root: &Path, new_path: &Path) {
+        let map = if old_path.starts_with(old_root) {
+            &mut self.from_old_root
+        } else {
+            &mut self.from_old_primary
+        };
+        record_key_mapping(map, old_path, new_path);
+    }
 }
 
 fn record_key_mapping(key_map: &mut BTreeMap<String, String>, old_path: &Path, new_path: &Path) {
@@ -1379,7 +1373,7 @@ fn rewrite_repo_path_column(
     old_root: &Path,
     old_primary_root: Option<&Path>,
     new_root: &Path,
-    key_map: &mut BTreeMap<String, String>,
+    keys: &mut LedgerKeyMaps,
 ) -> Result<usize, String> {
     if !table_exists(tx, table)? {
         return Ok(0);
@@ -1403,7 +1397,7 @@ fn rewrite_repo_path_column(
         if let Some(rewritten) = rewrite_path_prefix(old_path, old_root, new_root) {
             let new_val = path_to_utf8(&rewritten, "rewritten repo_path")?;
             if new_val != old_val {
-                record_key_mapping(key_map, old_path, &rewritten);
+                keys.record(old_path, old_root, &rewritten);
                 from_old_root.push((old_val, new_val));
             }
         } else if let Some(rewritten) =
@@ -1411,7 +1405,7 @@ fn rewrite_repo_path_column(
         {
             let new_val = path_to_utf8(&rewritten, "rewritten repo_path")?;
             if new_val != old_val {
-                record_key_mapping(key_map, old_path, &rewritten);
+                keys.record(old_path, old_root, &rewritten);
                 from_old_primary.push((old_val, new_val));
             }
         }
@@ -2722,6 +2716,8 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
+/// The primary checkout root behind a common Git directory named `.git`. A bare
+/// repository has no primary checkout, so it yields `None`.
 fn primary_root_from_common_git_dir(common_git_dir: &Path) -> Option<PathBuf> {
     if common_git_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
         common_git_dir
