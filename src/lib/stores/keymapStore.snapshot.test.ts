@@ -82,7 +82,7 @@ describe("applying a config snapshot", () => {
     const keys: UserKeysConfig = structuredClone(DEFAULT_KEYS);
     // An earlier build had none of these in its table.
     for (const [chord, action] of Object.entries(keys.global)) {
-      if (/^repo\.(tab_\d|open|close_tab)$/.test(action)) delete keys.global[chord];
+      if (/^(repo\.(tab_\d|open|close_tab)|git\.(undo|redo)_op)$/.test(action)) delete keys.global[chord];
     }
     keys.global["CmdOrCtrl+3"] = "unbind";
     keys.global["ctrl+4"] = "palette.open";
@@ -92,6 +92,8 @@ describe("applying a config snapshot", () => {
     expect(keymapStore.chordForAction("repo.tab_2")).toBe("CmdOrCtrl+2");
     expect(keymapStore.isActionOverridden("repo.tab_2")).toBe(false);
     expect(keymapStore.chordForAction("repo.open")).not.toBeNull();
+    expect(keymapStore.chordForAction("git.undo_op")).not.toBeNull();
+    expect(keymapStore.chordForAction("git.redo_op")).not.toBeNull();
     // What the reader unbound, or gave to something else, stays that way.
     expect(keymapStore.getState().keys.global["CmdOrCtrl+3"]).toBe("unbind");
     expect(keymapStore.chordForAction("repo.tab_3")).toBeNull();

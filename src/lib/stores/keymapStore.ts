@@ -674,6 +674,8 @@ const ACTIONS_NEW_TO_SAVED_FILES: ReadonlySet<string> = new Set([
   "repo.move_tab_left",
   "repo.move_tab_right",
   "git.refresh",
+  "git.undo_op",
+  "git.redo_op",
   "appearance.toggle_theme",
   "diff.find",
   "diff.find_next",
