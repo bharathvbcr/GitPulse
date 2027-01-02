@@ -26,6 +26,8 @@ import {
   discoverRendererPid,
   encodePtydFrame,
   evaluateStage1Verdict,
+  FLOOD_YIELD_CHUNK_BYTES,
+  MIN_DSR_SAMPLES,
   MIN_RUNS,
   MODES,
   parseClock,
@@ -46,6 +48,7 @@ import {
   terminateChildProcess,
   waitForFileOrAbort,
   waitForLiveDsrReady,
+  writeFloodPayload,
   type AbRunRecord,
 } from "./stage1-ab-bench.mjs";
 
@@ -544,7 +547,44 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(floodRssRegressed.reasons.join("\n")).toContain("flood resident memory");
   });
 
-  it("renders unified JSON and Markdown reports with spread tables and plain GPUI tradeoffs", () => {
+  it("rejects under-sampled non-idle runs (such as dsr_n: 1) and honors min_dsr_samples override", () => {
+    const singleSampleFlood = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({ "flood/xterm-webgl": { dsr_n: 1 } }),
+    });
+    expect(singleSampleFlood.status).toBe("undecided");
+    expect(singleSampleFlood.decided).toBe(false);
+    expect(singleSampleFlood.passed).toBe(false);
+    expect(singleSampleFlood.reasons.join(" ")).toContain(`fewer than ${MIN_DSR_SAMPLES} DSR samples`);
+
+    const underSampledRedraw = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      runs: makeInterleavedRuns({ "redraw/gpui": { dsr_n: MIN_DSR_SAMPLES - 1 } }),
+    });
+    expect(underSampledRedraw.status).toBe("undecided");
+    expect(underSampledRedraw.passed).toBe(false);
+    expect(underSampledRedraw.reasons.join(" ")).toContain(`fewer than ${MIN_DSR_SAMPLES} DSR samples`);
+
+    // Explicit lower override allows single-sample runs when requested by a test harness.
+    const loweredFloor = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      min_dsr_samples: 1,
+      runs: makeInterleavedRuns({ "flood/xterm-webgl": { dsr_n: 1 } }),
+    });
+    expect(loweredFloor.status).toBe("pass");
+    expect(loweredFloor.passed).toBe(true);
+
+    // Explicit higher override rejects flood runs with dsr_n: 20.
+    const raisedFloor = evaluateStage1Verdict({
+      ...baseLiveInput(),
+      min_dsr_samples: 25,
+    });
+    expect(raisedFloor.status).toBe("undecided");
+    expect(raisedFloor.passed).toBe(false);
+    expect(raisedFloor.reasons.join(" ")).toContain("fewer than 25 DSR samples");
+  });
+
+  it("renders unified JSON and Markdown reports with spread tables, DSR n column, and plain GPUI tradeoffs", () => {
     const report = buildUnifiedReport(baseLiveInput());
     expect(report.schema_version).toBe(1);
     expect(report.verdict.passed).toBe(true);
@@ -559,7 +599,18 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(md).toContain("| Metric | Arm | N | min | p25 | median | p75 | iqr | p95 | max |");
     expect(md).toContain("Redraw resident memory RSS (MiB)");
     expect(md).toContain("Flood resident memory RSS (MiB)");
+    expect(md).toContain(
+      "| Iter | Mode | Arm | PID | Wall (s) | Main CPU (s) | Proc CPU (s) | RSS (MiB) | Idle CPU (%) | Frame p95 (ms) | Paint n | DSR p95 (ms) | DSR n | Flood (MiB/s) |",
+    );
     expect(md).toContain("**PASS**");
+    // Verify per-run DSR n values for redraw (60), flood (20), and idle (n/a).
+    const perRunLines = md.split("\n").filter((line) => line.startsWith("| 1 | "));
+    const redrawRow = perRunLines.find((line) => line.includes("| redraw | `gpui` |"));
+    const floodRow = perRunLines.find((line) => line.includes("| flood | `gpui` |"));
+    const idleRow = perRunLines.find((line) => line.includes("| idle | `gpui` |"));
+    expect(redrawRow).toContain("| 3.10 | 60 | n/a |");
+    expect(floodRow).toContain("| 4.40 | 20 | 95.00 |");
+    expect(idleRow).toContain("| n/a | n/a | n/a |");
     // Verify plain-language GPUI strengths and weaknesses are present verbatim.
     for (const s of STAGE1_GPUI_TRADEOFFS.strengths) expect(md).toContain(s);
     for (const w of STAGE1_GPUI_TRADEOFFS.weaknesses) expect(md).toContain(w);
@@ -568,6 +619,79 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(md).toContain("packages/waylode-core");
     expect(md).toContain("vendored Tauri fork");
     expect(md).toContain("Windows waylode-ptyd transport gap");
+  });
+});
+
+describe("stage1-ab-bench: flood payload event-loop yielding", () => {
+  it("yields periodically during synchronous blocking writes so interval DSR timers can fire", async () => {
+    const emitter = new EventEmitter();
+    let writtenBytes = 0;
+    let writeCount = 0;
+    const fakeBlockingTty = {
+      write(chunk: string) {
+        writtenBytes += Buffer.byteLength(chunk);
+        writeCount += 1;
+        // Simulate a blocking Unix TTY write every 200 lines (~17 KiB) while still returning true.
+        if (writeCount % 200 === 0) {
+          const until = performance.now() + 2;
+          while (performance.now() < until) {
+            // Busy-wait to mimic synchronous kernel TTY write latency.
+          }
+        }
+        return true;
+      },
+      once(event: string, listener: () => void) {
+        return emitter.once(event, listener);
+      },
+    };
+
+    let timerTicks = 0;
+    const timer = setInterval(() => {
+      timerTicks += 1;
+    }, 5);
+
+    try {
+      const targetBytes = FLOOD_YIELD_CHUNK_BYTES * 6;
+      const result = await writeFloodPayload(fakeBlockingTty, targetBytes);
+      expect(result.bytes).toBeGreaterThanOrEqual(targetBytes);
+      expect(result.bytes).toBe(writtenBytes);
+      expect(result.yields).toBeGreaterThanOrEqual(5);
+      expect(timerTicks).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  it("awaits drain when stdout.write returns false under backpressure", async () => {
+    const emitter = new EventEmitter();
+    let writtenBytes = 0;
+    let writeCount = 0;
+    let drainCount = 0;
+    const backpressuredStream = {
+      write(chunk: string) {
+        writtenBytes += Buffer.byteLength(chunk);
+        writeCount += 1;
+        if (writeCount % 50 === 0) {
+          setImmediate(() => {
+            drainCount += 1;
+            emitter.emit("drain");
+          });
+          return false;
+        }
+        return true;
+      },
+      once(event: string, listener: () => void) {
+        return emitter.once(event, listener);
+      },
+    };
+
+    const targetBytes = 32 * 1024;
+    const result = await writeFloodPayload(backpressuredStream, targetBytes, {
+      yieldEveryBytes: FLOOD_YIELD_CHUNK_BYTES,
+    });
+    expect(result.bytes).toBeGreaterThanOrEqual(targetBytes);
+    expect(result.bytes).toBe(writtenBytes);
+    expect(drainCount).toBeGreaterThan(0);
   });
 });
 

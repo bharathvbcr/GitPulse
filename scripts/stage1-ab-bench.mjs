@@ -38,6 +38,8 @@ export const ARMS = Object.freeze(["gpui", "xterm-webgl"]);
 /** @type {readonly ("redraw" | "flood" | "idle")[]} */
 export const MODES = Object.freeze(["redraw", "flood", "idle"]);
 export const MIN_RUNS = 7;
+export const MIN_DSR_SAMPLES = 5;
+export const FLOOD_YIELD_CHUNK_BYTES = 64 * 1024;
 export const PTYD_PROTOCOL = 6;
 export const PTYD_SOCKET_NAME = `ptyd-v${PTYD_PROTOCOL}.sock`;
 export const FRAME_PROBE_OSC = 7700;
@@ -136,6 +138,7 @@ export const STAGE1_GPUI_TRADEOFFS = Object.freeze({
  *   arch: string,
  *   runs: AbRunRecord[],
  *   min_runs?: number,
+ *   min_dsr_samples?: number,
  * }} VerdictInput
  *
  * @typedef {{
@@ -902,7 +905,7 @@ export function parseFrameReplies(text) {
  * - GPUI binary was compiled in debug mode (`build_profile !== "release"`)
  * - fewer than `min_runs` (default 7) valid runs exist per `(mode, arm)`
  * - runs are not interleaved (`streak > 2` in any mode)
- * - any run lost a DSR reply or returned zero `OSC 7700` GPU paint intervals
+ * - any run lost a DSR reply, recorded fewer than `min_dsr_samples` (default 5) DSR samples in a non-idle mode, or returned zero `OSC 7700` GPU paint intervals
  * - any required metric (frame time, DSR latency, flood throughput, RSS, idle CPU) is missing
  *
  * @param {VerdictInput} input
@@ -910,6 +913,7 @@ export function parseFrameReplies(text) {
  */
 export function evaluateStage1Verdict(input) {
   const minRuns = input.min_runs ?? MIN_RUNS;
+  const minDsrSamples = input.min_dsr_samples ?? MIN_DSR_SAMPLES;
   /** @type {string[]} */
   const blocking = [];
 
@@ -922,10 +926,12 @@ export function evaluateStage1Verdict(input) {
 
   const records = input.runs ?? [];
   const valid = records.filter(
-    (r) => !(r.dsr_lost && r.dsr_lost > 0) && (r.mode === "idle" || (r.dsr_n ?? 0) > 0),
+    (r) => !(r.dsr_lost && r.dsr_lost > 0) && (r.mode === "idle" || (r.dsr_n ?? 0) >= minDsrSamples),
   );
   if (valid.length !== records.length) {
-    blocking.push(`${records.length - valid.length} run(s) lost a DSR reply or recorded 0 DSR samples`);
+    blocking.push(
+      `${records.length - valid.length} run(s) lost a DSR reply or recorded fewer than ${minDsrSamples} DSR samples`,
+    );
   }
 
   /** @param {string} mode @param {string} arm */
@@ -1280,12 +1286,12 @@ export function renderMarkdownReport(report) {
     "",
     "## Per-Run Measurements",
     "",
-    "| Iter | Mode | Arm | PID | Wall (s) | Main CPU (s) | Proc CPU (s) | RSS (MiB) | Idle CPU (%) | Frame p95 (ms) | Paint n | DSR p95 (ms) | Flood (MiB/s) |",
-    "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Iter | Mode | Arm | PID | Wall (s) | Main CPU (s) | Proc CPU (s) | RSS (MiB) | Idle CPU (%) | Frame p95 (ms) | Paint n | DSR p95 (ms) | DSR n | Flood (MiB/s) |",
+    "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...report.runs.map((r) => {
       const num = (/** @type {number | null | undefined} */ v, d = 2) =>
         typeof v === "number" && Number.isFinite(v) ? v.toFixed(d) : "n/a";
-      return `| ${r.iteration} | ${r.mode} | \`${r.arm}\` | ${r.renderer_pid} | ${num(r.wall_s, 2)} | ${num(r.main_thread_cpu_s, 3)} | ${num(r.process_cpu_s, 3)} | ${num(r.rss_mib, 2)} | ${num(r.idle_cpu_pct, 3)} | ${num(r.frame_p95_ms, 2)} | ${r.frame_intervals ?? "n/a"} | ${num(r.dsr_p95_ms, 2)} | ${num(r.mb_per_s, 2)} |`;
+      return `| ${r.iteration} | ${r.mode} | \`${r.arm}\` | ${r.renderer_pid} | ${num(r.wall_s, 2)} | ${num(r.main_thread_cpu_s, 3)} | ${num(r.process_cpu_s, 3)} | ${num(r.rss_mib, 2)} | ${num(r.idle_cpu_pct, 3)} | ${num(r.frame_p95_ms, 2)} | ${r.frame_intervals ?? "n/a"} | ${num(r.dsr_p95_ms, 2)} | ${r.dsr_n ?? "n/a"} | ${num(r.mb_per_s, 2)} |`;
     }),
     "",
     "## Reproducing",
@@ -1490,6 +1496,46 @@ export async function waitForLiveDsrReady(stdin, stdout, options = {}) {
 }
 
 /**
+ * Writes `targetBytes` of formatted flood lines to `stdout`, yielding to the
+ * event loop via `setImmediate` after every `yieldEveryBytes` (default 64 KiB)
+ * written so `setInterval` DSR probes and `stdin` reply listeners can run even
+ * when `stdout` is a blocking Unix TTY where `stdout.write()` returns `true`.
+ * Keeps the `drain` fallback whenever `stdout.write()` returns `false`.
+ *
+ * @param {{ write: (chunk: string) => boolean, once: (event: string, listener: () => void) => unknown }} stdout
+ * @param {number} targetBytes
+ * @param {{ yieldEveryBytes?: number }} [options]
+ * @returns {Promise<{ bytes: number, lines: number, yields: number }>}
+ */
+export async function writeFloodPayload(stdout, targetBytes, options = {}) {
+  const yieldEveryBytes = options.yieldEveryBytes ?? FLOOD_YIELD_CHUNK_BYTES;
+  let bytes = 0;
+  let lines = 0;
+  let yields = 0;
+  let bytesSinceYield = 0;
+  for (let n = 0; bytes < targetBytes; n += 1) {
+    const line = `\u001b[3${n % 7}m${String(n).padStart(9, "0")} ${"flood ".repeat(11)}\u001b[0m\r\n`;
+    const lineBytes = Buffer.byteLength(line);
+    bytes += lineBytes;
+    lines += 1;
+    bytesSinceYield += lineBytes;
+    if (!stdout.write(line)) {
+      await new Promise((resolve) => {
+        stdout.once("drain", () => resolve(undefined));
+      });
+      bytesSinceYield = 0;
+    } else if (yieldEveryBytes > 0 && bytesSinceYield >= yieldEveryBytes && bytes < targetBytes) {
+      await new Promise((resolve) => {
+        setImmediate(() => resolve(undefined));
+      });
+      bytesSinceYield = 0;
+      yields += 1;
+    }
+  }
+  return { bytes, lines, yields };
+}
+
+/**
  * Runs inside the live `waylode-ptyd` PTY slave for one `(mode, arm)` run.
  * @param {Record<string, string>} args
  */
@@ -1580,14 +1626,7 @@ async function runWorkloadChild(args) {
       const targetBytes = mib * 1024 * 1024;
       const dsr = createDsrProbe(stdin, stdout);
       const start = performance.now();
-      let bytes = 0;
-      for (let n = 0; bytes < targetBytes; n += 1) {
-        const line = `\u001b[3${n % 7}m${String(n).padStart(9, "0")} ${"flood ".repeat(11)}\u001b[0m\r\n`;
-        bytes += Buffer.byteLength(line);
-        if (!stdout.write(line)) {
-          await new Promise((resolve) => stdout.once("drain", resolve));
-        }
-      }
+      const { bytes } = await writeFloodPayload(stdout, targetBytes);
       const lost = await dsr.drain();
       const wallS = (performance.now() - start) / 1000;
       const dsrSorted = [...dsr.samples].sort((a, b) => a - b);
