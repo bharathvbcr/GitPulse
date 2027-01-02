@@ -891,10 +891,28 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     )
     .unwrap();
     assert!(userdata.starts_with("#cloud-config"));
+    assert!(userdata.contains("  - bubblewrap\n"));
+    assert!(userdata.contains("    sudo: false\n"));
+    assert!(userdata.contains("apt-cache show passt"));
+    assert!(userdata.contains("apt-get install -y --no-install-recommends passt || true"));
+    assert!(
+        userdata.len() <= 16 * 1024,
+        "rendered cloud-init user-data must stay within 16 KiB EC2 limit (got {} bytes)",
+        userdata.len()
+    );
     assert!(userdata.contains("write_files:"));
     assert!(userdata.contains("/usr/local/share/waylode/bootstrap.sh"));
     assert!(userdata.contains("--trust-folder '/workspace'"));
     assert!(!userdata.contains("PRIVATE KEY"));
+    // Even with a 4096-bit RSA public key (~750 bytes), rendered user-data stays under 16 KiB.
+    let rsa_key = format!("ssh-rsa {} me@laptop", "A".repeat(724));
+    let rsa_userdata =
+        render_cloud_init_user_data("waylode", &rsa_key, Some("/workspace")).unwrap();
+    assert!(
+        rsa_userdata.len() <= 16 * 1024,
+        "rendered cloud-init user-data with RSA key must stay within 16 KiB (got {} bytes)",
+        rsa_userdata.len()
+    );
     assert!(render_cloud_init_user_data("root", "ssh-ed25519 AAAA", None).is_err());
     assert!(
         render_cloud_init_user_data("waylode", "-----BEGIN OPENSSH PRIVATE KEY-----", None)

@@ -567,7 +567,8 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
     }
   }
 
-  // Containerfile.headless must consume sidecar-pins.json and have no stale v0.3.2 / v0.2.0 defaults.
+  // Containerfile.headless must consume sidecar-pins.json, have no stale v0.3.2 / v0.2.0 defaults,
+  // and bundle bubblewrap + passt (without slirp4netns) in its runtime stage.
   if (!containerfile.includes("COPY sidecar-pins.json")) {
     violations.push("Containerfile.headless must copy sidecar-pins.json");
   }
@@ -576,6 +577,17 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   }
   if (/DEVMAP_VERSION=v0\.3\.2|MANVI_VERSION=v0\.2\.0/.test(containerfile)) {
     violations.push("Containerfile.headless must not hardcode stale DEVMAP_VERSION=v0.3.2 or MANVI_VERSION=v0.2.0");
+  }
+  const runtimeStage =
+    containerfile.split(/^FROM /m).find((stage) => /\bAS runtime\b/.test(stage.split("\n")[0] ?? "")) ?? "";
+  if (!/\bbubblewrap\b/.test(runtimeStage) || !/\bpasst\b/.test(runtimeStage)) {
+    violations.push("Containerfile.headless runtime stage must install bubblewrap and passt");
+  }
+  if (!runtimeStage.includes("/usr/bin/bwrap") || !runtimeStage.includes("/usr/bin/pasta")) {
+    violations.push("Containerfile.headless runtime stage must verify /usr/bin/bwrap and /usr/bin/pasta");
+  }
+  if (/\bslirp4netns\b/.test(runtimeStage)) {
+    violations.push("Containerfile.headless runtime stage must not install slirp4netns");
   }
 
   // bootstrap.sh + cloud-init.yaml suite download, checksums, GPG hook, --from-source bridge, and byte-for-byte parity.
@@ -592,6 +604,12 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   }
   if (Buffer.byteLength(cloudInitYaml) > 16 * 1024) {
     violations.push("scripts/cloud/cloud-init.yaml is over 16 KiB, the most EC2 accepts as user-data");
+  }
+  if (!/^\s*-\s*bubblewrap\b/m.test(cloudInitYaml)) {
+    violations.push("scripts/cloud/cloud-init.yaml must declare bubblewrap in packages:");
+  }
+  if (!cloudInitYaml.includes("passt")) {
+    violations.push("scripts/cloud/cloud-init.yaml must conditionally install passt in runcmd");
   }
   if (!bootstrapSh.includes('checksums_asset="Waylode_${VERSION}_SHA256SUMS.txt"')) {
     violations.push("scripts/cloud/bootstrap.sh must verify against Waylode_${VERSION}_SHA256SUMS.txt");

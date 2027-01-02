@@ -797,11 +797,51 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(refused.stderr).toMatch(/refusing to seed repository trust inside an agent session/);
   });
 
-  it("cloud-init.yaml embeds bootstrap.sh via write_files and installs git and openssh-server without tmux or embedded secrets", () => {
+  it("bootstrap.sh warns on stderr when /usr/bin/bwrap or /usr/bin/pasta is missing and exits zero", () => {
+    const s = sandbox();
+    const binDir = path.join(s.dir, "out-bin");
+    const sysBin = path.join(s.dir, "sys-bin");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(sysBin, { recursive: true });
+
+    const runWithSysBin = () =>
+      spawnSync("/bin/sh", [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap", "--skip-manvi"], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_CONTAINMENT_BIN_DIR: sysBin },
+      });
+
+    // Both missing: warns naming both binaries and packages, exits 0.
+    const bothMissing = runWithSysBin();
+    expect(bothMissing.status).toBe(0);
+    expect(bothMissing.stderr).toContain("/usr/bin/bwrap");
+    expect(bothMissing.stderr).toContain("/usr/bin/pasta");
+    expect(bothMissing.stderr).toContain("bubblewrap");
+    expect(bothMissing.stderr).toContain("passt");
+
+    // Only pasta missing: warns naming pasta only.
+    writeFileSync(path.join(sysBin, "bwrap"), "#!/bin/sh\nexit 0\n");
+    chmodSync(path.join(sysBin, "bwrap"), 0o755);
+    const pastaMissing = runWithSysBin();
+    expect(pastaMissing.status).toBe(0);
+    expect(pastaMissing.stderr).not.toContain("/usr/bin/bwrap");
+    expect(pastaMissing.stderr).toContain("/usr/bin/pasta");
+
+    // Both present: no containment warning on stderr.
+    writeFileSync(path.join(sysBin, "pasta"), "#!/bin/sh\nexit 0\n");
+    chmodSync(path.join(sysBin, "pasta"), 0o755);
+    const allPresent = runWithSysBin();
+    expect(allPresent.status).toBe(0);
+    expect(allPresent.stderr).not.toContain("missing containment prerequisite");
+  });
+
+  it("cloud-init.yaml embeds bootstrap.sh via write_files and installs bubblewrap, git, and openssh-server without tmux or embedded secrets", () => {
     const yaml = readFileSync(cloudInit, "utf8");
     expect(yaml.startsWith("#cloud-config")).toBe(true);
+    expect(yaml).toMatch(/^\s*-\s*bubblewrap\b/m);
+    expect(yaml).toContain("apt-cache show passt");
     expect(yaml).toContain("git");
     expect(yaml).toContain("openssh-server");
+    expect(Buffer.byteLength(yaml)).toBeLessThanOrEqual(16 * 1024);
     expect(yaml).toContain("write_files:");
     expect(yaml).toContain("path: /usr/local/share/waylode/bootstrap.sh");
     expect(yaml).toContain("permissions: '0755'");
@@ -1148,7 +1188,11 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain("DEVMAP_VERSION=v0.3.2");
     expect(nonComments).not.toContain("MANVI_VERSION=v0.2.0");
     expect(nonComments).toContain("--no-default-features");
-    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston|tmux|openssh-server/i);
+    expect(nonComments).toContain("bubblewrap");
+    expect(nonComments).toContain("passt");
+    expect(nonComments).toContain("test -x /usr/bin/bwrap");
+    expect(nonComments).toContain("test -x /usr/bin/pasta");
+    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston|tmux|openssh-server|slirp4netns/i);
     // Exec transport: no listener, no daemon, no key material in the image.
     expect(nonComments).not.toMatch(/^\s*EXPOSE\b/m);
     expect(nonComments).not.toMatch(/sshd|authorized_keys|ssh_host_|ssh-keygen|ENTRYPOINT/);
@@ -1169,6 +1213,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     );
     expect(wf).not.toContain("{{is_default_branch}}");
     expect(wf).not.toContain("waylode-headless-*.tar.gz");
+    expect(wf).toContain("/usr/bin/bwrap --version");
+    expect(wf).toContain("/usr/bin/pasta --version");
+    expect(wf).toContain("--unshare-user");
   });
 });
 
