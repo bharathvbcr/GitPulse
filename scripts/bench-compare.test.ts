@@ -13,6 +13,7 @@ import {
   DEFAULT_FLOOR_US,
   DEFAULT_RATIO,
   buildBaseline,
+  checkBaselineSchemaCompleteness,
   compare,
   loadResults,
   validateReport,
@@ -572,6 +573,37 @@ describe("the CLI", () => {
     const failGated = await run(["--results", slow.results, "--baseline", baseline, "--resource-ratio", "1.5"]);
     expect(failGated.code).toBe(1);
     expect(failGated.stderr).toMatch(/FAIL: fleet_coordination \/ waylode_10_branches: resource cpu_ms/);
+  });
+  it("flags stale baselines missing cpu_ms, rss_kib, disk_bytes, or noise_floor_ns and rejects dedicated-macos-aarch64 until re-seeded", async () => {
+    const dedicatedPath = path.join(baselinesDir, "dedicated-macos-aarch64.json");
+    const linuxPath = path.join(baselinesDir, "linux-x86_64.json");
+    const macosPath = path.join(baselinesDir, "macos-latest.json");
+
+    const dedicated = JSON.parse(readFileSync(dedicatedPath, "utf8"));
+    const dedicatedCheck = checkBaselineSchemaCompleteness(dedicated);
+    expect(dedicatedCheck.complete).toBe(false);
+    expect(dedicatedCheck.reseedRequired).toBe(true);
+    expect(dedicatedCheck.missing.length).toBeGreaterThanOrEqual(6);
+    expect(dedicatedCheck.issues.join("\n")).toMatch(/fleet_coordination \/ waylode_10_branches: stale baseline row missing required metrics/);
+    expect(dedicatedCheck.issues.join("\n")).toMatch(/cpu_ms, rss_kib, disk_bytes, noise_floor_ns/);
+
+    const dedicatedCli = await run(["--check-baseline", dedicatedPath]);
+    expect(dedicatedCli.code).toBe(1);
+    expect(dedicatedCli.stderr).toMatch(/FAIL: baseline dedicated-macos-aarch64 is marked reseed_required=true/);
+    expect(dedicatedCli.stderr).toMatch(/stale baseline row missing required metrics/);
+
+    // Complete Tier 1 baselines pass --check-baseline.
+    expect((await run(["--check-baseline", linuxPath])).code).toBe(0);
+    expect((await run(["--check-baseline", macosPath])).code).toBe(0);
+
+    // compare(..., { requireCompleteMetrics: true }) fails closed with code 2 on incomplete fleet_coordination rows.
+    const incompleteBaseline = buildBaseline(
+      runOf(report("fleet_coordination", { waylode_10_branches: { min_ns: 10_000_000 } })),
+    );
+    const runResult = runOf(report("fleet_coordination", { waylode_10_branches: { min_ns: 10_000_000 } }));
+    const strictVerdict = compare(incompleteBaseline, runResult, { requireCompleteMetrics: true });
+    expect(strictVerdict.code).toBe(2);
+    expect(strictVerdict.failures.join("\n")).toMatch(/stale baseline row missing required metrics/);
   });
 });
 
