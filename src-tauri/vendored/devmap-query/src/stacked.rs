@@ -10346,6 +10346,7 @@ fn insert_file_wide_nodes(
 
 pub(crate) struct TargetDirtyCollection {
     pub(crate) commit_sha: Option<String>,
+    pub(crate) worktree_path: Option<PathBuf>,
     pub(crate) merge_base_sha: String,
     pub(crate) dirty: RoaringBitmap,
     pub(crate) declaration_changed: RoaringBitmap,
@@ -10363,6 +10364,118 @@ pub(crate) struct TargetDirtyCollection {
 /// merge-base and file-listing calls, at the top of every per-file iteration
 /// and before the per-file diff, so a caller that stopped waiting stops the
 /// loop at the next file instead of leaving it to spawn git to the end.
+/// Classification of a conflict or merge-queue target anchored to `repo_root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedConflictTarget {
+    /// Canonical root of the repository's main checkout or a registered linked
+    /// worktree sharing `repo_root`'s common Git directory.
+    Worktree(PathBuf),
+    /// A Git revision expression (branch, tag, or commit SHA) to be resolved
+    /// strictly inside `repo_root`.
+    Revision,
+}
+
+/// Resolves `candidate` (absolute, or relative to `repo_root`) when it names
+/// the repository's main checkout or a bidirectionally registered linked
+/// worktree sharing `repo_root`'s common Git directory.
+///
+/// Bare repositories, subdirectories inside a worktree, symlinked `.git`
+/// entries, sibling repositories, and forged `.git` pointers return `None`.
+pub fn resolve_registered_worktree(repo_root: &Path, candidate: &str) -> Option<PathBuf> {
+    if candidate.is_empty()
+        || candidate.starts_with('~')
+        || candidate.chars().any(char::is_control)
+        || candidate.contains('$')
+        || candidate.contains('`')
+    {
+        return None;
+    }
+    let raw_target = if Path::new(candidate).is_absolute() {
+        PathBuf::from(candidate)
+    } else {
+        repo_root.join(candidate)
+    };
+    let canon_target = raw_target.canonicalize().ok()?;
+    let dotgit_meta = fs::symlink_metadata(canon_target.join(".git")).ok()?;
+    if dotgit_meta.file_type().is_symlink() || (!dotgit_meta.is_dir() && !dotgit_meta.is_file()) {
+        return None;
+    }
+    let canon_repo = repo_root.canonicalize().ok()?;
+    if !same_registered_repo(&canon_repo, &canon_target) {
+        return None;
+    }
+    Some(canon_target)
+}
+
+fn is_unconfined_target_path(repo_root: &Path, trimmed: &str) -> bool {
+    let raw = Path::new(trimmed);
+    if raw.is_absolute()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+        || trimmed.starts_with('~')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+    {
+        return true;
+    }
+    let joined = repo_root.join(trimmed);
+    if let Ok(meta) = fs::symlink_metadata(&joined) {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        if meta.is_dir() && fs::symlink_metadata(joined.join(".git")).is_ok() {
+            return true;
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(raw) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            let inside_repo = repo_root
+                .canonicalize()
+                .ok()
+                .zip(raw.canonicalize().ok())
+                .is_some_and(|(canon_repo, canon_raw)| canon_raw.starts_with(&canon_repo));
+            if !inside_repo || meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates and classifies a conflict or merge-queue target against `repo_root`.
+///
+/// Returns `Ok(ResolvedConflictTarget::Worktree(canon))` only when `target`
+/// resolves to `repo_root` or a registered linked worktree of the same
+/// repository. Rejects unconfined directories, sibling repositories, parent
+/// directories, external symlinks, symlinked `.git` entries, and forged `.git`
+/// files with [`crate::PathOutsideRepoRoot`] before any Git subprocess runs.
+pub fn resolve_conflict_target(
+    repo_root: &Path,
+    target: &str,
+) -> std::result::Result<ResolvedConflictTarget, crate::PathOutsideRepoRoot> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(crate::PathOutsideRepoRoot {
+            requested: target.to_string(),
+            reason: "is not a valid repository worktree or Git revision".to_string(),
+        });
+    }
+    if let Some(canon_worktree) = resolve_registered_worktree(repo_root, trimmed) {
+        return Ok(ResolvedConflictTarget::Worktree(canon_worktree));
+    }
+    if is_unconfined_target_path(repo_root, trimmed) {
+        return Err(crate::PathOutsideRepoRoot {
+            requested: target.to_string(),
+            reason: "is outside the repository's registered worktrees".to_string(),
+        });
+    }
+    Ok(ResolvedConflictTarget::Revision)
+}
+
 pub(crate) fn collect_target_dirty_nodes(
     repo_root: &Path,
     store: &Store,
@@ -10371,9 +10484,12 @@ pub(crate) fn collect_target_dirty_nodes(
     target: &str,
     cancel: &crate::cancel::Cancel,
 ) -> Result<TargetDirtyCollection> {
-    let target_path = Path::new(target);
-    let is_worktree = target_path.is_dir();
-    let git_dir = if is_worktree { target_path } else { repo_root };
+    let resolved_target = resolve_conflict_target(repo_root, target).map_err(anyhow::Error::new)?;
+    let (is_worktree, worktree_path) = match resolved_target {
+        ResolvedConflictTarget::Worktree(canon) => (true, Some(canon)),
+        ResolvedConflictTarget::Revision => (false, None),
+    };
+    let git_dir = worktree_path.as_deref().unwrap_or(repo_root);
 
     cancel.check()?;
 
@@ -10801,6 +10917,7 @@ pub(crate) fn collect_target_dirty_nodes(
 
     Ok(TargetDirtyCollection {
         commit_sha,
+        worktree_path,
         merge_base_sha,
         dirty,
         declaration_changed,

@@ -1854,7 +1854,7 @@ pub fn merge_queue_plan(
     req: &super::serve::MergeQueuePlanRequest,
     timeout: Duration,
 ) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
-    super::serve::validate_merge_queue_plan_request(req)?;
+    super::serve::validate_merge_queue_plan_request_for_repo(repo, req)?;
     let binary = resolve_binary()?;
     let caps = if req.budget_ms.is_some() || !req.hot_files.is_empty() {
         probe_merge_queue_cli_caps(&binary, repo)

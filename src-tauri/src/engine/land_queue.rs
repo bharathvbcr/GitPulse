@@ -1101,6 +1101,9 @@ pub fn plan_merge_queue_report(
         return Err("At most 32 targets may be planned at once".into());
     }
     let repo = crate::engine::git_cli::validate_repo_git_safe(repo_path)?;
+    for target in targets {
+        crate::devmap::serve::validate_merge_queue_target(&repo, target)?;
+    }
     let base_ref = match target_branch.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
             crate::engine::git_writer::validate_ref_name(name)?;
@@ -1155,7 +1158,9 @@ fn not_clean_when_folders_went_unmerged(
     let folders: Vec<&str> = targets
         .iter()
         .map(String::as_str)
-        .filter(|target| repo.join(target).is_dir())
+        .filter(|target| {
+            crate::repository_trust::resolve_registered_worktree(repo, target).is_some()
+        })
         .collect();
     if folders.is_empty() {
         return;
@@ -26124,20 +26129,39 @@ exit {code}
 
     /// The planner does not have git merge a worktree folder, so finding no
     /// conflict there is no clean plan. Two branches keep the planner's answer,
-    /// and so does a conflict it found.
+    /// and so does a conflict it found. Unregistered plain directories are not
+    /// treated as worktree folders.
     #[cfg(unix)]
     #[test]
     fn a_plan_over_worktree_folders_is_not_called_clean() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        let folder = repo.join("lane");
-        std::fs::create_dir(&folder).unwrap();
-        let folder = folder.to_string_lossy().into_owned();
+        let repo = dir.path().join("repo");
+        let linked_wt = dir.path().join("lane");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/lane",
+                linked_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let plain_dir = repo.join("not-a-worktree");
+        std::fs::create_dir(&plain_dir).unwrap();
+
+        let folder = linked_wt.to_string_lossy().into_owned();
         let report_for = |targets: &[String]| {
             let names: Vec<&str> = targets.iter().map(String::as_str).collect();
             let mut report =
                 make_verified_plan_report("base", &[names.as_slice()], Vec::new(), Vec::new());
-            not_clean_when_folders_went_unmerged(repo, targets, &mut report);
+            not_clean_when_folders_went_unmerged(&repo, targets, &mut report);
             report
         };
 
@@ -26149,6 +26173,15 @@ exit {code}
         assert!(reason.contains(&folder), "{reason}");
         assert!(!reason.contains("feat/a"), "{reason}");
 
+        // A plain directory that is not a registered worktree does not trigger folder degradation.
+        let report = report_for(&[
+            "feat/a".to_string(),
+            plain_dir.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(report.status, "clean");
+        assert_eq!(report.has_conflicts, Some(false));
+        assert!(report.verified);
+
         let report = report_for(&["feat/a".to_string(), "feat/b".to_string()]);
         assert_eq!(report.status, "clean");
         assert_eq!(report.has_conflicts, Some(false));
@@ -26158,9 +26191,86 @@ exit {code}
         let mut found = make_verified_plan_report("base", &[&["feat/a"]], Vec::new(), Vec::new());
         found.status = "conflicts".to_string();
         found.has_conflicts = Some(true);
-        not_clean_when_folders_went_unmerged(repo, &targets, &mut found);
+        not_clean_when_folders_went_unmerged(&repo, &targets, &mut found);
         assert_eq!(found.status, "conflicts");
         assert_eq!(found.has_conflicts, Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_merge_queue_report_rejects_unconfined_paths_and_symlinks_before_delegating() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sibling_repo = dir.path().join("sibling-repo");
+        let external_dir = dir.path().join("external-dir");
+        let linked_wt = dir.path().join("linked-wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/lane",
+                linked_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        std::fs::write(sibling_repo.join("secret.txt"), "secret\n").unwrap();
+        git(&sibling_repo, &["init", "-b", "main"]);
+        git(&sibling_repo, &["add", "."]);
+        git(&sibling_repo, &["commit", "-m", "sibling"]);
+
+        let ext_link = repo.join("ext-link");
+        std::os::unix::fs::symlink(&sibling_repo, &ext_link).unwrap();
+
+        for bad in [
+            external_dir.to_string_lossy().into_owned(),
+            sibling_repo.to_string_lossy().into_owned(),
+            "../sibling-repo".to_string(),
+            ext_link.to_string_lossy().into_owned(),
+            "ext-link".to_string(),
+        ] {
+            let err = plan_merge_queue_report(
+                repo.to_str().unwrap(),
+                Some("main"),
+                &[bad.clone(), "feat/lane".to_string()],
+                Vec::new(),
+                Some(1_000),
+            )
+            .expect_err(&format!("plan_merge_queue_report must reject {bad}"));
+            let msg = err.message();
+            assert!(
+                msg.contains("registered worktrees") || msg.contains("Invalid ref name"),
+                "unexpected error for {bad}: {msg}"
+            );
+            assert!(
+                !msg.contains("secret.txt"),
+                "must not leak external filenames: {msg}"
+            );
+        }
+
+        // Valid registered linked worktree + branch pass validation (and degrade cleanly when DB is missing).
+        let report = plan_merge_queue_report(
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[
+                linked_wt.to_string_lossy().into_owned(),
+                "feat/lane".to_string(),
+            ],
+            Vec::new(),
+            Some(1_000),
+        )
+        .expect("registered linked worktree and branch should be accepted");
+        assert_eq!(report.status, "degraded");
     }
 
     #[cfg(unix)]

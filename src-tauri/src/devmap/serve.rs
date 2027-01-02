@@ -116,6 +116,90 @@ impl Default for MergeQueuePlanRequest {
     }
 }
 
+fn is_unconfined_merge_queue_path(repo: &Path, trimmed: &str) -> bool {
+    let raw = Path::new(trimmed);
+    if raw.is_absolute()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+        || trimmed.starts_with('~')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+    {
+        return true;
+    }
+    let joined = repo.join(trimmed);
+    if let Ok(meta) = std::fs::symlink_metadata(&joined) {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        if meta.is_dir() && std::fs::symlink_metadata(joined.join(".git")).is_ok() {
+            return true;
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(raw) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            let inside_repo = repo
+                .canonicalize()
+                .ok()
+                .zip(raw.canonicalize().ok())
+                .is_some_and(|(canon_repo, canon_raw)| canon_raw.starts_with(&canon_repo));
+            if !inside_repo || meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates a single merge-queue target against `repo`:
+/// - Returns `Ok(true)` when `target` resolves to `repo` or a registered
+///   linked worktree of `repo` via [`crate::repository_trust::resolve_registered_worktree`].
+/// - Rejects unconfined external directories, sibling repositories, parent
+///   directories, external symlinks, symlinked `.git` entries, and forged
+///   `.git` files before any delegation to `devmap serve` or the `devmap` CLI.
+/// - Returns `Ok(false)` when `target` passes Git ref validation via
+///   [`crate::engine::git_writer::validate_ref_name`].
+pub(crate) fn validate_merge_queue_target(repo: &Path, target: &str) -> Result<bool, CommandError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("merge-queue planning target must not be empty".into());
+    }
+    if trimmed.contains('\0') {
+        return Err("merge-queue planning target must not contain NUL bytes".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("merge-queue planning target must not contain control characters".into());
+    }
+    if crate::repository_trust::resolve_registered_worktree(repo, trimmed).is_some() {
+        return Ok(true);
+    }
+    if is_unconfined_merge_queue_path(repo, trimmed) {
+        return Err(
+            "merge-queue planning target is outside the repository's registered worktrees".into(),
+        );
+    }
+    crate::engine::git_writer::validate_ref_name(trimmed)?;
+    Ok(false)
+}
+
+/// Validates merge-queue request arguments against `repo`, enforcing registered
+/// worktree confinement for path targets and Git ref validation for revision
+/// targets before delegating to `devmap serve` or the `devmap` CLI.
+pub(crate) fn validate_merge_queue_plan_request_for_repo(
+    repo: &Path,
+    req: &MergeQueuePlanRequest,
+) -> Result<(), CommandError> {
+    validate_merge_queue_plan_request(req)?;
+    for target in &req.targets {
+        validate_merge_queue_target(repo, target)?;
+    }
+    Ok(())
+}
+
 /// Validates merge-queue request arguments before passing them to `devmap serve`
 /// or the `devmap` CLI so git-safe ref and argument boundaries are preserved.
 pub(super) fn validate_merge_queue_plan_request(
@@ -1496,7 +1580,7 @@ pub fn merge_queue_plan(
     req: &MergeQueuePlanRequest,
     timeout: Duration,
 ) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
-    validate_merge_queue_plan_request(req)?;
+    validate_merge_queue_plan_request_for_repo(repo, req)?;
     let socket = socket_path(repo)?;
     let has_extended = !req.hot_files.is_empty() || req.budget_ms.is_some();
     let frame = build_merge_queue_plan_frame(req, has_extended)?;
@@ -1515,11 +1599,11 @@ pub fn merge_queue_plan(
 /// Unsupported on non-Unix platforms where the daemon speaks a named pipe.
 #[cfg(not(unix))]
 pub fn merge_queue_plan(
-    _repo: &Path,
+    repo: &Path,
     req: &MergeQueuePlanRequest,
     _timeout: Duration,
 ) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
-    validate_merge_queue_plan_request(req)?;
+    validate_merge_queue_plan_request_for_repo(repo, req)?;
     Err(
         "querying the devmap daemon is not supported on this platform yet; \
          it speaks a named pipe here and Waylode has no client for it"
@@ -2015,5 +2099,143 @@ done
         assert!(report.verified);
         assert_eq!(report.status, "clean");
         assert_eq!(report.compatible_batches.len(), 1);
+    }
+
+    #[test]
+    fn validate_merge_queue_plan_request_for_repo_enforces_registered_worktree_confinement() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sibling_repo = dir.path().join("sibling-repo");
+        let external_dir = dir.path().join("external-dir");
+        let linked_wt = dir.path().join("linked-wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/wt",
+                linked_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        std::fs::write(sibling_repo.join("secret.txt"), "secret\n").unwrap();
+        run_git(&sibling_repo, &["init", "-b", "main"]);
+        run_git(&sibling_repo, &["add", "."]);
+        run_git(&sibling_repo, &["commit", "-m", "sibling"]);
+
+        let forged = repo.join("forged-wt");
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::write(
+            forged.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git").display()),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let (ext_link, sym_dotgit) = {
+            let link = repo.join("ext-link");
+            std::os::unix::fs::symlink(&sibling_repo, &link).unwrap();
+            let sym = repo.join("sym-dotgit");
+            std::fs::create_dir_all(&sym).unwrap();
+            std::os::unix::fs::symlink(repo.join(".git"), sym.join(".git")).unwrap();
+            (link, sym)
+        };
+
+        // Valid targets: main checkout, registered linked worktree, relative registered worktree, and Git refs.
+        let valid_req = MergeQueuePlanRequest {
+            targets: vec![
+                repo.to_string_lossy().into_owned(),
+                linked_wt.to_string_lossy().into_owned(),
+                "../linked-wt".to_string(),
+                "main".to_string(),
+                "feat/wt".to_string(),
+            ],
+            base_ref: Some("main".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            validate_merge_queue_plan_request_for_repo(&repo, &valid_req).is_ok(),
+            "valid worktrees and branches must pass"
+        );
+        // Vendored devmap-query enforces the same registered-worktree confinement.
+        assert_eq!(
+            devmap_query::resolve_conflict_target(&repo, repo.to_str().unwrap()).unwrap(),
+            devmap_query::ResolvedConflictTarget::Worktree(repo.canonicalize().unwrap())
+        );
+        assert_eq!(
+            devmap_query::resolve_conflict_target(&repo, linked_wt.to_str().unwrap()).unwrap(),
+            devmap_query::ResolvedConflictTarget::Worktree(linked_wt.canonicalize().unwrap())
+        );
+        assert_eq!(
+            devmap_query::resolve_conflict_target(&repo, "../linked-wt").unwrap(),
+            devmap_query::ResolvedConflictTarget::Worktree(linked_wt.canonicalize().unwrap())
+        );
+        assert_eq!(
+            devmap_query::resolve_conflict_target(&repo, "feat/wt").unwrap(),
+            devmap_query::ResolvedConflictTarget::Revision
+        );
+
+        let mut bad_targets = vec![
+            external_dir.to_string_lossy().into_owned(),
+            sibling_repo.to_string_lossy().into_owned(),
+            dir.path().to_string_lossy().into_owned(),
+            "../sibling-repo".to_string(),
+            forged.to_string_lossy().into_owned(),
+            "forged-wt".to_string(),
+            "-flag-injection".to_string(),
+        ];
+        #[cfg(unix)]
+        {
+            bad_targets.push(ext_link.to_string_lossy().into_owned());
+            bad_targets.push("ext-link".to_string());
+            bad_targets.push(sym_dotgit.to_string_lossy().into_owned());
+            bad_targets.push("sym-dotgit".to_string());
+        }
+
+        for bad in bad_targets {
+            let req = MergeQueuePlanRequest {
+                targets: vec![bad.clone(), "main".to_string()],
+                base_ref: Some("main".to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_merge_queue_plan_request_for_repo(&repo, &req).is_err(),
+                "expected validate_merge_queue_plan_request_for_repo to reject {bad}"
+            );
+            if bad != "-flag-injection" {
+                assert!(
+                    devmap_query::resolve_conflict_target(&repo, &bad).is_err(),
+                    "expected vendored devmap_query::resolve_conflict_target to reject {bad}"
+                );
+            }
+        }
     }
 }
