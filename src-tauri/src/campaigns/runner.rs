@@ -2020,6 +2020,24 @@ fn headless_args(
     Ok(args.into_iter().map(str::to_string).collect())
 }
 
+/// The command that runs a headless agent in `lane`. An agent gets nothing of
+/// this process's credential broker access.
+fn agent_command(launcher: &str, args: &[String], lane: &Path) -> std::process::Command {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let path = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut cmd = crate::engine::process::build_capture_command(
+        launcher,
+        &args,
+        Some(lane),
+        &[],
+        path.as_deref(),
+        home.as_deref(),
+    );
+    crate::cred_broker::strip_broker_env(&mut cmd);
+    cmd
+}
+
 /// Headless [`CampaignNodeLauncher`] adapter used by `waylode daemon` and the
 /// direct CLI to run campaign steps via local `claude` or `codex` CLIs without
 /// the desktop GUI.
@@ -2051,17 +2069,7 @@ impl CampaignNodeLauncher for HeadlessCampaignLauncher {
             Ok(args) => args,
             Err(why) => return never_ran(why),
         };
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let path = std::env::var_os("PATH");
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-        let mut cmd = crate::engine::process::build_capture_command(
-            &req.launcher,
-            &args,
-            Some(lane),
-            &[],
-            path.as_deref(),
-            home.as_deref(),
-        );
+        let mut cmd = agent_command(&req.launcher, &args, lane);
         // In a process group of its own, so that what it starts ends with it.
         let (mut child, group) = match crate::procguard::spawn(
             &mut cmd,

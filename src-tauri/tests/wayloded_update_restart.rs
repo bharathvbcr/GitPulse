@@ -458,6 +458,7 @@ fn wayloded_listen_swaps_binaries_self_execs_and_preserves_ptyd() {
             waylode_lib::logging::LOG_DIR_ENV,
             hermetic_env::hermetic::root().join("logs"),
         )
+        .env("WAYLODE_CRED_BROKER_TOKEN_FORGE_TOKEN", "forge-role-token")
         .args(["--listen", "--socket", sock.to_str().unwrap()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -486,6 +487,8 @@ for i, a in enumerate(args):
 if not sock_path:
     sys.exit(2)
 
+with open(sock_path + ".role-token", "w") as f:
+    f.write(os.environ.get("WAYLODE_CRED_BROKER_TOKEN_FORGE_TOKEN", "missing"))
 if os.path.exists(sock_path):
     os.unlink(sock_path)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -601,6 +604,12 @@ if os.path.exists(sock_path):
     let ping: PingResult = serde_json::from_value(ping_val).unwrap();
     assert!(ping.ok);
     assert_eq!(ping.version, "9.9.5");
+
+    // The old daemon scrubbed its broker role token; the new one got it back.
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("wayloded.sock.role-token")).unwrap(),
+        "forge-role-token"
+    );
 
     // Verify companion `waylode-ptyd` process stayed alive across self-restart.
     let alive = unsafe { libc::kill(ptyd_pid as libc::pid_t, 0) } == 0;

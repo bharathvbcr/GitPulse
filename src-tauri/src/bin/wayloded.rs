@@ -674,9 +674,10 @@ fn main() {
                             );
                             // Nothing this process started may outlive it unowned.
                             waylode_lib::procguard::reap_all(std::time::Duration::from_secs(2));
-                            let err = std::process::Command::new(&pending.binary_path)
-                                .args(&argv)
-                                .exec();
+                            let mut restart = std::process::Command::new(&pending.binary_path);
+                            restart.args(&argv);
+                            waylode_lib::cred_broker::hand_over_to_exec(&mut restart);
+                            let err = restart.exec();
                             log::error!(
                                 target: "wayloded",
                                 "failed to exec updated wayloded '{}': {err}",

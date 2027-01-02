@@ -82,9 +82,10 @@ pub fn run(
                 // would name the backup the old one was moved to.
                 let exec_bin = pending.binary_path.with_file_name("wl");
                 crate::procguard::reap_all(std::time::Duration::from_secs(2));
-                let err = std::process::Command::new(&exec_bin)
-                    .args(&original_args)
-                    .exec();
+                let mut restart = std::process::Command::new(&exec_bin);
+                restart.args(&original_args);
+                crate::cred_broker::hand_over_to_exec(&mut restart);
+                let err = restart.exec();
                 let _ = writeln!(
                     std::io::stderr().lock(),
                     "waylode daemon: failed to exec '{}': {err}",
