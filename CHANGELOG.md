@@ -660,8 +660,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   a branch without commits of its own, which can be a backup of the landed one. A
   conflict stops that branch and the ones on top of it, not the others. Every
   automatic restack can be undone, and one that a crash cut short is reported, not
-  continued. It needs Git 2.53 or newer. Landings through MCP or the command line do
-  not do any of this yet.
+  continued. It needs Git 2.53 or newer. A batch landed through MCP or the command
+  line names the stacked branches and remembers where each was cut, and restacks
+  none of them, whatever the setting says.
 - **The merge train is shown live** in the Worktrees panel. The events go to every
   open window.
 - **Worktrees can be moved and repaired** in the Worktrees panel. The claims and

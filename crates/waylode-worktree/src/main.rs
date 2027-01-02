@@ -3210,8 +3210,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
         } => {
             use std::sync::Arc;
             use waylode_lib::engine::batch_land::{
-                coordinate_batch_land, default_restack_mode, headless_gate, headless_worktree_free,
-                BatchLandHooks, BatchLandLane,
+                coordinate_batch_land, default_restack_mode, headless_gate, BatchLandHooks,
+                BatchLandLane,
             };
             use waylode_lib::engine::land_queue::{
                 global_land_queue, NdjsonTrainEventSink, QueuedTrainEventSink,
@@ -3265,15 +3265,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     .map_err(|refusal| say_what_instead(refusal, LAND_IN_APP))
             };
             let restack_mode_now = || default_restack_mode(anchor_str);
-            let restack_gate =
-                |argv: &waylode_lib::harness::GateArgv<'_>| headless_gate(anchor_str, argv);
-            let worktree_free = |path: &str| headless_worktree_free(anchor_str, path);
-            let hooks = BatchLandHooks::new(
-                &gate_merge,
-                &restack_mode_now,
-                &restack_gate,
-                &worktree_free,
-            );
+            let hooks = BatchLandHooks::new(&gate_merge, &restack_mode_now);
 
             let result =
                 coordinate_batch_land(anchor_str, target.as_deref(), &coord_lanes, false, &hooks)

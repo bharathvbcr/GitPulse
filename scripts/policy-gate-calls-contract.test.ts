@@ -138,7 +138,7 @@ const LIST: Record<string, Row[]> = {
   ],
   "engine/batch_land.rs": [
     ["coordinate_batch_land", "plain_line", 1, "own", "git merge of each lane, asked about on the caller's route."],
-    ["headless_gate", "guard_argv", 1, "unrouted", "A landing from the command line tool and its restack, for whoever typed it: no route by decision."],
+    ["headless_gate", "guard_argv", 1, "unrouted", "A landing from the command line tool, for whoever typed it: no route by decision."],
   ],
   "engine/best_of_n.rs": [
     ["create_race", "HostRoute::Unmarked", 1, "unrouted", "Only tests call it; the app starts a race on its own route."],

@@ -9,7 +9,8 @@
 //! 2. Per-lane validation, optional pre-queue worktree check, and policy gating.
 //! 3. Pre-land stack capture and speculative depth inspection.
 //! 4. Planned submission through [`LandQueueRegistry::submit_batch_with_plan_static`].
-//! 5. Non-fatal [`post_land_restack::after_landing`] before any branch teardown.
+//! 5. Non-fatal [`post_land_restack::after_landing`] before any branch teardown. Only
+//!    a landing in the app may rewrite stacked branches there; the others suggest.
 //! 6. Optional caller-provided lane teardown gated by `keep_landed`.
 
 use std::collections::HashSet;
@@ -106,6 +107,14 @@ pub struct BatchLandResult {
 pub type TeardownLaneHook<'a> =
     dyn Fn(&Path, &str, &BatchLandLane, &mut BatchLandOutcome, Option<&str>) + 'a;
 
+const ONLY_THE_APP_RESTACKS: &str = "only a landing in the Waylode app restacks by itself";
+
+/// The questions an automatic restack asks: see [`post_land_restack::Checks`].
+struct AutomaticRestack<'a> {
+    gate: &'a dyn Fn(&GateArgv<'_>) -> Result<(), String>,
+    worktree_free: &'a dyn Fn(&str) -> Result<(), String>,
+}
+
 /// Caller-specific hooks injected into [`coordinate_batch_land`] so desktop
 /// IPC, MCP, and CLI can keep their own policy verdict folding, workbench run
 /// checks, and teardown/backup-ref behavior while sharing one landing pipeline.
@@ -120,12 +129,10 @@ pub struct BatchLandHooks<'a> {
     /// Resolves the effective [`PostLandRestackMode`] before landing and again
     /// before restacking (clamped downward only).
     pub restack_mode_now: &'a dyn Fn() -> Result<PostLandRestackMode, CommandError>,
-    /// Policy gate evaluated for each git command run during automatic
-    /// post-land restacking.
-    pub restack_gate: &'a dyn Fn(&GateArgv<'_>) -> Result<(), String>,
-    /// Checks whether a worktree is free before automatic post-land restacking
-    /// rewrites its branch.
-    pub worktree_free: &'a dyn Fn(&str) -> Result<(), String>,
+    /// What an automatic restack asks on the way. `None` for every caller but the
+    /// app: `auto` is the person's word about their own landings, so without it a
+    /// landing suggests at most.
+    automatic_restack: Option<AutomaticRestack<'a>>,
     /// Optional per-lane teardown callback executed after
     /// [`post_land_restack::after_landing`] when `remove_worktrees` is true.
     pub teardown_lane: Option<&'a TeardownLaneHook<'a>>,
@@ -133,22 +140,45 @@ pub struct BatchLandHooks<'a> {
 
 impl<'a> BatchLandHooks<'a> {
     /// Builds a [`BatchLandHooks`] instance with default headless route and no
-    /// pre-queue check or teardown callback.
+    /// pre-queue check or teardown callback. A landing with it moves no stacked
+    /// branch, whatever `restack_mode_now` says.
     pub fn new(
         gate_merge: &'a dyn Fn(&GateArgv<'_>) -> Result<(), String>,
         restack_mode_now: &'a dyn Fn() -> Result<PostLandRestackMode, CommandError>,
-        restack_gate: &'a dyn Fn(&GateArgv<'_>) -> Result<(), String>,
-        worktree_free: &'a dyn Fn(&str) -> Result<(), String>,
     ) -> Self {
         Self {
             route: None,
             pre_queue_worktree_check: None,
             gate_merge,
             restack_mode_now,
-            restack_gate,
-            worktree_free,
+            automatic_restack: None,
             teardown_lane: None,
         }
+    }
+
+    /// Lets this landing restack by itself where the person chose `auto`. For the
+    /// app's own landings only: an agent or a command line proposes a restack and
+    /// does not do it.
+    pub(crate) fn restacking_automatically(
+        mut self,
+        gate: &'a dyn Fn(&GateArgv<'_>) -> Result<(), String>,
+        worktree_free: &'a dyn Fn(&str) -> Result<(), String>,
+    ) -> Self {
+        self.automatic_restack = Some(AutomaticRestack {
+            gate,
+            worktree_free,
+        });
+        self
+    }
+
+    /// The mode this landing may use now: [`Self::restack_mode_now`], and no more
+    /// than a suggestion for a caller that may not restack by itself.
+    fn allowed_restack_mode(&self) -> Result<PostLandRestackMode, CommandError> {
+        let mode = (self.restack_mode_now)()?;
+        Ok(match self.automatic_restack {
+            Some(_) => mode,
+            None => mode.min(PostLandRestackMode::Suggest),
+        })
     }
 
     /// Attaches a [`HostRoute`] to every queued [`LandRequest`].
@@ -158,13 +188,11 @@ impl<'a> BatchLandHooks<'a> {
     }
 }
 
-/// Headless `worktree_free` check for automatic post-land restacking.
-///
-/// Combines live-process detection and `worktree::agent_hold` session checks so
-/// headless MCP and CLI callers refuse to rewrite branches checked out in busy
-/// worktrees, while `post_land_restack::rewrite` enforces branch-lock and
-/// `restack_hold::take` guards.
-pub fn headless_worktree_free(repo_path: &str, path: &str) -> Result<(), String> {
+/// The part of the `worktree_free` check of an automatic restack that needs no
+/// workbench: live-process detection and `worktree::agent_hold` session checks.
+/// `post_land_restack::rewrite` enforces branch-lock and `restack_hold::take`
+/// guards.
+pub(crate) fn headless_worktree_free(repo_path: &str, path: &str) -> Result<(), String> {
     let in_use = crate::engine::worktree::live_process_refusal(Path::new(path))
         .or_else(|| crate::engine::worktree::agent_hold(repo_path, path, None, false));
     match in_use {
@@ -409,7 +437,7 @@ pub fn coordinate_batch_land(
     let mut plan_degraded_reason: Option<String> = None;
     let depth_info = global_land_queue().effective_speculative_depth_with_reason(&repo, &target);
 
-    let restack_mode = (hooks.restack_mode_now)()?;
+    let restack_mode = hooks.allowed_restack_mode()?;
     // Capture the stack before any ref moves, any worktree is removed, or any
     // branch is deleted.
     let stack = if restack_mode == PostLandRestackMode::Off {
@@ -526,11 +554,29 @@ pub fn coordinate_batch_land(
 
     // A landing can take a while and the user may have lowered the mode in the
     // meantime. Never raise it: with "off" the pre-land stack was not read.
-    let restack_mode =
-        restack_mode.min((hooks.restack_mode_now)().unwrap_or(PostLandRestackMode::Suggest));
+    let restack_mode = restack_mode.min(
+        hooks
+            .allowed_restack_mode()
+            .unwrap_or(PostLandRestackMode::Suggest),
+    );
 
     // Non-fatal: restack failures never mask a completed landing, and this runs
     // before teardown so landed branches still mark where stacked ones were cut.
+    // Without the app's checks the mode is at most "suggest", which asks neither.
+    let no_gate = |_: &GateArgv<'_>| -> Result<(), String> { Err(ONLY_THE_APP_RESTACKS.into()) };
+    let no_worktree = |_: &str| -> Result<(), String> { Err(ONLY_THE_APP_RESTACKS.into()) };
+    let checks = match &hooks.automatic_restack {
+        Some(app) => post_land_restack::Checks {
+            gate: app.gate,
+            worktree_free: app.worktree_free,
+            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
+        },
+        None => post_land_restack::Checks {
+            gate: &no_gate,
+            worktree_free: &no_worktree,
+            auto_resolve: false,
+        },
+    };
     let restacked = post_land_restack::after_landing(
         repo_path,
         &repo,
@@ -538,11 +584,7 @@ pub fn coordinate_batch_land(
         restack_mode,
         stack,
         &landed_branches,
-        &post_land_restack::Checks {
-            gate: hooks.restack_gate,
-            worktree_free: hooks.worktree_free,
-            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
-        },
+        &checks,
     );
 
     if remove_worktrees {

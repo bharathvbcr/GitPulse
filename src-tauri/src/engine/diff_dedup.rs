@@ -3,8 +3,9 @@
 
 //! Strictly local, workflow-agnostic diff-deduplication engine.
 //!
-//! Operates exclusively on local Git objects (`git diff`, `git patch-id --stable`,
-//! and `git cat-file -p <rev>:<path>`) with zero forge API calls and zero requirement
+//! Operates exclusively on local Git objects (`git diff` into `git patch-id --stable`,
+//! and for the rest `gix`, or `git diff` and `git cat-file` where `gix` might read
+//! something else than git) with zero forge API calls and zero requirement
 //! on `refs/waylode/pr/` refs. Any `(base_rev, head_rev)` pair — parallel worktree
 //! lanes in `LandQueue`, Best-of-N race candidates, local PR triage batches, or
 //! fetched PR clusters — can be fingerprinted and clustered through this module.
@@ -28,8 +29,10 @@
 //! Type-3 matches are strictly advisory.
 
 use crate::engine::git_cli::{git, git_with_stdin};
+use crate::engine::gix_diff_stat::MAX_INPROCESS_BLOB_BYTES;
 use crate::ipc_error::CommandError;
 use devmap_extract::model::{BodySignature, SHINGLE_SKETCH_LEN};
+use gix::object::tree::EntryKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -514,25 +517,20 @@ pub fn compute_diff_fingerprint(
     let base_sha = rev_parse_local(repo, base_rev)?;
     let head_sha = rev_parse_local(repo, head_rev)?;
 
-    let raw = git(
-        repo,
-        &[
-            "diff",
-            "--name-status",
-            "-z",
-            "--no-renames",
-            &base_sha,
-            &head_sha,
-        ],
-    )?;
-
-    let entries = parse_name_status_z(&raw);
+    let objects = LocalObjects::open(repo);
+    let entries = objects.changed_files(&base_sha, &head_sha)?;
     let mut type1_files: Vec<Type1FileEntry> = Vec::new();
     let mut changed_symbols: Vec<ChangedSymbol> = Vec::new();
     let mut non_ast_files: Vec<(String, String, String)> = Vec::new();
     let mut complete = true;
 
-    for (path, status) in entries {
+    for entry in entries {
+        let ChangedFile {
+            path,
+            status,
+            before,
+            after,
+        } = entry;
         if is_tool_state_path(&path) {
             continue;
         }
@@ -543,9 +541,9 @@ pub fn compute_diff_fingerprint(
         let before_bytes = if status == "added" {
             None
         } else {
-            read_git_blob(repo, &base_sha, &path)
+            objects.blob(before, &base_sha, &path)
         };
-        let Some(after_bytes) = read_git_blob(repo, &head_sha, &path) else {
+        let Some(after_bytes) = objects.blob(after, &head_sha, &path) else {
             complete = false;
             non_ast_files.push((path, status, "unreadable".to_string()));
             continue;
@@ -2136,6 +2134,10 @@ fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 fn rev_parse_local(repo: &Path, rev: &str) -> Result<String, CommandError> {
+    // Git answers a full object name with itself, without looking for the object.
+    if crate::engine::land_proposals::is_full_lowercase_oid(rev) {
+        return Ok(rev.to_string());
+    }
     let raw = git(repo, &["rev-parse", "--verify", rev])?;
     let sha = String::from_utf8_lossy(&raw).trim().to_string();
     if sha.is_empty() {
@@ -2146,9 +2148,179 @@ fn rev_parse_local(repo: &Path, rev: &str) -> Result<String, CommandError> {
     Ok(sha)
 }
 
-fn read_git_blob(repo: &Path, rev: &str, rel_path: &str) -> Option<Vec<u8>> {
-    let spec = format!("{rev}:{rel_path}");
-    git(repo, &["cat-file", "-p", &spec]).ok()
+/// One file that differs between two commits, with its blobs where the trees were
+/// read in this process.
+struct ChangedFile {
+    path: String,
+    status: String,
+    before: Option<gix::ObjectId>,
+    after: Option<gix::ObjectId>,
+}
+
+/// The objects a fingerprint reads. The Land Queue takes a fingerprint of every lane
+/// it lands, and each child started for one counts against the spawn budget of the
+/// whole batch, so they are read in this process. Git is asked wherever `gix` might
+/// answer something else.
+struct LocalObjects<'a> {
+    repo: &'a Path,
+    gix: Option<gix::Repository>,
+}
+
+impl<'a> LocalObjects<'a> {
+    fn open(repo: &'a Path) -> Self {
+        let gix = crate::engine::gix_pool::open_repo(repo, "gix diff fingerprint")
+            .ok()
+            .flatten()
+            .filter(|gix| {
+                !crate::engine::land_queue::has_quarantine_gix_blockers(gix, gix.common_dir())
+            });
+        Self { repo, gix }
+    }
+
+    /// The files that differ between two commits. A rename is a file deleted and a
+    /// file added.
+    fn changed_files(&self, base: &str, head: &str) -> Result<Vec<ChangedFile>, CommandError> {
+        if let Some(files) = self.changed_files_gix(base, head) {
+            return Ok(files);
+        }
+        let raw = git(
+            self.repo,
+            &["diff", "--name-status", "-z", "--no-renames", base, head],
+        )?;
+        Ok(parse_name_status_z(&raw)
+            .into_iter()
+            .map(|(path, status)| ChangedFile {
+                path,
+                status,
+                before: None,
+                after: None,
+            })
+            .collect())
+    }
+
+    fn changed_files_gix(&self, base: &str, head: &str) -> Option<Vec<ChangedFile>> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("diff") {
+            return None;
+        }
+        let gix = self.gix.as_ref()?;
+        let tree_of = |commit: &str| {
+            let id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
+            let commit = gix.try_find_object(id).ok()??.try_into_commit().ok()?;
+            let tree = commit.tree_id().ok()?.detach();
+            Some(tree)
+        };
+        let (before, after) = (tree_of(base)?, tree_of(head)?);
+        let mut files = Vec::new();
+        diff_trees(gix, Some(before), Some(after), "", 0, &mut files)?;
+        Some(files)
+    }
+
+    /// The bytes of `rel_path` in `commit`, whose blob is `id` where that is known.
+    fn blob(&self, id: Option<gix::ObjectId>, commit: &str, rel_path: &str) -> Option<Vec<u8>> {
+        if let Some(data) = id.and_then(|id| self.blob_gix(id)) {
+            return Some(data);
+        }
+        let spec = format!("{commit}:{rel_path}");
+        git(self.repo, &["cat-file", "-p", &spec]).ok()
+    }
+
+    fn blob_gix(&self, id: gix::ObjectId) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("cat-file") {
+            return None;
+        }
+        let gix = self.gix.as_ref()?;
+        if gix.find_header(id).ok()?.size() > MAX_INPROCESS_BLOB_BYTES as u64 {
+            return None;
+        }
+        let object = gix.try_find_object(id).ok()??;
+        (object.kind == gix::object::Kind::Blob).then(|| object.data.to_vec())
+    }
+}
+
+/// Bounds of a tree comparison in this process; git makes the ones beyond them.
+const MAX_TREE_DEPTH: usize = 128;
+const MAX_CHANGED_FILES: usize = 100_000;
+
+/// Adds the files that differ between two trees to `files`. `None` leaves the
+/// comparison to git: a tree that cannot be read, a name that is not UTF-8, a changed
+/// submodule (the configuration decides whether git lists it), or too much of it.
+fn diff_trees(
+    repo: &gix::Repository,
+    before: Option<gix::ObjectId>,
+    after: Option<gix::ObjectId>,
+    prefix: &str,
+    depth: usize,
+    files: &mut Vec<ChangedFile>,
+) -> Option<()> {
+    if depth > MAX_TREE_DEPTH {
+        return None;
+    }
+    let mut old = tree_entries(repo, before)?;
+    let new = tree_entries(repo, after)?;
+    let names: BTreeSet<String> = old.keys().chain(new.keys()).cloned().collect();
+    for name in names {
+        let (was, is) = (old.remove(&name), new.get(&name).copied());
+        if was == is {
+            continue;
+        }
+        let is_submodule = |entry: Option<(EntryKind, gix::ObjectId)>| {
+            entry.is_some_and(|(kind, _)| kind == EntryKind::Commit)
+        };
+        if is_submodule(was) || is_submodule(is) {
+            return None;
+        }
+        // A file that became a folder, or the other way round, is both.
+        let folder = |entry: Option<(EntryKind, gix::ObjectId)>| {
+            entry.and_then(|(kind, id)| (kind == EntryKind::Tree).then_some(id))
+        };
+        let file = |entry: Option<(EntryKind, gix::ObjectId)>| {
+            entry.and_then(|(kind, id)| (kind != EntryKind::Tree).then_some(id))
+        };
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if folder(was).is_some() || folder(is).is_some() {
+            diff_trees(repo, folder(was), folder(is), &path, depth + 1, files)?;
+        }
+        let status = match (file(was), file(is)) {
+            (None, None) => continue,
+            (None, Some(_)) => "added",
+            (Some(_), None) => "deleted",
+            (Some(_), Some(_)) => "modified",
+        };
+        files.push(ChangedFile {
+            path,
+            status: status.to_string(),
+            before: file(was),
+            after: file(is),
+        });
+        if files.len() > MAX_CHANGED_FILES {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// The entries of `tree` by name, none for a tree that is not there.
+fn tree_entries(
+    repo: &gix::Repository,
+    tree: Option<gix::ObjectId>,
+) -> Option<BTreeMap<String, (EntryKind, gix::ObjectId)>> {
+    let mut entries = BTreeMap::new();
+    let Some(tree) = tree else {
+        return Some(entries);
+    };
+    let tree = repo.find_tree(tree).ok()?;
+    for entry in tree.iter() {
+        let entry = entry.ok()?;
+        let name = std::str::from_utf8(entry.filename()).ok()?.to_string();
+        entries.insert(name, (entry.mode().kind(), entry.oid().to_owned()));
+    }
+    Some(entries)
 }
 
 fn parse_name_status_z(raw: &[u8]) -> Vec<(String, String)> {
@@ -2241,6 +2413,73 @@ mod tests {
         let sha = run_git(repo, &["rev-parse", "HEAD"]);
         run_git(repo, &["checkout", "main"]);
         sha
+    }
+
+    /// The Land Queue keeps fingerprints and compares them later, so one read in
+    /// this process has to equal the one git's answers give for the same commits.
+    #[test]
+    fn a_fingerprint_is_the_same_read_in_process_and_through_git() {
+        let (dir, _) = init_repo_with_file("src/lib.rs", "pub fn a() -> i64 {\n    1\n}\n");
+        let repo = dir.path();
+        for (path, content) in [
+            ("gone.txt", "gone\n"),
+            ("swap", "a file\n"),
+            ("deep/er/old.rs", "pub fn old() {}\n"),
+            ("turned/one.txt", "one\n"),
+        ] {
+            fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
+            fs::write(repo.join(path), content).unwrap();
+        }
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-m", "more"]);
+        let base = run_git(repo, &["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("src/lib.rs"), "pub fn a() -> i64 {\n    2\n}\n").unwrap();
+        fs::write(repo.join("deep/er/new.rs"), "pub fn new() {}\n").unwrap();
+        fs::write(repo.join("data.bin"), b"\0\x01binary").unwrap();
+        fs::remove_file(repo.join("gone.txt")).unwrap();
+        fs::remove_file(repo.join("swap")).unwrap();
+        fs::create_dir(repo.join("swap")).unwrap();
+        fs::write(repo.join("swap/inner.txt"), "now a folder\n").unwrap();
+        fs::remove_dir_all(repo.join("turned")).unwrap();
+        fs::write(repo.join("turned"), "now a file\n").unwrap();
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-m", "change"]);
+        let head = run_git(repo, &["rev-parse", "HEAD"]);
+
+        let listed = |objects: &LocalObjects<'_>| {
+            let mut files: Vec<_> = objects
+                .changed_files(&base, &head)
+                .unwrap()
+                .into_iter()
+                .map(|file| {
+                    let blob = |id, commit: &str, there: bool| {
+                        there.then(|| objects.blob(id, commit, &file.path).unwrap())
+                    };
+                    let before = blob(file.before, &base, file.status != "added");
+                    let after = blob(file.after, &head, file.status != "deleted");
+                    (file.path.clone(), file.status.clone(), before, after)
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let in_process = LocalObjects::open(repo);
+        assert!(in_process.gix.is_some(), "nothing here needs git");
+        let through_git = LocalObjects { repo, gix: None };
+        let spawned = || crate::engine::process::spawn_log::spawns_in(repo).len();
+
+        let before = spawned();
+        let found = listed(&in_process);
+        assert_eq!(spawned(), before, "read in this process");
+        assert_eq!(found.len(), 8, "{found:?}");
+        assert_eq!(found, listed(&through_git));
+        assert!(spawned() > before, "git was asked");
+
+        let before = spawned();
+        let fingerprint = compute_diff_fingerprint(repo, &base, &head).unwrap();
+        assert_eq!(spawned(), before, "read in this process");
+        assert!(fingerprint.complete);
     }
 
     #[test]

@@ -7622,8 +7622,18 @@ struct RecordedLandIdentity {
 }
 
 fn compute_land_fingerprint(repo: &Path, tip: &str, source_oid: &str) -> LandIdentityFingerprint {
-    let Ok(base) = git_text(repo, &["merge-base", tip, source_oid]) else {
-        return LandIdentityFingerprint::default();
+    let in_process = crate::engine::gix_pool::merge_bases_against(repo, tip, &[source_oid])
+        .ok()
+        .flatten()
+        .and_then(|mut bases| bases.remove(source_oid));
+    let base = match in_process {
+        Some(Some(base)) => base,
+        Some(None) => return LandIdentityFingerprint::default(),
+        // Several bases, or a history only git reads right.
+        None => match git_text(repo, &["merge-base", tip, source_oid]) {
+            Ok(base) => base,
+            Err(_) => return LandIdentityFingerprint::default(),
+        },
     };
     let base = base.trim();
     if base.is_empty() {
@@ -22659,6 +22669,14 @@ exit 0
 
     #[test]
     fn status_snapshot_reuses_warm_default_base_without_git_spawns() {
+        // No racy window: a default base read moments after a write is never
+        // kept, and that a kept one is used again is the claim.
+        let _kept = crate::engine::ref_cache::retention();
+        let _env = crate::test_support::env::env_serial();
+        crate::engine::ref_cache::eager(a_warm_default_base_is_used_again_body);
+    }
+
+    fn a_warm_default_base_is_used_again_body() {
         let dir = init_repo();
         let repo = dir.path();
         let registry = LandQueueRegistry::new(LandQueueConfig::default());
@@ -22694,11 +22712,20 @@ exit 0
 
     #[test]
     fn status_snapshot_loads_ci_config_once_and_fails_closed_on_untrusted_or_malformed() {
+        use crate::procguard::LockedSpawn;
         let has_train = cfg!(feature = "research-speculative-train");
 
         // 1. Untrusted repository with .waylode/ci.toml fails closed and loads config once.
-        let untrusted_dir = init_repo();
+        // `init_repo` approves what it makes, so this one is made without it.
+        let untrusted_dir = tempfile::tempdir().unwrap();
         let untrusted_repo = untrusted_dir.path();
+        let made = crate::test_support::pinned_git_command()
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(untrusted_repo)
+            .status_locked()
+            .unwrap();
+        assert!(made.success());
+        assert!(crate::repository_trust::require(untrusted_repo).is_err());
         std::fs::create_dir_all(untrusted_repo.join(".waylode")).unwrap();
         std::fs::write(
             untrusted_repo.join(".waylode/ci.toml"),
@@ -26282,7 +26309,7 @@ exit {code}
         let linked_wt = dir.path().join("lane");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join("a.txt"), "base\n").unwrap();
-        git(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init"]);
         git(
@@ -26352,7 +26379,7 @@ exit {code}
         std::fs::create_dir_all(&external_dir).unwrap();
 
         std::fs::write(repo.join("a.txt"), "base\n").unwrap();
-        git(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init"]);
         git(
@@ -26368,7 +26395,7 @@ exit {code}
         );
 
         std::fs::write(sibling_repo.join("secret.txt"), "secret\n").unwrap();
-        git(&sibling_repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&sibling_repo, &["init", "-b", "main"]);
         git(&sibling_repo, &["add", "."]);
         git(&sibling_repo, &["commit", "-m", "sibling"]);
 
@@ -26905,11 +26932,12 @@ exit {code}
 
     #[test]
     fn clean_batch_landing_spawns_zero_per_branch_read_subprocesses_with_gix() {
+        const LANES: usize = 8;
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let mut branch_oids = Vec::new();
-        for i in 0..5 {
+        for i in 0..LANES {
             let branch = format!("gix-read-{i}");
             let file = format!("gix_read_{i}.txt");
             let oid = make_branch_commit(repo, &branch, &file, &format!("val {i}\n"), &base);
@@ -26919,14 +26947,22 @@ exit {code}
         let registry = Arc::new(LandQueueRegistry::with_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(10),
-                initial_max_size: 5,
-                hard_cap: 5,
+                initial_max_size: LANES,
+                hard_cap: LANES,
                 ..LandQueueConfig::default()
             },
             Arc::new(|_scratch, _candidate| Ok(())),
         ));
 
-        let spawns_before = crate::engine::process::spawn_log::spawns_in(repo).len();
+        let spawned = || crate::engine::process::spawn_log::spawns_in(repo);
+        let of = |spawns: &[Vec<String>], subcmd: &str| -> Vec<Vec<String>> {
+            spawns
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == subcmd))
+                .cloned()
+                .collect()
+        };
+        let spawns_before = spawned().len();
 
         let requests: Vec<LandRequest> = branch_oids
             .iter()
@@ -26941,6 +26977,48 @@ exit {code}
             assert!(outcome.is_ok(), "clean branch must land: {outcome:?}");
         }
 
+        // What a landing asks git once is asked once however many lanes it has: where
+        // the hooks are, the trees the checkout moves between, whether the green ref's
+        // commit is there. Nothing is asked for each lane, but for the one diff
+        // `git patch-id` is fed with, which has no reader in this process.
+        let landing: Vec<Vec<String>> = spawned().into_iter().skip(spawns_before).collect();
+        let names_a_lane = |args: &[String]| {
+            branch_oids
+                .iter()
+                .any(|(_, oid)| args.iter().any(|arg| arg.contains(oid.as_str())))
+        };
+        for subcmd in [
+            "rev-parse",
+            "merge-base",
+            "for-each-ref",
+            "cat-file",
+            "diff",
+        ] {
+            let (of_lanes, of_batch): (Vec<_>, Vec<_>) = of(&landing, subcmd)
+                .into_iter()
+                .partition(|args| names_a_lane(args));
+            assert!(
+                of_batch.len() < LANES,
+                "git {subcmd} ran once for each lane or more: {of_batch:?}"
+            );
+            if subcmd == "diff" {
+                assert!(
+                    of_lanes.len() <= LANES
+                        && of_lanes
+                            .iter()
+                            .all(|args| args.iter().any(|arg| arg == "--binary")),
+                    "expected only the one diff of each lane for its patch-id, saw: {of_lanes:?}"
+                );
+            } else {
+                assert!(
+                    of_lanes.is_empty(),
+                    "expected zero git {subcmd} subprocesses for a lane with gix active, \
+                     saw: {of_lanes:?}"
+                );
+            }
+        }
+        let spawns_before = spawned().len();
+
         // Also directly exercise the per-branch read helpers that must run in-process with gix.
         let tip = read_target_tip(repo, "main").expect("read_target_tip must succeed");
         let _tree = read_commit_tree_oid(repo, &tip).expect("read_commit_tree_oid must succeed");
@@ -26951,18 +27029,8 @@ exit {code}
             crate::engine::land_proposals::drop_proposal(repo, "main", &branch_oids[0].1)
                 .expect("drop_proposal must succeed");
 
-        let new_spawns: Vec<Vec<String>> = crate::engine::process::spawn_log::spawns_in(repo)
-            .into_iter()
-            .skip(spawns_before)
-            .collect();
-
-        let forbidden = |subcmd: &str| {
-            new_spawns
-                .iter()
-                .filter(|args| args.iter().any(|a| a == subcmd))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        let new_spawns: Vec<Vec<String>> = spawned().into_iter().skip(spawns_before).collect();
+        let forbidden = |subcmd: &str| of(&new_spawns, subcmd);
 
         assert!(
             forbidden("rev-parse").is_empty(),

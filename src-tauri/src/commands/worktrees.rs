@@ -1119,9 +1119,9 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         }
     };
 
-    let mut hooks =
-        BatchLandHooks::new(&gate_merge, restack_mode_now, &restack_gate, &worktree_free)
-            .with_route(super::policy::app_route());
+    let mut hooks = BatchLandHooks::new(&gate_merge, restack_mode_now)
+        .restacking_automatically(&restack_gate, &worktree_free)
+        .with_route(super::policy::app_route());
     hooks.pre_queue_worktree_check = Some(&pre_queue_check);
     hooks.teardown_lane = Some(&teardown);
 

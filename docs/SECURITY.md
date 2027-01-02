@@ -233,13 +233,11 @@ flowchart TD
     one bounded plain read of the stack metadata file, and runs no repository
     program (owner decision, 2026-11-30); `waylode_stack_restack` is
     read-only too, since it only proposes a restack, but still needs the approval, so
-    it is refused. No tool rewrites a stack unasked or saves the person's choice about it
+    it is refused. No tool rewrites a stack or saves the person's choice about it
     (`land_queue.post_land_restack` in `tools.json`), and turning on `auto` in the app
-    asks in a system dialog. Once it is `auto`, a landing with
-    `waylode_worktree_merge_batch` or `waylode-worktree land-batch` also restacks the
-    branches stacked on what landed, as a landing in the app does: each command is
-    judged by the policy gate, branches in use are left alone, and the restack is listed
-    in the app and can be undone there. The same holds for the switch that settles conflicts by
+    asks in a system dialog. `auto` counts for landings in the app only: one with
+    `waylode_worktree_merge_batch` or `waylode-worktree land-batch` names the branches
+    stacked on what landed, saves where each was cut, and moves none of them. The same holds for the switch that settles conflicts by
     rule in single merges and restacks (`land_queue.auto_resolve_conflicts`, off by
     default): no tool or repository turns it on, and once it is on,
     `waylode_worktree_merge` follows it and names the files it settled, in its answer and

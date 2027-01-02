@@ -383,6 +383,11 @@ fn campaign_rpc_lifecycle_enforces_consent_and_runs_diamond_dag() {
         "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
     )
     .unwrap();
+    // Committed: a landing runs the checks of the commit that lands.
+    crate::test_support::git_in(&repo_dir, &["add", ".waylode/ci.toml"]);
+    crate::test_support::git_in(&repo_dir, &["commit", "-q", "-m", "checks"]);
+    crate::test_support::git_in(&repo_dir, &["config", "user.name", "Test"]);
+    crate::test_support::git_in(&repo_dir, &["config", "user.email", "test@example.com"]);
     let repo = trust_repo(&repo_dir);
 
     let runner = Arc::new(CampaignRunner::new());
