@@ -30,6 +30,8 @@ const host = vi.hoisted(() => {
     started: [] as unknown[],
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
+    steered: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
+    steerError: null as Error | null,
     modes: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
@@ -55,13 +57,13 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; runnerId?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; runnerId?: string; mode: string; resume?: string; backend?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir, runner_id: request.runnerId ?? null };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, { target, mode: request.mode, backend: request.backend ?? "claude", conversation_id: request.resume ?? null });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
@@ -83,6 +85,11 @@ vi.mock("./client", () => ({
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
       host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
+      return 1;
+    }),
+    steer: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
+      if (host.steerError) throw host.steerError;
+      host.steered.push(attachments?.length ? { id, text, attachments } : { id, text });
       return 1;
     }),
     answer: vi.fn(async () => {}),
@@ -182,6 +189,8 @@ beforeEach(() => {
   host.started = [];
   host.sent = [];
   host.sendError = null;
+  host.steered = [];
+  host.steerError = null;
   host.modes.clear();
   host.setModes = [];
   host.setModels = [];
@@ -1810,5 +1819,93 @@ describe("saved sessions", () => {
     const persisted = readThreadRecords(storage);
     expect(persisted).toHaveLength(66);
     expect(persisted.find((r) => r.key === key)).toMatchObject({ backend: "codex", conversationId: "codex-rollout-2026-01" });
+  });
+});
+
+describe("maviStore mid-turn steering", () => {
+  it("steers a working Codex thread via maviClient.steer and handles shared context and failures", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", backend: "codex" });
+    const sessionId = store.record(key)!.sessionId!;
+    host.status!(summary(sessionId, { backend: "codex", phase: "working", turns: 1 }));
+
+    store.holdContext(key, { fromKey: "other", fromTitle: "Other", kind: "summary", text: "Prior notes" });
+    await store.steer(key, "Switch to vitest");
+    expect(host.steered).toHaveLength(1);
+    expect(host.steered[0]!.id).toBe(sessionId);
+    expect(host.steered[0]!.text).toContain("Prior notes");
+    expect(host.steered[0]!.text).toContain("Switch to vitest");
+    expect(store.sharedContext[key]).toBeUndefined();
+
+    // Preserves shared context and rethrows when RPC fails while still working.
+    store.holdContext(key, { fromKey: "other2", fromTitle: "Other 2", kind: "summary", text: "Keep me" });
+    host.steerError = new Error("turn/steer rejected");
+    await expect(store.steer(key, "Try again")).rejects.toThrow("turn/steer rejected");
+    expect(store.sharedContext[key]).toHaveLength(1);
+
+    // Rejects during approval phase.
+    host.steerError = null;
+    host.status!(summary(sessionId, { backend: "codex", phase: "approval", turns: 1 }));
+    await expect(store.steer(key, "Bypass?")).rejects.toThrow("pending approval");
+
+    // Rejects attachments on Codex.
+    host.status!(summary(sessionId, { backend: "codex", phase: "working", turns: 1 }));
+    await expect(
+      store.steer(key, "With file", [
+        { id: "a1", name: "a.txt", kind: "file", path: "/repo/a.txt", sizeBytes: 10, mimeType: "text/plain" },
+      ]),
+    ).rejects.toThrow("can't take attached files");
+
+    // Rejects Claude and ACP backends.
+    const claudeKey = await store.create({ target: { kind: "local", repoPath: "/repo-claude" }, mode: "ask" });
+    const claudeId = store.record(claudeKey)!.sessionId!;
+    host.status!(summary(claudeId, { backend: "claude", phase: "working", turns: 1 }));
+    await expect(store.steer(claudeKey, "Redirect Claude")).rejects.toThrow("between turns");
+  });
+
+  it("promotes a queued Codex message via steerQueued and restores it in place on failure", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", backend: "codex" });
+    const sessionId = store.record(key)!.sessionId!;
+    host.status!(summary(sessionId, { backend: "codex", phase: "working", turns: 1 }));
+
+    await store.send(key, "first queued");
+    await store.send(key, "second queued");
+    await store.send(key, "third queued");
+    expect(store.queues[key]).toEqual(["first queued", "second queued", "third queued"]);
+
+    // Promote middle item: remaining items stay in order.
+    await store.steerQueued(key, 1);
+    expect(host.steered).toEqual([{ id: sessionId, text: "second queued" }]);
+    expect(store.queues[key]).toEqual(["first queued", "third queued"]);
+
+    // On RPC failure, item is restored at its original index.
+    host.steerError = new Error("turn/steer failed");
+    await expect(store.steerQueued(key, 0)).rejects.toThrow("turn/steer failed");
+    expect(store.queues[key]).toEqual(["first queued", "third queued"]);
+    expect(store.errors[key]).toBe("turn/steer failed");
+  });
+
+  it("falls back to normal send if the turn finishes before or during steer", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      backend: "codex",
+      firstMessage: "Start",
+    });
+    const sessionId = store.record(key)!.sessionId!;
+    host.sent = [];
+    host.status!(summary(sessionId, { backend: "codex", phase: "working", turns: 1 }));
+
+    // Simulate steer failing right as the session transitions to idle.
+    const { maviClient } = await import("./client");
+    vi.mocked(maviClient.steer).mockImplementationOnce(async () => {
+      host.status!(summary(sessionId, { backend: "codex", phase: "idle", turns: 1 }));
+      throw new Error("no active turn");
+    });
+
+    await store.steer(key, "Raced with completion");
+    expect(host.sent).toEqual([{ id: sessionId, text: "Raced with completion" }]);
   });
 });

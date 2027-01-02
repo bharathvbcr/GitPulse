@@ -62,7 +62,7 @@
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { backendOf, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { MANVI_MODE_NOTE } from "../../mavi/manviThread";
-  import { attachmentsNote, canResumeConversation, noResumeNote, providerLabel, takesAttachments } from "../../mavi/providers";
+  import { attachmentsNote, canResumeConversation, canSteerMidTurn, noResumeNote, noSteerNote, providerLabel, takesAttachments } from "../../mavi/providers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import type { AgentModelOption, MaviAgentKind, RemoteFileTarget } from "../../mavi/composerTriggers";
   import { reachesReader } from "../../mavi/onScreen";
@@ -538,6 +538,10 @@
   let agentName = $derived(providerLabel(backend, record?.launcherId, acpLaunchers.profiles));
   /** Why this thread's agent takes no files, or null when it does. */
   let filesNote = $derived(record && !takesAttachments(backend) ? attachmentsNote(agentName) : null);
+  /** Whether the active turn accepts mid-turn steering (Codex while working, never during approval). */
+  let canSteer = $derived(canSteerMidTurn(backend) && summary?.phase === "working");
+  /** Why mid-turn steering is unavailable for this thread's agent, or null when supported. */
+  let steerNote = $derived(record && !canSteerMidTurn(backend) ? noSteerNote(agentName) : null);
   let resumable = $derived(!!record?.conversationId && canResumeConversation(backend));
   let parentThread = $derived(record?.parentKey ? (maviStore.record(record.parentKey) ?? null) : null);
   let cameFrom = $derived(record?.handedOffFrom ? (maviStore.record(record.handedOffFrom) ?? null) : null);
@@ -1111,11 +1115,15 @@
             {pendingHandoff}
             claude={runsClaude}
             attachmentsNote={filesNote}
+            {canSteer}
+            {steerNote}
             onConfirmHandoff={confirmHandoff}
             onDismissHandoff={() => (pendingHandoff = null)}
             onSlashAction={handleSlashAction}
             onPickAgentModel={handlePickAgentModel}
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
+            onSteer={(text, attachments) => maviStore.steer(record.key, text, attachments)}
+            onSteerQueued={(i) => maviStore.steerQueued(record.key, i)}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
             onEditQueued={(i, text) => maviStore.editQueued(record.key, i, text)}
