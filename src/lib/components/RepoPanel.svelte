@@ -41,6 +41,7 @@
   import Plus from "@lucide/svelte/icons/plus";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import Download from "@lucide/svelte/icons/download";
+  import Upload from "@lucide/svelte/icons/upload";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import EyeOff from "@lucide/svelte/icons/eye-off";
   import FolderTree from "@lucide/svelte/icons/folder-tree";
@@ -82,6 +83,7 @@
     validateRemoteUrl,
     type FetchOptions,
     type PruneTagsPreview,
+    type PushOptions,
     type RemoteChange,
     type RemoteInfo,
   } from "../repos/remotes";
@@ -188,6 +190,8 @@
   type PullStrategy = "config" | "merge" | "rebase";
   let pullStrategy = $state<PullStrategy>("config");
   let pullRebaseConfig = $state<string | null>(null);
+  let pushFollowTags = $state(false);
+  let pushAtomic = $state(false);
   let fetchRemote = $state("");
   let fetchPrune = $state(true);
   let fetchTags = $state(false);
@@ -291,6 +295,8 @@
     stashBackupsError = null;
     pullStrategy = "config";
     pullRebaseConfig = null;
+    pushFollowTags = false;
+    pushAtomic = false;
     fetchRemote = "";
     fetchPrune = true;
     fetchTags = false;
@@ -393,6 +399,14 @@
   async function pull() {
     const rebase = pullStrategy === "config" ? undefined : pullStrategy === "rebase";
     await run("pull", () => repoStore.pull(undefined, undefined, rebase));
+  }
+
+  async function pushWithOptions() {
+    const options: PushOptions = {
+      follow_tags: pushFollowTags,
+      atomic: pushAtomic,
+    };
+    await run("push", () => repoStore.push(undefined, undefined, false, undefined, undefined, options));
   }
 
   async function fetchWithOptions() {
@@ -576,13 +590,13 @@
     ]);
   }
 
-  async function run(key: string, action: () => Promise<{ ok: boolean; error?: string; cause?: unknown }>) {
+  async function run(key: string, action: () => Promise<{ ok: boolean; error?: string; cause?: unknown; surfaced?: boolean }>) {
     if (busy) return;
     busy = key;
     try {
       const outcome = await action();
-      // The store has already said that a fetch or pull was cancelled.
-      if (!outcome.ok && ipcErrorKind(outcome.cause) !== "remote_cancelled") {
+      // The store has already surfaced remote cancellations and secret-scan refusals.
+      if (!outcome.ok && !outcome.surfaced && ipcErrorKind(outcome.cause) !== "remote_cancelled") {
         const message = outcome.error ?? "The action couldn't be completed.";
         toastStore.error(
           isStaleStackError(outcome.cause)
@@ -1095,6 +1109,36 @@
             <option value={minutes}>{minutes} min</option>
           {/each}
         </select>
+      </div>
+
+      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">
+        <span>Push</span>
+        <span title="Push annotated tags reachable from the pushed commits (--follow-tags).">
+          <Checkbox
+            label="Follow tags"
+            checked={pushFollowTags}
+            disabled={busy !== null}
+            onchange={(next) => (pushFollowTags = next)}
+          />
+        </span>
+        <span title="Require the remote to update all refs or none (--atomic). Fails cleanly if the remote does not support atomic pushes.">
+          <Checkbox
+            label="Atomic"
+            checked={pushAtomic}
+            disabled={busy !== null}
+            onchange={(next) => (pushAtomic = next)}
+          />
+        </span>
+        <span class="flex-1"></span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy !== null || !$repoStore.currentBranch || remotes.length === 0}
+          onclick={() => void pushWithOptions()}
+        >
+          {#if busy === "push"}<Loader2 size={11} class="animate-spin" />{:else}<Upload size={11} />{/if} Push
+        </button>
       </div>
 
       {#if remotesTruncated}

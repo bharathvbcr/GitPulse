@@ -97,8 +97,8 @@ import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
 import { AUTOSTASH_KEPT, type PullOptions } from "../repos/pullOptions";
-import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type PushDestination, type RemoteChange, type RemoteInfo } from "../repos/remotes";
-export type { FetchOptions };
+import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type PushDestination, type PushOptions, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+export type { FetchOptions, PushOptions };
 import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
 export type { ConfigEntry, ConfigScope };
 import { parseSubmoduleList, type SubmoduleChange, type SubmoduleInfo } from "../repos/submodules";
@@ -2231,6 +2231,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       target?: MutationTarget | null,
       /** What the person agreed to: the push is refused when `branch` goes anywhere else by now. */
       confirmed?: PushDestination,
+      options?: PushOptions,
     ): Promise<MutationOutcome> => {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
@@ -2248,6 +2249,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               remote,
               branch,
               force,
+              ...(options ? { options } : {}),
               ...(shown ? { shownFindings: shown } : {}),
               ...(confirmed ? { confirmed } : {}),
             }).then(dropGitHubContext(path)),

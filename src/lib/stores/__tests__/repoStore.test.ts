@@ -6654,6 +6654,86 @@ describe("a push the secret scan refused", () => {
   });
 });
 
+describe("repoStore.push options", () => {
+  afterEach(() => toastStore.clear());
+
+  it("omits options on default push and forwards follow_tags and atomic when provided", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          calls.push({ ...(args ?? {}) });
+          return { policy: null, output: "" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.push();
+    await store.push(undefined, undefined, false, undefined, undefined, { follow_tags: true, atomic: true });
+    await store.push("origin", "main", true, undefined, undefined, { follow_tags: true, atomic: false });
+    expect(calls).toEqual([
+      { repoPath: "/r/a", remote: undefined, branch: undefined, force: false },
+      {
+        repoPath: "/r/a",
+        remote: undefined,
+        branch: undefined,
+        force: false,
+        options: { follow_tags: true, atomic: true },
+      },
+      {
+        repoPath: "/r/a",
+        remote: "origin",
+        branch: "main",
+        force: true,
+        options: { follow_tags: true, atomic: false },
+      },
+    ]);
+    expect("options" in calls[0]).toBe(false);
+  });
+
+  it("preserves push options on the secret-scan override retry", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const detail = { gate: "push", hits_total: 1 };
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async (_cmd, args) => {
+          calls.push({ ...(args ?? {}) });
+          if (!args?.shownFindings) {
+            throw new IpcError("secret_scan_blocked", "Push blocked by the secret scan.", detail);
+          }
+          return { policy: null, output: "pushed" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.push(undefined, undefined, false, undefined, undefined, {
+      follow_tags: true,
+      atomic: true,
+    });
+    expect(outcome).toMatchObject({ ok: false, surfaced: true });
+    const toast = get(toastStore).find((t) => t.action?.label === "Push anyway");
+    expect(toast).toBeDefined();
+    expect(await toast!.action!.onClick()).toBe(true);
+    expect(calls).toEqual([
+      {
+        repoPath: "/r/a",
+        remote: undefined,
+        branch: undefined,
+        force: false,
+        options: { follow_tags: true, atomic: true },
+      },
+      {
+        repoPath: "/r/a",
+        remote: undefined,
+        branch: undefined,
+        force: false,
+        options: { follow_tags: true, atomic: true },
+        shownFindings: detail,
+      },
+    ]);
+  });
+});
+
 describe("repoStore.pull options", () => {
   afterEach(() => toastStore.clear());
 

@@ -101,6 +101,12 @@ fn adv_l1_push_planned_refuses_every_flag_shape_outside_the_pair() {
         vec!["push", "--delete", "origin", "main"],
         vec!["push", "-d", "origin", "main"],
         vec!["push", "--tags", "origin"],
+        vec!["push", "--no-atomic", "origin", "main"],
+        vec!["push", "--no-follow-tags", "origin", "main"],
+        vec!["push", "--follow-tags", "--follow-tags", "origin", "main"],
+        vec!["push", "--atomic", "--atomic", "origin", "main"],
+        vec!["push", "--follow-tags=1", "origin", "main"],
+        vec!["push", "--atomic=1", "origin", "main"],
         vec!["push", "--all", "origin"],
         vec!["push", "--prune", "origin"],
         vec!["push", "origin", "--mirror"],
@@ -156,6 +162,16 @@ fn adv_l1_push_planned_accepts_harmless_reorderings() {
     ] {
         run(&pair, &case).unwrap_or_else(|err| panic!("{case:?}: {err}", err = err.message()));
     }
+}
+
+#[test]
+fn adv_l1_push_planned_accepts_follow_tags_and_atomic() {
+    let pair = pair();
+    run(
+        &pair,
+        &["push", "--follow-tags", "--atomic", "origin", "main"],
+    )
+    .expect("--follow-tags and --atomic should be accepted by push_planned");
 }
 
 /// Lookalike dashes and flags in the branch slot never reach git as options.

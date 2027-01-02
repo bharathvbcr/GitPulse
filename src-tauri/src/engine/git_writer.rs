@@ -809,6 +809,17 @@ pub struct FetchOptions {
     pub unshallow: bool,
 }
 
+/// Options for [`GitWriter::plan_push_with_options`]. The default preserves legacy push
+/// behavior with no extra flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PushOptions {
+    /// Push annotated tags reachable from the pushed commits (`--follow-tags`).
+    pub follow_tags: bool,
+    /// Require the remote to update all refs or none (`--atomic`).
+    pub atomic: bool,
+}
+
 impl FetchOptions {
     /// Rejects invalid or contradictory fetch flags before spawning Git.
     pub fn validate(&self) -> Result<(), CommandError> {
@@ -6366,8 +6377,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch: Option<&str>,
         force: bool,
     ) -> Result<Vec<String>, CommandError> {
+        Self::plan_push_with_options(repo_path, remote, branch, force, PushOptions::default())
+    }
+
+    /// [`Self::plan_push`] with the flags a person chose for this push. They
+    /// never change where it goes: the destination rules are the same.
+    pub fn plan_push_with_options(
+        repo_path: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        force: bool,
+        options: PushOptions,
+    ) -> Result<Vec<String>, CommandError> {
         let repo = validate_repo(repo_path)?;
-        plan_push_argv(&repo, remote, branch, force)
+        plan_push_argv(&repo, remote, branch, force, options)
     }
 
     /// Where a push of `branch` goes when no remote is named. Read-only: it is
@@ -6425,10 +6448,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     /// Runs a previously planned `push` argv. Refuses anything other than
-    /// the exact `--force-with-lease --force-if-includes` pair, `-u`, and
-    /// validated ref names so a caller cannot smuggle `--force`, a lease with
-    /// an explicit expected value, or a lease without the includes check past
-    /// the contract.
+    /// the exact `--force-with-lease --force-if-includes` pair, `-u`, the
+    /// safe push flags (`--follow-tags`, `--atomic`), and validated ref names
+    /// so a caller cannot smuggle `--force`, a lease with an explicit expected
+    /// value, or a lease without the includes check past the contract.
     pub fn push_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
         Self::push_planned_with_policy(repo_path, args, SecretPolicy::Enforce)
     }
@@ -6448,12 +6471,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("internal: planned push argv must start with push".into());
         }
         let mut forced = [false; 2];
+        let mut safe_flags = [false; 2];
         for arg in args.iter().skip(1) {
             if arg == "-u" {
                 continue;
             }
             if let Some(slot) = FORCE_PUSH_FLAGS.iter().position(|flag| arg == flag) {
                 if std::mem::replace(&mut forced[slot], true) {
+                    return Err(format!("Duplicate push flag {arg}").into());
+                }
+                continue;
+            }
+            if let Some(slot) = SAFE_PUSH_FLAGS.iter().position(|flag| arg == flag) {
+                if std::mem::replace(&mut safe_flags[slot], true) {
                     return Err(format!("Duplicate push flag {arg}").into());
                 }
                 continue;
@@ -6476,7 +6506,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         for branch in args
             .iter()
             .skip(1)
-            .filter(|arg| arg.as_str() != "-u" && !FORCE_PUSH_FLAGS.contains(&arg.as_str()))
+            .filter(|arg| !is_push_flag(arg.as_str()))
             .skip(1)
         {
             validate_push_branch(branch)?;
@@ -6490,7 +6520,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let mut positionals = args
             .iter()
             .skip(1)
-            .filter(|arg| arg.as_str() != "-u" && !FORCE_PUSH_FLAGS.contains(&arg.as_str()))
+            .filter(|arg| !is_push_flag(arg.as_str()))
             .map(String::as_str);
         let (repository, branch) = (positionals.next(), positionals.next());
         if let Some(repository) = repository {
@@ -9009,6 +9039,13 @@ fn unpublished_push_remote(repo: &Path) -> Result<String, CommandError> {
 /// branch contain that ref's tip, so the lease cannot be satisfied by a fetch.
 const FORCE_PUSH_FLAGS: [&str; 2] = ["--force-with-lease", "--force-if-includes"];
 
+/// Safe, non-force flags that [`PushOptions`] may append to a planned push.
+const SAFE_PUSH_FLAGS: [&str; 2] = ["--follow-tags", "--atomic"];
+
+fn is_push_flag(arg: &str) -> bool {
+    arg == "-u" || FORCE_PUSH_FLAGS.contains(&arg) || SAFE_PUSH_FLAGS.contains(&arg)
+}
+
 /// Fails closed: a force push without `--force-if-includes` is the unsafe
 /// shape, so a git that lacks it, or could not be probed, refuses the push.
 ///
@@ -9085,6 +9122,14 @@ fn validate_push_branch(name: &str) -> Result<(), CommandError> {
 pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCommand> {
     let rest = args.strip_prefix(&["push".to_string()])?;
     let rest = rest.strip_prefix(&FORCE_PUSH_FLAGS.map(String::from))?;
+    let (follow_tags, rest) = match rest.split_first() {
+        Some((first, rest)) if first == "--follow-tags" => (true, rest),
+        _ => (false, rest),
+    };
+    let (atomic, rest) = match rest.split_first() {
+        Some((first, rest)) if first == "--atomic" => (true, rest),
+        _ => (false, rest),
+    };
     let (track, rest) = match rest.split_first() {
         Some((first, rest)) if first == "-u" => (true, rest),
         _ => (false, rest),
@@ -9106,6 +9151,8 @@ pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCom
         || !matches!(pushed_elsewhere(repo, remote, branch), Ok(None));
     (!protected).then(|| {
         HostCommand::git(["push", FORCE_PUSH_FLAGS[0], FORCE_PUSH_FLAGS[1]])
+            .word_if(follow_tags, "--follow-tags")
+            .word_if(atomic, "--atomic")
             .word_if(track, "-u")
             .reference(remote)
             .reference(branch)
@@ -9239,11 +9286,18 @@ fn plan_push_argv(
     remote: Option<&str>,
     branch: Option<&str>,
     force: bool,
+    options: PushOptions,
 ) -> Result<Vec<String>, CommandError> {
     let mut args = vec!["push".to_string()];
     if force {
         require_force_if_includes(&crate::engine::git_cli::git_preflight())?;
         args.extend(FORCE_PUSH_FLAGS.map(String::from));
+    }
+    if options.follow_tags {
+        args.push("--follow-tags".to_string());
+    }
+    if options.atomic {
+        args.push("--atomic".to_string());
     }
     match (remote, branch) {
         (None, None) => {
@@ -16883,6 +16937,144 @@ mod tests {
         let nested =
             GitWriter::plan_push(&repo_path(&repo), Some("origin"), Some("feat/x"), true).unwrap();
         assert_eq!(&nested[1..3], FORCE_PUSH_FLAGS);
+    }
+
+    #[test]
+    fn push_options_serde_defaults_and_rejects_unknown_fields() {
+        let default: PushOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(default, PushOptions::default());
+        assert!(!default.follow_tags);
+        assert!(!default.atomic);
+
+        let full: PushOptions =
+            serde_json::from_str(r#"{"follow_tags":true,"atomic":true}"#).unwrap();
+        assert_eq!(
+            full,
+            PushOptions {
+                follow_tags: true,
+                atomic: true,
+            }
+        );
+
+        assert!(serde_json::from_str::<PushOptions>(r#"{"unknown_flag":true}"#).is_err());
+    }
+
+    #[test]
+    fn plan_push_emits_follow_tags_and_atomic_in_expected_order() {
+        let origin = init_bare();
+        let repo = init_repo_with_commit();
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        let both = PushOptions {
+            follow_tags: true,
+            atomic: true,
+        };
+        let unpublished =
+            GitWriter::plan_push_with_options(&repo_path(&repo), None, None, false, both).unwrap();
+        assert_eq!(
+            unpublished,
+            vec!["push", "--follow-tags", "--atomic", "-u", "origin", "main"]
+        );
+
+        let unpublished_forced =
+            GitWriter::plan_push_with_options(&repo_path(&repo), None, None, true, both).unwrap();
+        assert_eq!(
+            unpublished_forced,
+            vec![
+                "push",
+                "--force-with-lease",
+                "--force-if-includes",
+                "--follow-tags",
+                "--atomic",
+                "-u",
+                "origin",
+                "main"
+            ]
+        );
+
+        let explicit_forced = GitWriter::plan_push_with_options(
+            &repo_path(&repo),
+            Some("origin"),
+            Some("feat/release"),
+            true,
+            both,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_forced,
+            vec![
+                "push",
+                "--force-with-lease",
+                "--force-if-includes",
+                "--follow-tags",
+                "--atomic",
+                "origin",
+                "feat/release"
+            ]
+        );
+        let vouched = force_push_command(repo.path(), &explicit_forced)
+            .expect("unprotected branch force push with safe flags keeps HostCommand parity");
+        assert_eq!(
+            &*vouched.line(),
+            &[
+                "git",
+                "push",
+                "--force-with-lease",
+                "--force-if-includes",
+                "--follow-tags",
+                "--atomic",
+                "origin",
+                "feat/release"
+            ]
+        );
+        let protected_forced = GitWriter::plan_push_with_options(
+            &repo_path(&repo),
+            Some("origin"),
+            Some("main"),
+            true,
+            both,
+        )
+        .unwrap();
+        assert!(
+            force_push_command(repo.path(), &protected_forced).is_none(),
+            "protected branch must still fall through to guard's force_push hard rule"
+        );
+    }
+
+    #[test]
+    fn push_follow_tags_and_atomic_delivers_reachable_annotated_tags_to_bare_remote() {
+        let origin = init_bare();
+        let repo = init_repo_with_commit();
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        git_in(repo.path(), &["tag", "-a", "v1.0.0", "-m", "Release 1.0.0"]);
+        git_in(repo.path(), &["tag", "lightweight-tag"]);
+
+        let args = GitWriter::plan_push_with_options(
+            &repo_path(&repo),
+            None,
+            None,
+            false,
+            PushOptions {
+                follow_tags: true,
+                atomic: true,
+            },
+        )
+        .unwrap();
+        GitWriter::push_planned(&repo_path(&repo), &args)
+            .expect("push with --follow-tags --atomic should succeed against bare remote");
+
+        let remote_tags = git_text(origin.path(), &["tag", "--list"]).unwrap();
+        let tags: Vec<&str> = remote_tags.lines().collect();
+        assert!(tags.contains(&"v1.0.0"), "annotated tag missing: {tags:?}");
+        assert!(
+            !tags.contains(&"lightweight-tag"),
+            "lightweight tag must not be pushed by --follow-tags: {tags:?}"
+        );
     }
 
     #[test]
