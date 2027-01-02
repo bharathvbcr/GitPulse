@@ -3,6 +3,10 @@
 
 <script lang="ts">
   import TerminalSession from "./TerminalSession.svelte";
+  import {
+    resolveStage1BenchLauncher,
+    type Stage1BenchLauncher,
+  } from "../terminal/stage1Bench";
 
   /**
    * Gated Stage 1 A/B single-pane Tauri xterm.js host.
@@ -14,19 +18,37 @@
    * post-`term.write` `cmd_terminal_ack` backpressure) and stays alive after
    * session exit so the benchmark harness can sample process telemetry before
    * terminating the window cleanly.
+   *
+   * Uses an agent launcher (`"codex"`) by default so `terminalScrollbackFor`
+   * allocates 4,000 scrollback rows matching `waylode-gpui-term --agent`, and
+   * switches to `"shell"` (10,000 rows) when `--no-agent` is selected.
    */
   let {
     sessionId,
+    launcher,
   }: {
     sessionId: string;
+    launcher?: Stage1BenchLauncher;
   } = $props();
+
+  const resolvedLauncher = $derived(
+    launcher ??
+      resolveStage1BenchLauncher(
+        sessionId,
+        typeof window !== "undefined" ? window.location.search : "",
+      ),
+  );
 </script>
 
-<main class="stage1-bench-pane" data-stage1-bench-session={sessionId}>
+<main
+  class="stage1-bench-pane"
+  data-stage1-bench-session={sessionId}
+  data-stage1-bench-launcher={resolvedLauncher}
+>
   <TerminalSession
     repoPath=""
     tabId="stage1-bench"
-    launcher="shell"
+    launcher={resolvedLauncher}
     attachSessionId={sessionId}
     active={true}
     onscreen={true}
