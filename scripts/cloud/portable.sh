@@ -43,7 +43,8 @@ umask 077
 unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_PREFIX 2>/dev/null || :
 
 TOP=waylode-portable
-SUITE_BINS="wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-cred-broker devmap dcstore dcverify dcgrep manvi manvi-proxy-bridge"
+SUITE_BINS="wl wayloded waylode-mcp waylode-hook waylode-ptyd devmap dcstore dcverify dcgrep manvi manvi-proxy-bridge"
+BROKER_BIN=waylode-cred-broker # carried when it is there: releases up to v0.2.0-beta.2 have none
 NL='
 '
 TMP_DIR=""
@@ -387,22 +388,28 @@ suite_from_host() { # an archive of the binaries installed here, named as a rele
     || die "the suite installed here does not run on Linux; pass --suite <archive>, or --no-suite"
   collected="$STAGE_OUT/host-suite"
   mkdir -p "$collected"
-  for bin in $SUITE_BINS; do
+  carried=""
+  for bin in $SUITE_BINS $BROKER_BIN; do
     missing="$bin is not installed here; run scripts/cloud/bootstrap.sh, pass --suite <archive>, or --no-suite"
     if [ -n "$BIN_DIR" ]; then
       from="$BIN_DIR/$bin"
+      if [ "$bin" = "$BROKER_BIN" ] && [ ! -e "$from" ]; then continue; fi
       [ -x "$from" ] || die "$missing"
+    elif [ "$bin" = "$BROKER_BIN" ]; then
+      from="$(find_program "Pass --suite <archive>, or --bin-dir with the absolute path of the suite to carry." "$bin")" \
+        || { [ $? = 1 ] || exit 1; continue; }
     else
       from="$(take_program "$missing" "Pass --suite <archive>, or --bin-dir with the absolute path of the suite to carry." "$bin")"
     fi
     cp -L "$from" "$collected/$bin"
     chmod 0755 "$collected/$bin"
+    carried="$carried $bin"
   done
   version="$("$collected/wl" --version | first_version || :)"
   is_version "$version" || die "cannot read the version of the installed wl"
   archive="$STAGE_OUT/waylode-suite-$version-$(suite_target).tar.gz"
   # shellcheck disable=SC2086 # the list of names is meant to split
-  tar -czf "$archive" -C "$collected" $SUITE_BINS
+  tar -czf "$archive" -C "$collected" $carried
   add_suite_archive "$archive"
 }
 
@@ -747,6 +754,7 @@ install_suite() {
   mkdir "$TMP_DIR/suite"
   unpack "$release/$file" "$TMP_DIR/suite" z
   for bin in $SUITE_BINS; do [ -f "$TMP_DIR/suite/$bin" ] || die "the suite in the bundle has no $bin"; done
+  [ ! -f "$TMP_DIR/suite/$BROKER_BIN" ] || SUITE_BINS="$SUITE_BINS $BROKER_BIN"
   check_installed_suite "$version" "$TMP_DIR/suite"
   # Put beside the real folder and run there first: a binary this machine cannot run
   # must not take the place of one it can.

@@ -432,6 +432,11 @@ both MSIs and both NSIS installers to confirm each holds every `[[bin]]` in
 (`vX.Y.Z-beta.N`) ships no rpm: its Linux legs bundle only the deb and AppImage,
 because RPM forbids the `-` in its version.
 
+`headless-release.yml` runs on the same tag and pushes only the container image,
+straight to the registry. It asks for the same green commit first, and does not wait
+for a run in progress: start its failed job again once both workflows are green. The
+Linux suite archives are built, signed and uploaded by `release.yml` alone.
+
 The opt-in update check (`src-tauri/src/updates`) announces a version only
 once its `Waylode_X.Y.Z_SHA256SUMS.txt` asset answers an anonymous request,
 which a draft's assets do not. That decides how to take a release back:

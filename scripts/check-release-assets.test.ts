@@ -539,7 +539,9 @@ describe("headless suite archives", () => {
             "type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
             "type=raw,value=latest,enable={{is_default_branch}}",
           )
-          .replace("wl doctor --json", "wl --version"),
+          .replace("wl doctor --json", "wl --version")
+          .replace("run: node scripts/release-state.mjs ready", "run: 'true'")
+          .concat("  suite:\n    permissions:\n      contents: write\n    env:\n      ASSET: waylode-suite-1.2.3.tar.gz\n"),
         "utf8",
       );
       writeFileSync(
@@ -565,6 +567,9 @@ describe("headless suite archives", () => {
       const drifted = inspectHeadlessProvisioningContract(dir);
       expect(drifted.ok).toBe(false);
       expect(drifted.violations.some((v) => v.includes("{{is_default_branch}}"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("headless-release.yml must not build the waylode-suite archives"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("headless-release.yml must not write a GitHub release"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("headless-release.yml must require green CI"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("headless-pr.yml must not grant any write permissions"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("DEVMAP_VERSION=v0.3.2"))).toBe(true);
       expect(drifted.violations.some((v) => v.includes("Containerfile.headless runtime stage must install bubblewrap and passt"))).toBe(true);

@@ -996,6 +996,35 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(emptySums.stderr).toMatch(/checksum file missing or empty/);
   });
 
+  it("bootstrap.sh installs its default release, whose suite archive has no waylode-cred-broker", () => {
+    const s = sandbox();
+    const suiteTarget = process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
+    const version = /^WAYLODE_VERSION="\$\{WAYLODE_VERSION:-v([^}"]+)\}"$/m.exec(readFileSync(bootstrap, "utf8"))?.[1] ?? "";
+    expect(version).not.toBe("");
+    const releaseDir = path.join(s.dir, "releases", `v${version}`);
+    const suiteStage = path.join(s.dir, "suite-stage");
+    const binDir = path.join(s.dir, "out-bin");
+    mkdirSync(releaseDir, { recursive: true });
+    mkdirSync(suiteStage, { recursive: true });
+    const installed = ["wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"];
+    for (const bin of installed) writeFileSync(path.join(suiteStage, bin), `#!/bin/sh\necho "${bin}"\n`, { mode: 0o755 });
+    const suiteArchive = `waylode-suite-${version}-${suiteTarget}.tar.gz`;
+    expect(spawnSync("tar", ["-czf", path.join(releaseDir, suiteArchive), "-C", suiteStage, "."]).status).toBe(0);
+    writeFileSync(
+      path.join(releaseDir, `Waylode_${version}_SHA256SUMS.txt`),
+      spawnSync("sha256sum", [suiteArchive], { cwd: releaseDir, encoding: "utf8" }).stdout,
+      "utf8",
+    );
+    const res = spawnSync("/bin/sh", [bootstrap, "--bin-dir", binDir], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_RELEASE_BASE: `file://${path.join(s.dir, "releases")}` },
+    });
+    expect(res.status, res.stderr).toBe(0);
+    for (const bin of installed) expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
+    expect(existsSync(path.join(binDir, "waylode-cred-broker"))).toBe(false);
+    expect(readFileSync(path.join(binDir, "cred-broker-pins.sha256"), "utf8")).toMatch(/^[0-9a-f]{64}  .*\/manvi$/m);
+  });
+
   it("bootstrap.sh verifies Waylode_<version>_SHA256SUMS.txt.asc when --gpg-key and gpg are provided and fails closed on bad signature", () => {
     const s = sandbox();
     const suiteTarget = process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
@@ -1222,7 +1251,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain('CMD ["--help"]');
   });
 
-  it("headless-release.yml publishes and attests multi-arch images on v* tags only, builds and GPG-signs Linux musl suite archives, and retires redundant gnu archive uploads, while headless-pr.yml validates Containerfile.headless read-only on PRs", () => {
+  it("headless-release.yml publishes and attests multi-arch images on v* tags only, from a commit CI passed, and leaves every archive and GitHub release to release.yml, while headless-pr.yml validates Containerfile.headless read-only on PRs", () => {
     const releaseWf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
     expect(releaseWf).not.toMatch(/^\s*pull_request:/m);
     expect(releaseWf).toContain("group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}");
@@ -1245,18 +1274,21 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(releaseWf).toContain(
       "type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
     );
-    expect(releaseWf).toContain("x86_64-unknown-linux-musl");
-    expect(releaseWf).toContain("aarch64-unknown-linux-musl");
-    expect(releaseWf).toContain('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"');
-    expect(releaseWf).toContain("scripts/start-packed-programs.sh");
-    // The suite archive carries the same Unix programs here and in release.yml.
-    expect(releaseWf).toContain("--manifest-path crates/waylode-cred-broker/Cargo.toml");
-    expect(releaseWf).toMatch(/expected=\([^)]*\bwaylode-cred-broker\b[^)]*\)/);
+    // release.yml alone builds, signs and uploads the suite archives, onto a draft.
+    expect(releaseWf).not.toMatch(/unknown-linux-musl|waylode-suite-|cargo build/);
+    expect(releaseWf).not.toMatch(/contents: write|releases\/|gh release|GPG_|environment:/);
+    const suiteWf = readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8");
+    expect(suiteWf).toContain("--manifest-path crates/waylode-cred-broker/Cargo.toml");
+    expect(suiteWf).toMatch(/expected\+=\(waylode-cred-broker\)/);
+    // No image comes from a commit CI has not passed.
     expect(releaseWf).toContain("git ls-remote --exit-code origin");
-    expect(releaseWf).toContain("environment: release-signing");
-    expect(releaseWf).toContain("GPG_PRIVATE_KEY");
-    expect(releaseWf).toContain("docs/security/WAYLODE_RELEASE_GPG.asc");
-    expect(releaseWf).toContain("Waylode_${version}_SHA256SUMS.txt.asc");
+    const preflight = releaseWf.slice(releaseWf.indexOf("  preflight:\n"), releaseWf.indexOf("  oci-image:\n"));
+    expect(preflight).toContain("run: node scripts/release-state.mjs ready\n");
+    expect(preflight).toContain("    permissions:\n      contents: read\n      actions: read\n    outputs:\n");
+    const image = releaseWf.slice(releaseWf.indexOf("  oci-image:\n"));
+    expect(image).toContain("    needs: [preflight]\n");
+    expect(image).not.toMatch(/^    if:/m);
+    expect(image).toContain("          ref: ${{ needs.preflight.outputs.commit }}\n");
     expect(releaseWf).toContain("target: runtime-base");
     expect(releaseWf).toContain("dpkg --compare-versions");
     expect(releaseWf).toContain("ge 2.50.1");

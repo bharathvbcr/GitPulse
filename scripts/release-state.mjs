@@ -10,9 +10,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseTag } from "./check-release-version.mjs";
-import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedUploadNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
+import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedUploadNames, inspectBundleContents, inspectReleaseAssets, supplementNames, updateMetaName } from "./check-release-assets.mjs";
 import { buildSuiteLock, readSidecarPins, readSuiteSchemas, validateSuiteLock } from "./check-suite-lock.mjs";
 import { extractNotes } from "./release-notes.mjs";
+import { validateUpdateMeta } from "./sign-updater-assets.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -113,8 +114,8 @@ export function isPermanentDownloadFailure(detail, errorCode) {
 }
 
 /**
- * One deadline for the whole bundle check (seven downloads plus every 7z
- * call). Each call gets min(its own cap, what is left), so the check refuses by
+ * One deadline for the whole bundle check (seven bundles, SHA256SUMS.txt, the
+ * update metadata, plus every 7z call). Each call gets min(its own cap, what is left), so the check refuses by
  * name instead of the job being killed. release.yml's verify job has
  * `timeout-minutes: 25` (1500 s), and around this check the job spends, at
  * worst:
@@ -637,45 +638,10 @@ export function runReleaseStage(options, run = runCommand) {
     return { release_id: "", commit, tag, stage };
   }
   const tagIdentity = checkTag();
-  const linuxMuslSuiteNames = new Set([
-    `waylode-suite-${releaseVersion}-x86_64-unknown-linux-musl.tar.gz`,
-    `waylode-suite-${releaseVersion}-aarch64-unknown-linux-musl.tar.gz`,
-  ]);
-  const headlessPublishedAllowedNames = new Set([
-    ...linuxMuslSuiteNames,
-    supplementNames(releaseVersion).checksums,
-    `${supplementNames(releaseVersion).checksums}.asc`,
-  ]);
-  /**
-   * True when `release` is a mutable published release created by
-   * `.github/workflows/headless-release.yml` for this tag and prerelease mode.
-   * In `prepare`, only a headless-only asset set is accepted (refusing any
-   * already-published full desktop release). In later stages (`check`,
-   * `attest`, `finalize`), the merged desktop assets are present alongside the
-   * preserved Linux musl suite archives.
-   *
-   * @param {Record<string, unknown> | null} release
-   */
-  function isMutableHeadlessPublishedRelease(release) {
-    if (!release || release.draft !== false || release.prerelease !== prerelease || release.immutable === true) {
-      return false;
-    }
-    if (typeof release.tag_name !== "string" || release.tag_name !== tag) return false;
-    if (!Array.isArray(release.assets) || release.assets.length === 0) return false;
-    const names = release.assets.map(a => String(record(a).name ?? ""));
-    if (!names.some(name => linuxMuslSuiteNames.has(name))) return false;
-    if (stage === "prepare") {
-      return names.every(name => headlessPublishedAllowedNames.has(name));
-    }
-    return true;
-  }
   /** @param {Record<string, unknown> | null} release */
   function assertMutableDraft(release) {
-    const isDraft = Boolean(release && release.draft === true && release.prerelease === prerelease && release.immutable !== true && release.published_at === null);
-    if (!isDraft && !isMutableHeadlessPublishedRelease(release)) {
-      throw new Error("Release is not a mutable unpublished draft");
-    }
-    if (!release || typeof release.id !== "number" || !Number.isSafeInteger(release.id) || release.id <= 0 || (releaseId && String(release.id) !== releaseId)) throw new Error("Draft release ID changed or is invalid");
+    if (!release || release.draft !== true || release.prerelease !== prerelease || release.immutable === true || release.published_at !== null) throw new Error("Release is not a mutable unpublished draft");
+    if (typeof release.id !== "number" || !Number.isSafeInteger(release.id) || release.id <= 0 || (releaseId && String(release.id) !== releaseId)) throw new Error("Draft release ID changed or is invalid");
     return release;
   }
   /** @param {Record<string, unknown>} release */
@@ -756,8 +722,9 @@ export function runReleaseStage(options, run = runCommand) {
    * Downloads each bundled installer and `SHA256SUMS.txt` by asset ID, proves
    * the bytes are the ones GitHub holds (size and SHA-256 from the draft's
    * metadata) before opening them, verifies `SHA256SUMS.txt` parses cleanly and
-   * agrees with every draft asset and downloaded installer, requires every
-   * declared binary inside each bundle, and proves the files did not change
+   * agrees with every draft asset and downloaded installer, that the update
+   * metadata pins the payloads on the draft, requires every declared binary
+   * inside each bundle, and proves the files did not change
    * while being read. Returns the coverage statement.
    * @param {Record<string, unknown>} release
    */
@@ -781,11 +748,46 @@ export function runReleaseStage(options, run = runCommand) {
         }
         return {spec, id, size, digest};
       });
-      const sumsSize = sumsAsset.size;
-      if (typeof sumsSize !== "number" || !Number.isSafeInteger(sumsSize) || sumsSize <= 0 || sumsSize > MAX_ASSET_BYTES) {
-        throw new Error(`SHA256SUMS manifest ${sumsAsset.name} has a size outside 1..${MAX_ASSET_BYTES}`);
+      const metaAsset = byName.get(updateMetaName(releaseVersion));
+      if (!metaAsset) throw new Error(`Update metadata ${updateMetaName(releaseVersion)} is not on the draft`);
+      const sumsLabel = `SHA256SUMS manifest ${sumsAsset.name}`;
+      const metaLabel = `Update metadata ${metaAsset.name}`;
+      for (const [label, size] of [[sumsLabel, sumsAsset.size], [metaLabel, metaAsset.size]]) {
+        if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || size > MAX_ASSET_BYTES) {
+          throw new Error(`${label} has a size outside 1..${MAX_ASSET_BYTES}`);
+        }
       }
       const budget = createBudget({totalMs: bundleBudgetMs, now});
+      /**
+       * Downloads one small draft file and proves its bytes are the ones GitHub holds.
+       * @param {ReturnType<typeof assetDigests>[number]} asset
+       * @param {string} dest
+       * @param {string} what
+       * @param {string} label
+       */
+      const fetchDraftFile = (asset, dest, what, label) => {
+        const size = /** @type {number} */ (asset.size);
+        /** @type {number} */
+        let timeoutMs;
+        try {
+          timeoutMs = budget.callTimeout(DOWNLOAD_TIMEOUT_MS);
+        } catch (error) {
+          if (error instanceof BudgetExhausted) throw new Error(`bundle check budget exhausted before ${what} verification`);
+          throw error;
+        }
+        try {
+          fetchAsset({repo, asset: {id: asset.id, name: asset.name, size, digest: asset.digest}, dest, timeoutMs});
+        } catch (error) {
+          try { budget.callTimeout(1); } catch (exhausted) {
+            if (exhausted instanceof BudgetExhausted) throw new Error(`bundle check budget exhausted before ${what} verification`);
+            throw exhausted;
+          }
+          throw error;
+        }
+        const got = statSync(dest).size;
+        if (got !== size) throw new Error(`${label} downloaded ${got} bytes, expected ${size}`);
+        if (`sha256:${sha256File(dest)}` !== asset.digest) throw new Error(`${label} does not match GitHub's SHA-256`);
+      };
       for (const [done, {spec, id, size, digest}] of wanted.entries()) {
         const dest = path.join(work, spec.asset);
         /** @type {number} */
@@ -815,30 +817,22 @@ export function runReleaseStage(options, run = runCommand) {
       // Download and parse SHA256SUMS.txt directly so verify independently proves
       // the stored manifest bytes match every asset and every locally hashed bundle.
       const sumsDest = path.join(work, sumsAsset.name);
-      /** @type {number} */
-      let sumsTimeoutMs;
-      try {
-        sumsTimeoutMs = budget.callTimeout(DOWNLOAD_TIMEOUT_MS);
-      } catch (error) {
-        if (error instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before SHA256SUMS verification");
-        throw error;
-      }
-      try {
-        fetchAsset({repo, asset: {id: sumsAsset.id, name: sumsAsset.name, size: sumsSize, digest: sumsAsset.digest}, dest: sumsDest, timeoutMs: sumsTimeoutMs});
-      } catch (error) {
-        try { budget.callTimeout(1); } catch (exhausted) {
-          if (exhausted instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before SHA256SUMS verification");
-          throw exhausted;
-        }
-        throw error;
-      }
-      const sumsGot = statSync(sumsDest).size;
-      if (sumsGot !== sumsSize) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} downloaded ${sumsGot} bytes, expected ${sumsSize}`);
-      if (`sha256:${sha256File(sumsDest)}` !== sumsAsset.digest) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} does not match GitHub's SHA-256`);
+      fetchDraftFile(sumsAsset, sumsDest, "SHA256SUMS", sumsLabel);
       const parsedSums = verifyChecksumsManifest({ version: releaseVersion, assets: allAssets, manifestText: readFileSync(sumsDest, "utf8") });
       for (const [name, localDigest] of Object.entries(digests)) {
         if (parsedSums.get(name) !== localDigest) {
           throw new Error(`Downloaded bundle ${name} does not match ${sumsAsset.name}`);
+        }
+      }
+      // The signed metadata pins each payload it covers, so a payload of another
+      // build would be refused by every updater, and the channel manifests with it.
+      const metaDest = path.join(work, metaAsset.name);
+      fetchDraftFile(metaAsset, metaDest, "update metadata", metaLabel);
+      const meta = validateUpdateMeta(readFileSync(metaDest, "utf8"), releaseVersion);
+      for (const [key, {file, sha256}] of Object.entries(meta.platforms)) {
+        const digest = byName.get(file)?.digest;
+        if (digest !== `sha256:${sha256}`) {
+          throw new Error(`${metaLabel} pins sha256:${sha256} for ${file} (${key}), but the draft holds ${String(digest)}`);
         }
       }
       const result = inspect({version: releaseVersion, binaries: binaries ?? [], files, workDir: work, budget});
@@ -908,35 +902,31 @@ export function runReleaseStage(options, run = runCommand) {
       // reads the existing draft before deciding whether creation is necessary.
       release = record(api("releases", "POST", { tag_name: tag, target_commitish: commit, name: `Waylode ${tag}`, draft: true, prerelease, body: "Draft — platform builds and verification are pending." }));
     } else {
-      // Identity first. `/releases/tags/{tag}` can return a published release:
-      // a full desktop release is refused above, while a headless-only Linux
-      // musl suite release is preserved intact so users keep downloading it
-      // while desktop builds run.
+      // Identity first. `/releases/tags/{tag}` can still return a published
+      // release; wiping its installers would delete the last successful set.
       release = assertMutableDraft(release);
       assertDraftTag(release);
-      if (release.draft === true) {
-        // The matrix always rebuilds. Leftover names — especially the Windows
-        // NSIS/MSI pair from a cancelled attempt — make GitHub 422
-        // already_exists. tauri-action retries that three times and then fails
-        // the Windows leg with every other platform already uploaded. Wipe the
-        // previous attempt's installers across bounded passes before the matrix
-        // runs (handles inline asset lists >30/100 safely).
-        for (let pass = 0; pass < MAX_WIPE_PASSES; pass += 1) {
-          const assets = Array.isArray(release.assets) ? release.assets : [];
-          if (assets.length === 0) break;
-          for (const raw of assets) {
-            const metadata = record(raw);
-            if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
-              throw new Error("Release asset ID is missing or invalid");
-            }
-            api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
+      // The matrix always rebuilds. Leftover names — especially the Windows
+      // NSIS/MSI pair from a cancelled attempt — make GitHub 422
+      // already_exists. tauri-action retries that three times and then fails
+      // the Windows leg with every other platform already uploaded. Wipe the
+      // previous attempt's installers across bounded passes before the matrix
+      // runs (handles inline asset lists >30/100 safely).
+      for (let pass = 0; pass < MAX_WIPE_PASSES; pass += 1) {
+        const assets = Array.isArray(release.assets) ? release.assets : [];
+        if (assets.length === 0) break;
+        for (const raw of assets) {
+          const metadata = record(raw);
+          if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+            throw new Error("Release asset ID is missing or invalid");
           }
-          release = assertMutableDraft(record(api(`releases/${release.id}`)));
-          assertDraftTag(release);
+          api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
         }
-        if (Array.isArray(release.assets) && release.assets.length > 0) {
-          throw new Error("Draft still has installer assets after wipe");
-        }
+        release = assertMutableDraft(record(api(`releases/${release.id}`)));
+        assertDraftTag(release);
+      }
+      if (Array.isArray(release.assets) && release.assets.length > 0) {
+        throw new Error("Draft still has installer assets after wipe");
       }
       // A draft still carrying the previous tagged SHA is that earlier tree.
       // checkDraft would refuse it after a tag move, which is the only draft
@@ -957,6 +947,7 @@ export function runReleaseStage(options, run = runCommand) {
   if (stage === "attest") {
     const version = parsed.version;
     const names = supplementNames(version);
+    // verify uploads the GPG signature last. One left by an earlier run signs checksums this stage replaces.
     const supplements = new Set([...Object.values(names), `${names.checksums}.asc`]);
     // A rerun of this stage finds its own earlier uploads — including partial
     // `state: "starter"` uploads with null digests left by an interrupted run.
@@ -1089,17 +1080,13 @@ export function runReleaseStage(options, run = runCommand) {
   /** @type {string | undefined} */
   let coverage;
   if (stage === "finalize") {
-    const initialDraft = release.draft;
     const assets = assetSnapshot(release);
     verifyChecksumsMetadata(release);
     checkTag();
     coverage = checkBundleContents(release);
-    const beforePatch = checkDraft(record(api(`releases/${releaseId}`)));
-    if (beforePatch.draft !== initialDraft) throw new Error("Release draft state changed during finalization");
-    const afterPatch = checkDraft(record(api(`releases/${releaseId}`, "PATCH", { tag_name: tag, name: `Waylode ${tag}`, body: notes })));
-    if (afterPatch.draft !== initialDraft) throw new Error("Release draft state changed during finalization");
+    checkDraft(record(api(`releases/${releaseId}`)));
+    checkDraft(record(api(`releases/${releaseId}`, "PATCH", { tag_name: tag, name: `Waylode ${tag}`, body: notes })));
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
-    if (confirmed.draft !== initialDraft) throw new Error("Release draft state changed during finalization");
     if (confirmed.name !== `Waylode ${tag}`) {
       throw new Error(`Release name round trip differs from Waylode ${tag} (got ${String(confirmed.name)})`);
     }

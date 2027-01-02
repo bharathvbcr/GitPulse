@@ -212,7 +212,9 @@ write_files:
 
           if [ "$SKIP_WAYLODE" = "0" ]; then
             [ -f "$TMP_DIR/suite/wl" ] && install -m 0755 "$TMP_DIR/suite/wl" "$BIN_DIR/wl"
-            for bin in wayloded waylode-mcp waylode-hook waylode-ptyd waylode-cred-broker; do install -m 0755 "$TMP_DIR/suite/${bin}" "$BIN_DIR/${bin}"; done
+            for bin in wayloded waylode-mcp waylode-hook waylode-ptyd; do install -m 0755 "$TMP_DIR/suite/${bin}" "$BIN_DIR/${bin}"; done
+            # Releases up to v0.2.0-beta.2 do not carry it.
+            [ ! -f "$TMP_DIR/suite/waylode-cred-broker" ] || install -m 0755 "$TMP_DIR/suite/waylode-cred-broker" "$BIN_DIR/waylode-cred-broker"
           fi
           if [ "$SKIP_DEVMAP" = "0" ]; then
             for bin in devmap dcstore dcverify dcgrep; do install -m 0755 "$TMP_DIR/suite/${bin}" "$BIN_DIR/${bin}"; done

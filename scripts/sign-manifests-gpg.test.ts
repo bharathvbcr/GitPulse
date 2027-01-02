@@ -12,7 +12,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parseWorkflowYaml } from "./check-workflows.mjs";
 
 const releaseWorkflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
-const headlessWorkflow = readFileSync(new URL("../.github/workflows/headless-release.yml", import.meta.url), "utf8");
 
 function stepIn(workflow: string, jobId: string): string {
   const at = (node: unknown, key: string) => (node instanceof Map ? node.get(key) : undefined);
@@ -71,7 +70,6 @@ describe.runIf(hasGpg)("the release GPG signature step", () => {
 
   it.each([
     ["release.yml", releaseWorkflow, "sign-manifests", "release-checksums", "signed-manifests"],
-    ["headless-release.yml", headlessWorkflow, "sign-checksums", "signed-checksums", "signed-checksums"],
   ] as const)("%s passes with the key whose public half is committed", { timeout: 90_000 }, (_name, workflow, jobId, checksumsDir, outDir) => {
     const result = sign(keys.committed.secret, workflow, jobId, checksumsDir, outDir);
     expect(result.status, result.stderr).toBe(0);
@@ -80,7 +78,6 @@ describe.runIf(hasGpg)("the release GPG signature step", () => {
 
   it.each([
     ["release.yml", releaseWorkflow, "sign-manifests", "release-checksums", "signed-manifests"],
-    ["headless-release.yml", headlessWorkflow, "sign-checksums", "signed-checksums", "signed-checksums"],
   ] as const)("%s fails with any other secret key", { timeout: 90_000 }, (_name, workflow, jobId, checksumsDir, outDir) => {
     const result = sign(keys.other.secret, workflow, jobId, checksumsDir, outDir);
     expect(result.status, result.stderr).not.toBe(0);

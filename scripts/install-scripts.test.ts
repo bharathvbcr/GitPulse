@@ -41,6 +41,10 @@ function makeFakeEnv(options: {
     stable?: string | null;
     beta?: string | null;
   };
+  /** A release from before the suite carried waylode-cred-broker: neither archive nor lockfile has it. */
+  withoutBroker?: boolean;
+  /** The lockfile lists waylode-cred-broker and the archive lacks it. */
+  archiveLacksBroker?: boolean;
 }) {
   const root = mkdtempSync(path.join(tmpdir(), "waylode-suite-install-test-"));
   const binDir = path.join(root, "fake-bin");
@@ -55,7 +59,9 @@ function makeFakeEnv(options: {
 
   const cleanVersion = options.version.replace(/^v/, "");
   const target = currentTarget();
-  const targetBinaries = expectedSuiteBinaries(target);
+  const targetBinaries = expectedSuiteBinaries(target).filter(
+    (bin) => bin !== "waylode-cred-broker" || !(options.withoutBroker || options.archiveLacksBroker),
+  );
 
   // Build unified waylode-suite archive for the current host target (SUITE_BINARIES, and the bridge on Linux).
   for (const bin of targetBinaries) {
@@ -90,6 +96,12 @@ function makeFakeEnv(options: {
   });
   if (options.mismatchSchema) {
     lock.components.manvi.schemas.devmap_store_schema += 1;
+  }
+
+  if (options.withoutBroker) {
+    for (const entry of Object.values(lock.targets)) {
+      for (const asset of entry.assets) asset.binaries = asset.binaries.filter((bin) => bin !== "waylode-cred-broker");
+    }
   }
 
   writeFileSync(path.join(serverDir, "suite-lock.json"), `${JSON.stringify(lock, null, 2)}\n`, "utf8");
@@ -297,6 +309,29 @@ describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile
       });
     } finally {
       rmSync(env.root, { recursive: true, force: true });
+    }
+  });
+
+  it("installs a release from before the suite carried waylode-cred-broker, and refuses an archive that lacks one its lockfile lists", () => {
+    const install = (env: ReturnType<typeof makeFakeEnv>) =>
+      spawnSync("/bin/sh", [installShPath, "--version", "v1.2.3", "--prefix", env.prefixDir], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+    const older = makeFakeEnv({ version: "v1.2.3", verifier: "cosign-ok", withoutBroker: true });
+    const broken = makeFakeEnv({ version: "v1.2.3", verifier: "cosign-ok", archiveLacksBroker: true });
+    try {
+      const res = install(older);
+      expect(res.status, res.stdout + res.stderr).toBe(0);
+      for (const bin of expectedSuiteBinaries(currentTarget())) {
+        expect(existsSync(path.join(older.prefixDir, "bin", bin)), bin).toBe(bin !== "waylode-cred-broker");
+      }
+      const refused = install(broken);
+      expect(refused.status).not.toBe(0);
+      expect(refused.stderr).toContain("did not contain expected binary 'waylode-cred-broker'");
+      expect(existsSync(path.join(broken.prefixDir, "bin"))).toBe(false);
+    } finally {
+      for (const env of [older, broken]) rmSync(env.root, { recursive: true, force: true });
     }
   });
 

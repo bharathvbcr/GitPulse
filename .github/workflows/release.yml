@@ -1192,32 +1192,16 @@ jobs:
           }
 
           const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
-          const linuxMuslSuiteNames = new Set([
-            `waylode-suite-${parsed.version}-x86_64-unknown-linux-musl.tar.gz`,
-            `waylode-suite-${parsed.version}-aarch64-unknown-linux-musl.tar.gz`,
-          ]);
-          const preservedHeadlessNames = new Set([
-            ...linuxMuslSuiteNames,
-            `Waylode_${parsed.version}_SHA256SUMS.txt`,
-            `Waylode_${parsed.version}_SHA256SUMS.txt.asc`,
-          ]);
-          /** The assets now on the release, once it is confirmed to be this draft or a headless-published release being merged. */
-          function releaseState() {
+          /** The assets now on the release, once it is confirmed to be this draft. */
+          function draftAssets() {
             const res = gh("GET", `repos/${repo}/releases/${releaseId}`, [], API_TIMEOUT_MS);
             if (!res.ok) throw new Error(`Cannot read the draft release (${res.detail})`);
             const release = JSON.parse(res.body);
-            if (!Array.isArray(release.assets)) throw new Error("Draft release is missing asset metadata");
-            const isHeadlessMerge =
-              release.draft === false &&
-              release.immutable !== true &&
-              release.assets.some((asset) => linuxMuslSuiteNames.has(asset?.name));
-            if ((release.draft !== true && !isHeadlessMerge) || release.upload_url !== `${uploadPrefix}{?name,label}`) {
+            if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
               throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
             }
-            return { assets: release.assets, isHeadlessMerge };
-          }
-          function draftAssets() {
-            return releaseState().assets;
+            if (!Array.isArray(release.assets)) throw new Error("Draft release is missing asset metadata");
+            return release.assets;
           }
 
           /** Deletes one asset; one that is already gone is fine. */
@@ -1228,32 +1212,16 @@ jobs:
           }
 
           // A rerun of this job finds what the failed attempt uploaded, and GitHub
-          // refuses a second asset of the same name. On a draft, clear every
-          // leftover asset. When merging onto a headless-published release,
-          // preserve the already-published Linux musl suite archives and their
-          // checksums/signature so live downloads are never disrupted.
-          let state = releaseState();
-          const isHeadlessMerge = state.isHeadlessMerge;
-          const wipeable = (assets) => (isHeadlessMerge ? assets.filter((asset) => !preservedHeadlessNames.has(asset?.name)) : assets);
-          let leftover = wipeable(state.assets);
+          // refuses a second asset of the same name. prepare does not run again then,
+          // so clear the draft here. attest runs after this job and adds its own files.
+          let leftover = draftAssets();
           for (let pass = 0; pass < MAX_WIPE_PASSES && leftover.length > 0; pass += 1) {
             leftover.forEach(deleteAsset);
-            state = releaseState();
-            leftover = wipeable(state.assets);
+            leftover = draftAssets();
           }
           if (leftover.length > 0) throw new Error(`Draft still has ${leftover.length} asset(s) after ${MAX_WIPE_PASSES} cleanup passes`);
 
-          const preservedPresent = new Set(
-            isHeadlessMerge
-              ? state.assets.map((asset) => asset?.name).filter((name) => linuxMuslSuiteNames.has(name))
-              : [],
-          );
-
           for (const name of actual) {
-            if (preservedPresent.has(name)) {
-              console.log(`Preserving already-published Linux musl suite asset ${name}`);
-              continue;
-            }
             for (let attempt = 1; ; attempt += 1) {
               const res = gh("POST", `${uploadPrefix}?name=${encodeURIComponent(name)}`, [
                 "-H", "Content-Type: application/octet-stream",

@@ -106,6 +106,18 @@ function forge(bundle: string, edit: (inside: string) => void) {
 const packedSum = (out: string) => /^portable\.sh: sha256 ([0-9a-f]{64})$/m.exec(out)?.[1] ?? "";
 
 describe.skipIf(process.platform !== "linux")("scripts/cloud/portable.sh", () => {
+  it.each(["--bin-dir", "PATH"])("carries a suite from before waylode-cred-broker, found by %s, without one", (found) => {
+    const m = machines();
+    rmSync(path.join(m.suite, "waylode-cred-broker"));
+    const packed = found === "PATH"
+      ? m.run("a", ["pack", "--repo", m.repo, "--out", m.bundle], { PATH: `${m.suite}:/usr/bin:/bin` })
+      : m.pack();
+    expect(packed.status, packed.err).toBe(0);
+    const up = m.up();
+    expect(up.status, up.err).toBe(0);
+    for (const bin of BINS) expect(existsSync(path.join(m.binB, bin)), bin).toBe(bin !== "waylode-cred-broker");
+  });
+
   it("rebuilds the suite, repository and state on a machine that has none of them, with no download", () => {
     const m = machines();
     m.git(m.repo, "remote", "add", "origin", "https://someone:s3cret@example.com/team/repo.git");
