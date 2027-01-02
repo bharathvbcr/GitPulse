@@ -445,7 +445,7 @@ fn wayloded_listen_swaps_binaries_self_execs_and_preserves_ptyd() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_locked()
         .expect("spawn dummy ptyd process");
     let ptyd_pid = ptyd_child.id();
     let _ptyd_guard = ChildGuard(Some(ptyd_child));
@@ -461,7 +461,7 @@ fn wayloded_listen_swaps_binaries_self_execs_and_preserves_ptyd() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_locked()
         .expect("spawn wayloded --listen");
     let _daemon_guard = ChildGuard(Some(daemon_child));
 
