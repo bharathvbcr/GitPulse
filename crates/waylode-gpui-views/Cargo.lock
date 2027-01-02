@@ -8933,14 +8933,9 @@ name = "waylode-gpui-tasks"
 version = "0.2.0-beta.2"
 dependencies = [
  "gpui",
- "jiff 0.2.46",
- "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
- "unicode-normalization",
- "uuid",
  "waylode",
  "waylode-gpui-views",
 ]
@@ -8967,7 +8962,6 @@ name = "waylode-gpui-work"
 version = "0.2.0-beta.2"
 dependencies = [
  "gpui",
- "jiff 0.2.46",
  "serde",
  "serde_json",
  "tempfile",

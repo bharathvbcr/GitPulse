@@ -9519,7 +9519,9 @@ name = "waylode-gpui-views"
 version = "0.2.0-beta.2"
 dependencies = [
  "gpui",
+ "jiff 0.2.46",
  "libc",
+ "pulldown-cmark",
  "rune",
  "serde",
  "serde_json",
