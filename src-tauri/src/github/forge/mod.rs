@@ -16,8 +16,8 @@ pub mod trackers;
 use crate::engine::git_cli::validate_repo;
 use crate::github::{
     bounded_pr_page_size, is_github_host, outcome, remote_choice, ssh_alias, validate_gh_body,
-    GitHubContext, IssueInfo, PrState, PullRequestInfo, PullRequestPage, WorkflowRunInfo,
-    PR_PAGE_DEFAULT_SIZE,
+    GitHubContext, IssueInfo, PrMergeMethod, PrState, PullRequestDetail, PullRequestDiff,
+    PullRequestInfo, PullRequestPage, WorkflowRunInfo, PR_PAGE_DEFAULT_SIZE,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -105,6 +105,9 @@ pub struct ForgePullRequest {
     pub created_at: String,
     pub updated_at: String,
     pub author: String,
+    /// Head commit SHA (`diff_refs.head_sha` / `sha` on GitLab, `source.commit.hash` on Bitbucket).
+    #[serde(default)]
+    pub head_oid: String,
 }
 
 impl From<ForgePullRequest> for PullRequestInfo {
@@ -124,7 +127,7 @@ impl From<ForgePullRequest> for PullRequestInfo {
             first_review_at: String::new(),
             is_cross_repository: false,
             head_owner: pr.author.clone(),
-            head_oid: String::new(),
+            head_oid: pr.head_oid,
             author: pr.author,
             // These forges' listings do not say how large the change is.
             additions: None,
@@ -221,12 +224,92 @@ pub struct ForgePullRequestPage {
     pub total_count: Option<u64>,
 }
 
+/// Declares which pull/merge request lifecycle operations a [`ForgeProvider`]
+/// supports so the Remote panel hides unsupported controls instead of showing
+/// broken or mislabelled actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ForgeCapabilities {
+    pub view_detail: bool,
+    pub view_diff: bool,
+    pub create: bool,
+    pub approve: bool,
+    pub merge: bool,
+    pub inline_threads: bool,
+    pub check_logs: bool,
+    pub update_branch: bool,
+}
+
+impl ForgeCapabilities {
+    /// Full capability set supported by the GitHub CLI provider.
+    pub const fn github() -> Self {
+        Self {
+            view_detail: true,
+            view_diff: true,
+            create: true,
+            approve: true,
+            merge: true,
+            inline_threads: true,
+            check_logs: true,
+            update_branch: true,
+        }
+    }
+
+    /// Capabilities supported by the GitLab REST v4 provider.
+    pub const fn gitlab() -> Self {
+        Self {
+            view_detail: true,
+            view_diff: true,
+            create: true,
+            approve: true,
+            merge: true,
+            inline_threads: false,
+            check_logs: false,
+            update_branch: false,
+        }
+    }
+
+    /// Capabilities currently supported by the Bitbucket 2.0 provider.
+    /// Lifecycle mutations stay false until Bitbucket endpoints land.
+    pub const fn bitbucket() -> Self {
+        Self {
+            view_detail: false,
+            view_diff: false,
+            create: false,
+            approve: false,
+            merge: false,
+            inline_threads: false,
+            check_logs: false,
+            update_branch: false,
+        }
+    }
+}
+
+/// Parameters for opening a new pull/merge request through a [`ForgeProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeCreatePrInput {
+    pub title: String,
+    pub body: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub draft: bool,
+    pub labels: Vec<String>,
+}
+
+/// Parameters for merging a pull/merge request pinned to its reviewed head SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeMergePrInput {
+    pub head_oid: String,
+    pub method: PrMergeMethod,
+    pub delete_branch: bool,
+}
+
 /// One page of a listing, and whether the forge holds more than the page.
 pub type ForgeListing<T> = Result<(Vec<T>, bool), CommandError>;
 
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
+    fn capabilities(&self) -> ForgeCapabilities;
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
@@ -242,6 +325,68 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+
+    fn view_pull_request(
+        &self,
+        _repo: &ForgeRepoRef,
+        _number: u64,
+    ) -> Result<PullRequestDetail, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not support viewing {} details yet.",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn fetch_pull_request_diff(
+        &self,
+        _repo: &ForgeRepoRef,
+        _number: u64,
+    ) -> Result<PullRequestDiff, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not support viewing {} diffs yet.",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn create_pull_request(
+        &self,
+        _repo: &ForgeRepoRef,
+        _input: &ForgeCreatePrInput,
+    ) -> Result<ForgePullRequest, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not support creating {}s yet.",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn approve_pull_request(
+        &self,
+        _repo: &ForgeRepoRef,
+        _number: u64,
+        _expected_head_oid: &str,
+    ) -> Result<String, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not support approving {}s yet.",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
+
+    fn merge_pull_request(
+        &self,
+        _repo: &ForgeRepoRef,
+        _number: u64,
+        _input: &ForgeMergePrInput,
+    ) -> Result<String, CommandError> {
+        Err(CommandError::plain(format!(
+            "{} does not support merging {}s yet.",
+            self.kind().label(),
+            self.kind().pr_noun().to_ascii_lowercase()
+        )))
+    }
 }
 
 /// Whether a GitLab token from the environment may be sent to `host`: gitlab.com,
@@ -508,6 +653,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 error: Some("Use GitHub provider for GitHub remotes".to_string()),
                 warnings: Vec::new(),
                 remotes: Vec::new(),
+                forge_kind: ForgeKind::GitHub,
+                capabilities: ForgeCapabilities::github(),
             };
         }
     };
@@ -587,7 +734,36 @@ fn forge_context(provider: &dyn ForgeProvider, repo: &ForgeRepoRef) -> GitHubCon
         error: top_error,
         warnings,
         remotes: Vec::new(),
+        forge_kind: repo.kind,
+        capabilities: provider.capabilities(),
     }
+}
+
+/// Returns the non-GitHub [`ForgeProvider`] for `kind`, or an error for GitHub.
+pub fn non_github_provider(kind: ForgeKind) -> Result<Box<dyn ForgeProvider>, CommandError> {
+    match kind {
+        ForgeKind::GitLab => Ok(Box::new(gitlab::GitLabProvider::new())),
+        ForgeKind::Bitbucket => Ok(Box::new(bitbucket::BitbucketProvider::new())),
+        ForgeKind::GitHub => Err(CommandError::from("Use GitHub provider for GitHub remotes")),
+    }
+}
+
+/// Fetches a single pull/merge request detail from a non-GitHub forge.
+pub fn view_non_github_pr(
+    repo: &ForgeRepoRef,
+    number: u64,
+) -> Result<PullRequestDetail, CommandError> {
+    let provider = non_github_provider(repo.kind)?;
+    provider.view_pull_request(repo, number)
+}
+
+/// Fetches a unified diff for a pull/merge request from a non-GitHub forge.
+pub fn fetch_non_github_pr_diff(
+    repo: &ForgeRepoRef,
+    number: u64,
+) -> Result<PullRequestDiff, CommandError> {
+    let provider = non_github_provider(repo.kind)?;
+    provider.fetch_pull_request_diff(repo, number)
 }
 
 /// Fetches a single paginated slice of pull requests for a GitLab or Bitbucket
@@ -772,29 +948,19 @@ pub(crate) fn validate_forge_note_body(body: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The line the policy gate judges for a note. Waylode posts it over HTTPS
-/// itself; the line names the same write the way a forge CLI would, with the
-/// host and project the request goes to.
-pub(crate) fn forge_post_note_argv(
+/// Canonical `(program, noun, host, project)` for policy-gate argv lines after
+/// validating `repo` through the provider's endpoint builder.
+fn forge_gate_target(
     repo: &ForgeRepoRef,
-    pr_number: u64,
-) -> Result<Vec<String>, CommandError> {
-    if pr_number == 0 {
-        return Err(CommandError::from(
-            "The pull or merge request number must be greater than zero",
-        ));
-    }
-    // The endpoint builders own the host and path rules; ask them, so a target
-    // the gate saw is one the request can go to.
-    let (program, noun, verb, project) = match repo.kind {
+) -> Result<(&'static str, &'static str, &str, String), CommandError> {
+    let (program, noun, project) = match repo.kind {
         ForgeKind::GitLab => {
             gitlab::GitLabProvider::project_endpoint(repo, "merge_requests")?;
-            ("glab", "mr", "note", repo.full_path.clone())
+            ("glab", "mr", repo.full_path.clone())
         }
         ForgeKind::Bitbucket => {
             bitbucket::BitbucketProvider::repo_endpoint(repo, "pullrequests")?;
-            let project = format!("{}/{}", repo.owner, repo.name);
-            ("bitbucket", "pr", "comment", project)
+            ("bitbucket", "pr", format!("{}/{}", repo.owner, repo.name))
         }
         ForgeKind::GitHub => {
             return Err(CommandError::plain(
@@ -807,10 +973,93 @@ pub(crate) fn forge_post_note_argv(
         ForgeKind::Bitbucket => "bitbucket.org",
         _ => repo.host.as_str(),
     };
+    Ok((program, noun, host, project))
+}
+
+/// The line the policy gate judges for a note. Waylode posts it over HTTPS
+/// itself; the line names the same write the way a forge CLI would, with the
+/// host and project the request goes to.
+pub(crate) fn forge_post_note_argv(
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<String>, CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from(
+            "The pull or merge request number must be greater than zero",
+        ));
+    }
+    let (program, noun, host, project) = forge_gate_target(repo)?;
+    let verb = match repo.kind {
+        ForgeKind::GitLab => "note",
+        ForgeKind::Bitbucket => "comment",
+        ForgeKind::GitHub => unreachable!(),
+    };
     Ok(vec![
         program.to_string(),
         noun.to_string(),
         verb.to_string(),
+        pr_number.to_string(),
+        "--repo".to_string(),
+        format!("{host}/{project}"),
+    ])
+}
+
+/// Policy-gate argv for creating a pull/merge request on a non-GitHub forge.
+pub(crate) fn forge_create_pr_argv(
+    repo: &ForgeRepoRef,
+    source_branch: &str,
+    target_branch: &str,
+) -> Result<Vec<String>, CommandError> {
+    let (program, noun, host, project) = forge_gate_target(repo)?;
+    Ok(vec![
+        program.to_string(),
+        noun.to_string(),
+        "create".to_string(),
+        "--source-branch".to_string(),
+        source_branch.to_string(),
+        "--target-branch".to_string(),
+        target_branch.to_string(),
+        "--repo".to_string(),
+        format!("{host}/{project}"),
+    ])
+}
+
+/// Policy-gate argv for approving a pull/merge request on a non-GitHub forge.
+pub(crate) fn forge_approve_pr_argv(
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<String>, CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from(
+            "The pull or merge request number must be greater than zero",
+        ));
+    }
+    let (program, noun, host, project) = forge_gate_target(repo)?;
+    Ok(vec![
+        program.to_string(),
+        noun.to_string(),
+        "approve".to_string(),
+        pr_number.to_string(),
+        "--repo".to_string(),
+        format!("{host}/{project}"),
+    ])
+}
+
+/// Policy-gate argv for merging a pull/merge request on a non-GitHub forge.
+pub(crate) fn forge_merge_pr_argv(
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<String>, CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from(
+            "The pull or merge request number must be greater than zero",
+        ));
+    }
+    let (program, noun, host, project) = forge_gate_target(repo)?;
+    Ok(vec![
+        program.to_string(),
+        noun.to_string(),
+        "merge".to_string(),
         pr_number.to_string(),
         "--repo".to_string(),
         format!("{host}/{project}"),
@@ -870,10 +1119,11 @@ fn env_token(env_vars: &[&str]) -> Option<Zeroizing<String>> {
     None
 }
 
-/// Bounded HTTP request helper reusing `reqwest` with no redirects, no proxy, strict timeouts,
-/// and a hard response-body cap. TLS is the relay's rustls config (ring provider, OS roots,
-/// verification never disabled), so the forge client and the relay share one TLS stack.
-pub(crate) struct ForgeHttpResponse {
+/// Bounded HTTP response returned by the forge transport seam.
+/// Exposed hidden from public docs so integration tests can replay recorded
+/// REST v4 payloads with zero network access.
+#[doc(hidden)]
+pub struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
     /// Pagination header `X-Next-Page` (GitLab REST v4), empty strings normalized to `None`.
@@ -1056,6 +1306,9 @@ mod tests {
     impl ForgeProvider for OnePage {
         fn kind(&self) -> ForgeKind {
             ForgeKind::GitLab
+        }
+        fn capabilities(&self) -> ForgeCapabilities {
+            ForgeCapabilities::gitlab()
         }
         fn list_pull_requests(
             &self,

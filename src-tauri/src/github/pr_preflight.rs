@@ -169,11 +169,20 @@ impl PreflightStagingRef {
         }
     }
 
-    fn fetch_pr_head(&mut self, remote_name: &str, number: u64) -> Result<String, String> {
+    fn fetch_pr_head(
+        &mut self,
+        remote_name: &str,
+        number: u64,
+        forge_kind: super::forge::ForgeKind,
+    ) -> Result<String, String> {
         if remote_name.is_empty() || remote_name.starts_with('-') {
             return Err(format!("Unsafe remote name: {remote_name:?}"));
         }
-        let refspec = format!("+refs/pull/{number}/head:{}", self.ref_name);
+        let remote_ref = match forge_kind {
+            super::forge::ForgeKind::GitLab => format!("refs/merge-requests/{number}/head"),
+            _ => format!("refs/pull/{number}/head"),
+        };
+        let refspec = format!("+{remote_ref}:{}", self.ref_name);
         git_text_network(
             &self.repo,
             &["fetch", "--no-tags", "--", remote_name, &refspec],
@@ -370,7 +379,24 @@ pub(crate) fn quarantined_merge_check(
 }
 
 fn discover_remote_name(repo: &Path) -> Option<String> {
-    find_named_github_remote(repo).ok()?.map(|r| r.name)
+    if let Ok(Some(r)) = find_named_github_remote(repo) {
+        return Some(r.name);
+    }
+    let repo_str = repo.to_str()?;
+    super::forge::discover_named_forge_remote(repo_str)
+        .ok()?
+        .map(|named| named.remote_name)
+}
+
+fn active_forge_kind(repo_path: &str) -> super::forge::ForgeKind {
+    if discover_github_remote(repo_path).ok().flatten().is_some() {
+        return super::forge::ForgeKind::GitHub;
+    }
+    super::forge::discover_named_forge_remote(repo_path)
+        .ok()
+        .flatten()
+        .map(|named| named.repo.kind)
+        .unwrap_or(super::forge::ForgeKind::GitHub)
 }
 
 fn normalize_branch_ref(raw: &str) -> &str {
@@ -774,7 +800,7 @@ pub(crate) fn report_branch_protection(
         "DIRTY"
             if !blockers
                 .iter()
-                .any(|b| b.contains("GitHub reports merge conflicts")) =>
+                .any(|b| b.contains("reports merge conflicts on this")) =>
         {
             blockers.push("GitHub reports merge conflicts on this pull request".into());
         }
@@ -912,6 +938,7 @@ pub(crate) fn preflight_against(
 
     let mut staging_guard: Option<PreflightStagingRef> = None;
 
+    let forge_kind = active_forge_kind(repo_path);
     let (
         head_ref,
         base_ref,
@@ -926,58 +953,60 @@ pub(crate) fn preflight_against(
         if pr_number == 0 {
             return Err("Invalid pull request number".into());
         }
-        if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-            return Ok(PrPreflightReport {
-                verdict: "unknown".into(),
-                number: Some(pr_number),
-                head_ref: String::new(),
-                base_ref: base_ref_override.unwrap_or_default().to_string(),
-                head_oid: String::new(),
-                base_oid: String::new(),
-                working_tree_clean,
-                dirty_files_count,
-                ci_note: PrPreflightCiNote {
-                    status: "unknown".into(),
-                    verdict: None,
-                    checked_by: None,
-                    verified_at: None,
-                    reason: Some(reason.clone()),
-                },
-                mergeability: PrPreflightMergeability {
-                    state: "unknown".into(),
-                    conflict_paths: Vec::new(),
-                    conflict_paths_total: 0,
-                    reason: Some(reason.clone()),
-                },
-                collision_radar: PrPreflightCollisionRadar {
-                    state: "unknown".into(),
-                    odb_conflicts: 0,
-                    claim_conflicts: 0,
-                    semantic_conflicts: 0,
-                    conflict_paths: Vec::new(),
-                    truncated: false,
-                    reason: Some(reason.clone()),
-                },
-                devmap_blast: PrPreflightDevmapBlast {
-                    available: false,
-                    changed_files_count: 0,
-                    total_impacted: 0,
-                    affected_tests_count: 0,
-                    truncated: false,
-                    reason: Some(reason.clone()),
-                },
-                ci_status: "unknown".into(),
-                failing_checks: Vec::new(),
-                pending_checks: Vec::new(),
-                merge_state: String::new(),
-                review_decision: String::new(),
-                branch_protection: None,
-                auto_merge_allowed: false,
-                merge_gate_passes: false,
-                auto_merge_gate_passes: false,
-                warnings: vec![reason],
-                blockers: Vec::new(),
-            });
+        if forge_kind == super::forge::ForgeKind::GitHub {
+            if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+                return Ok(PrPreflightReport {
+                    verdict: "unknown".into(),
+                    number: Some(pr_number),
+                    head_ref: String::new(),
+                    base_ref: base_ref_override.unwrap_or_default().to_string(),
+                    head_oid: String::new(),
+                    base_oid: String::new(),
+                    working_tree_clean,
+                    dirty_files_count,
+                    ci_note: PrPreflightCiNote {
+                        status: "unknown".into(),
+                        verdict: None,
+                        checked_by: None,
+                        verified_at: None,
+                        reason: Some(reason.clone()),
+                    },
+                    mergeability: PrPreflightMergeability {
+                        state: "unknown".into(),
+                        conflict_paths: Vec::new(),
+                        conflict_paths_total: 0,
+                        reason: Some(reason.clone()),
+                    },
+                    collision_radar: PrPreflightCollisionRadar {
+                        state: "unknown".into(),
+                        odb_conflicts: 0,
+                        claim_conflicts: 0,
+                        semantic_conflicts: 0,
+                        conflict_paths: Vec::new(),
+                        truncated: false,
+                        reason: Some(reason.clone()),
+                    },
+                    devmap_blast: PrPreflightDevmapBlast {
+                        available: false,
+                        changed_files_count: 0,
+                        total_impacted: 0,
+                        affected_tests_count: 0,
+                        truncated: false,
+                        reason: Some(reason.clone()),
+                    },
+                    ci_status: "unknown".into(),
+                    failing_checks: Vec::new(),
+                    pending_checks: Vec::new(),
+                    merge_state: String::new(),
+                    review_decision: String::new(),
+                    branch_protection: None,
+                    auto_merge_allowed: false,
+                    merge_gate_passes: false,
+                    auto_merge_gate_passes: false,
+                    warnings: vec![reason],
+                    blockers: Vec::new(),
+                });
+            }
         }
         let detail = view_pull_request(repo_path, pr_number)?;
         if detail.is_draft {
@@ -987,34 +1016,40 @@ pub(crate) fn preflight_against(
             blockers.push(format!("Pull request state is {}", detail.state));
         }
         if detail.mergeable.eq_ignore_ascii_case("CONFLICTING") {
-            blockers.push("GitHub reports merge conflicts on this pull request".into());
+            blockers.push(format!(
+                "{} reports merge conflicts on this {}",
+                forge_kind.label(),
+                forge_kind.pr_noun().to_ascii_lowercase()
+            ));
         }
 
         let mut resolved_head_oid = detail.head_oid.clone();
         if !commit_exists_locally(&repo, &resolved_head_oid) {
             if let Some(ref rname) = remote_name {
                 let mut guard = PreflightStagingRef::new(repo.clone(), pr_number);
-                match guard.fetch_pr_head(rname, pr_number) {
+                match guard.fetch_pr_head(rname, pr_number, forge_kind) {
                     Ok(fetched_oid) => {
                         if is_full_oid(&resolved_head_oid) && fetched_oid != resolved_head_oid {
                             warnings.push(format!(
-                                    "Fetched refs/pull/{pr_number}/head ({}) differs from gh pr view head_oid ({})",
-                                    &fetched_oid[..8.min(fetched_oid.len())],
-                                    &resolved_head_oid[..8.min(resolved_head_oid.len())]
-                                ));
+                                "Fetched remote head ({}) differs from forge head_oid ({})",
+                                &fetched_oid[..8.min(fetched_oid.len())],
+                                &resolved_head_oid[..8.min(resolved_head_oid.len())]
+                            ));
                         }
                         resolved_head_oid = fetched_oid;
                         staging_guard = Some(guard);
                     }
                     Err(err) => {
                         warnings.push(format!(
-                            "Could not fetch refs/pull/{pr_number}/head locally: {err}"
+                            "Could not fetch {} head ref locally: {err}",
+                            forge_kind.pr_noun()
                         ));
                     }
                 }
             } else {
                 warnings.push(
-                    "No GitHub remote found locally to fetch PR head for merge-tree check".into(),
+                    "No forge remote found locally to fetch head commit for merge-tree check"
+                        .into(),
                 );
             }
         }

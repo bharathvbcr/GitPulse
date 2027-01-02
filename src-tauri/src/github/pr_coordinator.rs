@@ -357,11 +357,11 @@ pub fn evaluate_preflight_gate(
     }
 
     // 2. Mergeability check (conflict OR any non-clean state such as "unknown").
-    let has_gh_conflict = report
+    let forge_conflict = report
         .blockers
         .iter()
-        .any(|b| b.contains("GitHub reports merge conflicts"));
-    if report.mergeability.state == "conflict" || has_gh_conflict {
+        .find(|b| b.contains("reports merge conflicts on this"));
+    if report.mergeability.state == "conflict" || forge_conflict.is_some() {
         let msg = if report.mergeability.state == "conflict" {
             let preview = report
                 .mergeability
@@ -383,7 +383,7 @@ pub fn evaluate_preflight_gate(
                 )
             }
         } else {
-            "GitHub reports merge conflicts on this pull request".to_string()
+            forge_conflict.cloned().unwrap_or_default()
         };
         if policy.block_on_merge_conflict {
             blockers.push(msg);
@@ -543,7 +543,7 @@ pub fn evaluate_preflight_gate(
         let already_classified = b.contains("check run(s) failed")
             || b.contains("ci_local verification note")
             || b.contains("conflicting path")
-            || b.contains("GitHub reports merge conflicts")
+            || b.contains("reports merge conflicts on this")
             || b.contains("merge state: BLOCKED")
             || b.contains("merge state: BEHIND")
             || b.contains("review decision: REVIEW_REQUIRED")

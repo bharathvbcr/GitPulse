@@ -9,6 +9,64 @@ import { taskWrite, WorkbenchError, type Task, type TaskDraft, type TaskStatus }
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
 
+/** Mirrors Rust `ForgeCapabilities` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeCapabilities {
+  view_detail: boolean;
+  view_diff: boolean;
+  create: boolean;
+  approve: boolean;
+  merge: boolean;
+  inline_threads: boolean;
+  check_logs: boolean;
+  update_branch: boolean;
+}
+
+export const GITHUB_CAPABILITIES: ForgeCapabilities = {
+  view_detail: true,
+  view_diff: true,
+  create: true,
+  approve: true,
+  merge: true,
+  inline_threads: true,
+  check_logs: true,
+  update_branch: true,
+};
+
+export const GITLAB_CAPABILITIES: ForgeCapabilities = {
+  view_detail: true,
+  view_diff: true,
+  create: true,
+  approve: true,
+  merge: true,
+  inline_threads: false,
+  check_logs: false,
+  update_branch: false,
+};
+
+export const BITBUCKET_CAPABILITIES: ForgeCapabilities = {
+  view_detail: false,
+  view_diff: false,
+  create: false,
+  approve: false,
+  merge: false,
+  inline_threads: false,
+  check_logs: false,
+  update_branch: false,
+};
+
+/** Default capabilities for a forge kind when an older payload omits `capabilities`. */
+export function defaultForgeCapabilities(kind: ForgeKind): ForgeCapabilities {
+  switch (kind) {
+    case "git_lab":
+      return GITLAB_CAPABILITIES;
+    case "bitbucket":
+      return BITBUCKET_CAPABILITIES;
+    case "git_hub":
+    default:
+      return GITHUB_CAPABILITIES;
+  }
+}
+
 export interface ForgeRepoRef {
   kind: ForgeKind;
   host: string;

@@ -180,7 +180,7 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
 
   it("marks no file viewed from a commit range, which shows only part of its change", () => {
     const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
-    expect(source).toContain("onToggleViewed={rangeFiles ? undefined : ");
+    expect(source).toContain("onToggleViewed={rangeFiles || !isGitHub ? undefined : ");
   });
 
   it("drops a posted comment's draft itself, for the pull request it was sent to", () => {
@@ -449,7 +449,7 @@ describe("PullRequestDiffViewer shared DiffViewer parity", () => {
   it("takes no new comment while an older commit range is shown", () => {
     const detail = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
     // GitHub reads a comment's line against the head, which a range need not show.
-    expect(detail).toContain('onAddComment={patchHead === "other" || diffLoading || rangeFiles ? undefined : addPrComment}');
+    expect(detail).toContain('onAddComment={patchHead === "other" || diffLoading || rangeFiles || !effectiveCapabilities.inline_threads ? undefined : addPrComment}');
   });
 
   it("says a cut commit range is cut, not how large the pull request is", () => {

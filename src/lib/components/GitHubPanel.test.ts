@@ -186,8 +186,8 @@ describe("GitHubPanel's pull requests", () => {
     expect(source.indexOf("takePullRequestFocus(repo)")).toBeGreaterThan(source.indexOf("void loadFor(repo, false);"));
   });
 
-  it("offers one New pull request, and names the browser one for what it does", () => {
-    expect(source.match(/New pull request\s*</g)).toHaveLength(1);
+  it("offers one New pull/merge request button, and names the browser one for what it does", () => {
+    expect(source.match(/New \{prNounLower\}\s*</g)).toHaveLength(1);
     expect(source).toContain("Compare on GitHub");
   });
 

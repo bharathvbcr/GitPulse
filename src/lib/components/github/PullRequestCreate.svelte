@@ -3,6 +3,12 @@
 
 <script lang="ts">
   import { compareRef } from "../../github/manviRefusal";
+  import {
+    defaultForgeCapabilities,
+    forgePrNoun,
+    type ForgeCapabilities,
+    type ForgeKind,
+  } from "../../forge/client";
   import type { GitHubRemoteOption } from "../../github/types";
   import Checkbox from "../Checkbox.svelte";
   import ManviReviewSection from "./ManviReviewSection.svelte";
@@ -46,6 +52,8 @@
   let {
     repoPath,
     repository,
+    forgeKind = "git_hub",
+    capabilities = undefined,
     headBranch,
     unpublished = false,
     remotes,
@@ -56,6 +64,8 @@
     repoPath: string;
     /** The repository on screen, as `repositoryRef` names it. */
     repository: string;
+    forgeKind?: ForgeKind;
+    capabilities?: ForgeCapabilities;
     /** Null when HEAD is detached: user can still pick a local branch to open from. */
     headBranch: string | null;
     /** The head branch tracks no existing remote branch, so pushing it first is offered. */
@@ -66,6 +76,11 @@
     onCreated: (message: string) => void;
     onCancel: () => void;
   } = $props();
+
+  const effectiveCapabilities = $derived(capabilities ?? defaultForgeCapabilities(forgeKind));
+  const isGitHub = $derived(forgeKind === "git_hub");
+  const prNoun = $derived(forgePrNoun(forgeKind));
+  const prNounLower = $derived(prNoun.toLowerCase());
 
   function parseCsvList(raw: string): string[] {
     return raw
@@ -595,9 +610,9 @@
       overrideReason = "";
       userEditedBody = false;
       draftNotice = null;
-      onCreated(`${result.output || "Pull request opened."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
+      onCreated(`${result.output || `${prNoun} opened.`}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
     } catch (err) {
-      const copy = describeFailure({ verb: "open", object: "the pull request" }, err);
+      const copy = describeFailure({ verb: "open", object: `the ${prNounLower}` }, err);
       error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
     } finally {
       busy = false;
@@ -611,7 +626,7 @@
   onsubmit={(event) => { event.preventDefault(); void submit(); }}
 >
   {#if !headBranch && localBranchNames.length === 0}
-    <div class="text-warn">HEAD is detached. Check out a branch to open a pull request from it.</div>
+    <div class="text-warn">HEAD is detached. Check out a branch to open a {prNounLower} from it.</div>
   {:else}
     <div class="flex flex-wrap items-center gap-2 text-meta text-textMuted font-mono">
       <input
@@ -680,19 +695,20 @@
     {#if selectedBranchUnpublished}
       <div class="gp-notice flex flex-col gap-1" data-tone="info" role="status" data-testid="pr-create-unpublished">
         <span><span class="font-mono">{effectiveHead}</span> does not track an existing remote branch.</span>
-        <Checkbox label="Push it before opening the pull request" checked={pushFirst} disabled={busy} onchange={(next) => (pushFirst = next)} />
+        <Checkbox label={`Push it before opening the ${prNounLower}`} checked={pushFirst} disabled={busy} onchange={(next) => (pushFirst = next)} />
       </div>
     {/if}
-    <input class="gp-field w-full" placeholder="Title" aria-label="Pull request title" bind:value={title} disabled={busy} />
+    <input class="gp-field w-full" placeholder="Title" aria-label="{prNoun} title" bind:value={title} disabled={busy} />
     <textarea
       class="gp-field-multi w-full min-h-20 font-sans"
       placeholder="Description"
-      aria-label="Pull request description"
+      aria-label="{prNoun} description"
       bind:value={body}
       oninput={() => (userEditedBody = true)}
       disabled={busy}
     ></textarea>
-    <div class="grid grid-cols-1 @xl:grid-cols-3 gap-2" data-testid="pr-create-metadata">
+    <div class="grid grid-cols-1 {isGitHub ? '@xl:grid-cols-3' : ''} gap-2" data-testid="pr-create-metadata">
+      {#if isGitHub}
       <input
         class="gp-field w-full text-meta!"
         data-size="sm"
@@ -701,6 +717,7 @@
         bind:value={reviewersInput}
         disabled={busy}
       />
+      {/if}
       <input
         class="gp-field w-full text-meta!"
         data-size="sm"
@@ -709,6 +726,7 @@
         bind:value={labelsInput}
         disabled={busy}
       />
+      {#if isGitHub}
       <input
         class="gp-field w-full text-meta!"
         data-size="sm"
@@ -717,6 +735,7 @@
         bind:value={assigneesInput}
         disabled={busy}
       />
+      {/if}
     </div>
     <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-create-preflight">
       <div class="flex items-center justify-between gap-2">
@@ -837,7 +856,7 @@
       {/if}
       <span class="flex-1"></span>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleCancel()} disabled={busy}>Cancel</button>
-      <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={!ready || busy}>{publishing ? "Push and open pull request…" : "Open pull request…"}</button>
+      <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={!ready || busy || !effectiveCapabilities.create}>{publishing ? `Push and open ${prNounLower}…` : `Open ${prNounLower}…`}</button>
     </div>
   {/if}
   {#if error}<div class="gp-notice" data-tone="danger" role="alert">{error}</div>{/if}
