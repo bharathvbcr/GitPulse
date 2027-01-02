@@ -14,7 +14,10 @@
  * pick selects the commit and brings History → Diff forward, that a
  * comparison and uncommitted work go through the same entry points the Diff
  * view uses, and that the graph is not mounted behind a hidden tab.
- * Fixtures are the Diff history harness's. Nothing here executes git.
+ * The column draws lanes and times only, so the checks also settle that the
+ * subject and refs are spoken and on the card, and that the time stays whole
+ * beside a twelve-lane and a thirty-lane graph. Fixtures are the Diff history
+ * harness's. Nothing here executes git.
  */
 import "../src/app.css";
 import { createChecks } from "./checks.ts";
@@ -40,6 +43,16 @@ function graphRows(count){
   });
  }
  return rows;
+}
+/** Branch tips above the commit they all left from, so `lanes` lanes run side by side: one graph that fits the column, one that cannot. */
+const WIDE={"/workspace/beta":12,"/workspace/gamma":30};
+function wideGraphRows(count,lanes){
+ const straight=(row,to)=>[{from_lane:row,to_lane:0,to_row_offset:to,is_merge:false,color_index:row%8,is_dangling:false}];
+ return graphRows(count).map((r,i)=>{
+  if(i>=lanes)return r;
+  const active=Array.from({length:i+1},(_,lane)=>lane);
+  return {...r,parent_ids:[hex(lanes)],lane:i,color_index:i%8,active_lanes:active,active_lane_colors:active.map(lane=>lane%8),connections:straight(i,lanes-i),is_merge:false,is_mainline:i===0};
+ });
 }
 const status=(path,is_staged=false,status_code="M")=>({path,is_staged,status_code,is_conflicted:false,additions:1,deletions:1});
 let files=[status("worktree-only.ts")];
@@ -71,7 +84,7 @@ const fixtures={
   calls.push({cmd:"cmd_get_commit_graph",args:a});
   if(graphFail)throw new Error("walk exploded");
   const count=a.maxCommits>5000?TOTAL:FIRST_PAGE;
-  return {rows:graphRows(count),head_id:hex(0),refs:[{name:"main",kind:"local",commit_id:hex(0),is_head:true},{name:"feature",kind:"local",commit_id:hex(1),is_head:false}],has_more:count<TOTAL,mainline_id:hex(0),mainline_name:"main"};
+  return {rows:WIDE[a.repoPath]?wideGraphRows(count,WIDE[a.repoPath]):graphRows(count),head_id:hex(0),refs:[{name:"main",kind:"local",commit_id:hex(0),is_head:true},{name:"feature",kind:"local",commit_id:hex(1),is_head:false}],has_more:count<TOTAL,mainline_id:hex(0),mainline_name:"main"};
  },
  cmd_get_file_diff:a=>{calls.push({cmd:"cmd_get_file_diff",args:a});return {text:a.filePath===emptyDiffPath?"":patch(a.filePath,"worktree change"),truncated:false};},
  cmd_get_commit_diff:a=>{calls.push({cmd:"cmd_get_commit_diff",args:a});return {text:patch("one.ts",`commit ${a.commitId.slice(0,4)}`),truncated:false};},
@@ -111,6 +124,7 @@ const {repoStore}=await import("../src/lib/stores/repoStore.ts");
 const {graphStore}=await import("../src/lib/stores/graphStore.ts");
 const {sidebarNavStore,layoutStore}=await import("../src/lib/sidebar/layoutStore.ts");
 const {SIDEBAR_MIN_WIDTH,SIDEBAR_DEFAULT_WIDTH}=await import("../src/lib/sidebar/metrics.ts");
+const {interfaceStore}=await import("../src/lib/stores/interfaceStore.ts");
 const {terminalDockExpanded}=await import("../src/lib/terminal/dockExpansion.ts");
 const Sidebar=(await import("../src/lib/components/Sidebar.svelte")).default;
 const ScreenReaderAnnouncer=(await import("../src/lib/components/ScreenReaderAnnouncer.svelte")).default;
@@ -125,6 +139,8 @@ const panel=()=>preview.querySelector('[data-testid="sidebar-graph-container"]')
 const list=()=>panel()?.querySelector('[role="listbox"][aria-label^="Commit history"]');
 const row=(i)=>panel()?.querySelector(`[data-commit-id="${hex(i)}"]`);
 const card=()=>document.querySelector("[data-diff-history-card]");
+/** What a sighted reader sees of a row: its text without the sr-only words. */
+const drawn=(el)=>{const copy=el.cloneNode(true);copy.querySelectorAll(".sr-only").forEach(n=>n.remove());return copy.textContent.trim();};
 const callsOf=(cmd)=>calls.filter(c=>c.cmd===cmd);
 const state=()=>get(repoStore);
 const key=(el,k,extra={})=>el.dispatchEvent(new KeyboardEvent("keydown",{key:k,bubbles:true,cancelable:true,...extra}));
@@ -145,7 +161,8 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  graphTab().click();await until(()=>list(),"graph after the tab");
  check("the Graph tab shows its panel and says it is selected",()=>graphTab().getAttribute("aria-selected")==="true"&&!panel().classList.contains("hidden"));
  check("the graph draws the Graph view's own rows, newest first",()=>row(0)?.textContent.includes("commit number 0")&&row(1)?.textContent.includes("commit number 1"));
- check("a branch tip carries its branch's name",()=>row(1).textContent.includes("feature")&&row(0).textContent.includes("main"));
+ check("a branch tip speaks its branch's name",()=>row(1).textContent.includes("feature")&&row(0).textContent.includes("main"));
+ check("a row draws its time and nothing else",()=>[0,1,2,3,5].every(i=>/^\d+(m|h|d|mo) ago$/.test(drawn(row(i))))&&!panel().querySelector("[data-commit-id] .gp-chip"));
  check("its row ids are its own, not the Diff view's",()=>row(0).id===`sidebar-graph-${hex(0)}`&&!document.getElementById(`diff-history-${hex(0)}`));
  const canvas=panel().querySelector("canvas");
  check("the lanes are painted beside the rows",()=>canvas&&canvas.getBoundingClientRect().width>=20&&canvas.width>0&&canvas.height>0);
@@ -155,6 +172,8 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  // --- hover card ----------------------------------------------------------------
  pointerEnter(row(2));await until(()=>card(),"card");
  check("hovering a row shows the commit card beside the sidebar",()=>card().textContent.includes("commit number 2")&&card().getBoundingClientRect().left>=aside().getBoundingClientRect().right-4);
+ pointerEnter(row(1));await until(()=>card()?.textContent.includes("commit number 1"),"tip card");
+ check("and the card names the branch the row no longer draws",()=>[...card().querySelectorAll(".gp-chip")].some(c=>c.textContent.trim()==="feature"));
  panel().querySelector('[role="listbox"]').dispatchEvent(new PointerEvent("pointerleave",{bubbles:false,pointerType:"mouse"}));await tick();
 
  // --- open --------------------------------------------------------------------
@@ -181,7 +200,7 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  await until(()=>state().selectionKind==="compare","comparison selected");
  check("the second pick compares older..newer through the store's entry",()=>callsOf("cmd_get_compare_diff").at(-1)?.args.from===hex(4)&&callsOf("cmd_get_compare_diff").at(-1)?.args.to===hex(1)&&state().selectedCompareBase===hex(4));
  await tick();
- check("the base is marked on its row",()=>row(4).textContent.includes("base"));
+ check("the base is marked on its row, in the time's place",()=>drawn(row(4))==="base");
  list().focus();key(list(),"Escape");
  await until(()=>state().selectionKind!=="compare","comparison left");
  check("Escape leaves the comparison for its newer commit",()=>state().selectedCommitId===hex(1)&&state().activeTab==="history");
@@ -221,6 +240,33 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  await repoStore.openRepo(beta);graphStore.showRepo(beta);await graphStore.loadGraph(beta,"",null);
  await until(()=>get(repoStore).currentPath===beta&&list()&&row(0),"second repository drawn");
  check("another repository starts at its own top, with no pick carried over",()=>scrolledBefore&&list().scrollTop===0&&!panel().querySelector("[data-compare-armed]"));
+
+ // --- many branches ---------------------------------------------------------------------
+ const clipped=()=>panel().querySelector("[data-graph-clipped]");
+ const lanesWidth=()=>panel().querySelector("canvas").getBoundingClientRect().width;
+ /** How far the time runs past its padding, under the lanes, or out of its own box. */
+ const measure=(i)=>{const r=row(i).getBoundingClientRect(),time=row(i).querySelector("[data-row-time]"),button=row(i).querySelector("[data-compare-button]").getBoundingClientRect(),t=time.getBoundingClientRect();return {past:Math.round(button.right-(r.right-4)),under:Math.round(r.left+lanesWidth()-t.left),cut:time.scrollWidth-time.clientWidth};};
+ const whole=(m)=>m.past<=1&&m.under<=0&&m.cut<=1;
+ const badgeWhole=(i)=>{const badge=[...row(i).querySelectorAll("span")].find(s=>s.textContent==="base");if(!badge)return false;const b=badge.getBoundingClientRect(),r=row(i).getBoundingClientRect();return b.left>=r.left+lanesWidth()-1&&b.right<=r.right+1;};
+ layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await wait(120);
+ check("twelve lanes are drawn whole at the narrowest sidebar, with no cut-off notice",()=>!clipped()&&lanesWidth()>=12*10);
+ check("and every time still fits beside them",()=>[0,5,11,12].every(i=>whole(measure(i))));
+ // More lanes than the column has: the gutter stops at the time, which stays whole.
+ const gamma="/workspace/gamma";
+ await repoStore.openRepo(gamma);graphStore.showRepo(gamma);await graphStore.loadGraph(gamma,"",null);
+ await until(()=>get(repoStore).currentPath===gamma&&list()&&row(0)&&clipped(),"thirty-lane repository drawn");
+ for(const style of ["relative","absolute"]){
+  interfaceStore.setTimestampStyle(style);await wait(120);
+  const worst=[0,5,12,20].map(measure);
+  check(`thirty lanes say they are cut off, beside ${style} times`,()=>!!clipped());
+  check(`and the ${style} time keeps its place (${JSON.stringify(worst[0])})`,()=>worst.every(whole));
+  check(`and the ${style} times share one right-aligned column`,()=>{const cells=[0,5,12,20].map(i=>row(i).querySelector("[data-row-time]")),widths=cells.map(c=>c.getBoundingClientRect().width),rem=parseFloat(getComputedStyle(document.documentElement).fontSize);return cells.every(c=>getComputedStyle(c).textAlign==="right")&&widths.every(w=>Math.abs(w-(style==="absolute"?4.6:3.5)*rem)<=1);});
+  check(`and the list does not scroll sideways with ${style} times`,()=>list().scrollWidth<=list().clientWidth+1);
+  row(5).dispatchEvent(new MouseEvent("click",{bubbles:true,shiftKey:true}));await tick();
+  check(`and an armed base's badge is whole beside ${style} times`,()=>badgeWhole(5));
+  row(5).dispatchEvent(new MouseEvent("click",{bubbles:true,shiftKey:true}));await tick();
+ }
+ interfaceStore.setTimestampStyle("relative");await tick();
 
  // --- the narrowest sidebar ------------------------------------------------------------
  layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await wait(120);

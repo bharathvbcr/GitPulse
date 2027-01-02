@@ -7,7 +7,9 @@
    * in the sidebar column, so the branches stay in sight while the terminal
    * dock or another view fills the workspace. What a pick does is
    * `sidebar/graphPicks.ts`; a pick also shrinks an expanded terminal dock
-   * so the diff it opened is on screen.
+   * so the diff it opened is on screen. The column is too narrow for subjects
+   * and ref chips, so its rows are the lanes and the time; the hover card
+   * carries the rest.
    */
   import { get } from "svelte/store";
   import CommitGraphRail from "./CommitGraphRail.svelte";
@@ -43,6 +45,7 @@
     consumer="sidebar-graph"
     idPrefix="sidebar-graph"
     {width}
+    lanesOnly
     {selectedCommitId}
     {compareBase}
     onOpenCommit={picks.openCommit}

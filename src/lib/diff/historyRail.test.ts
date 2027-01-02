@@ -8,6 +8,8 @@ import {
   MAX_GUTTER_SHARE,
   MIN_GUTTER_WIDTH,
   RAIL_GRAPH_CONFIG,
+  RAIL_TIME_RESERVE,
+  bareRowWords,
   commitLabel,
   compareLabel,
   gutterLayout,
@@ -194,5 +196,28 @@ describe("commitLabel", () => {
   it("uses the summary, and names an empty message rather than rendering a blank row", () => {
     expect(commitLabel("Add parser")).toBe("Add parser");
     for (const summary of ["", "   ", "\n"]) expect(commitLabel(summary)).toBe("(no commit message)");
+  });
+});
+
+describe("a rail that draws lanes and time only", () => {
+  it("gives the lanes everything but the reserve", () => {
+    const reserve = RAIL_TIME_RESERVE.relative;
+    // Twelve lanes: cut at the text share, whole once only the time is beside them.
+    expect(gutterLayout(131, 250).clipped).toBe(true);
+    expect(gutterLayout(131, 250, reserve)).toEqual({ width: 131, clipped: false });
+    expect(gutterLayout(400, 250, reserve)).toEqual({ width: 250 - reserve, clipped: true });
+  });
+
+  it("reserves more for a calendar date than for a relative time", () => {
+    expect(RAIL_TIME_RESERVE.absolute).toBeGreaterThan(RAIL_TIME_RESERVE.relative);
+  });
+
+  it("still draws one lane when the reserve is wider than the rail", () => {
+    expect(gutterLayout(140, 40, RAIL_TIME_RESERVE.absolute).width).toBe(MIN_GUTTER_WIDTH);
+  });
+
+  it("speaks the subject and every ref the row no longer draws", () => {
+    expect(bareRowWords("Fix the parser", ["main", "origin/main"])).toBe("Fix the parser, main, origin/main");
+    expect(bareRowWords("  ", [])).toBe("(no commit message)");
   });
 });
