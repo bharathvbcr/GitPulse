@@ -174,6 +174,10 @@
    * another repository that drops the commit takes the menu with it.
    */
   const openMenu = $derived(menu !== null && ids.includes(menu.commit.id) ? menu : null);
+  // Gone for good: a commit that returns must not bring its old menu back.
+  $effect(() => {
+    if (menu !== null && openMenu === null) menu = null;
+  });
   /**
    * The armed pick, while its commit is still in the graph. A reload or a
    * filter that drops it leaves nothing to compare against, so it stops

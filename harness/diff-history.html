@@ -45,6 +45,8 @@ const status=(path,is_staged=false,status_code="M")=>({path,is_staged,status_cod
 const files=[status("worktree-only.ts")];
 const patch=(path,text)=>`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-previous value\n+${text}\n`;
 let graphFail=false;
+/** A commit the graph fixture leaves out, as a filter would. */
+let hiddenCommit=null;
 /** The working-tree file whose diff reads empty, for the empty-state checks. */
 let emptyDiffPath=null;
 const fixtures={
@@ -67,7 +69,7 @@ const fixtures={
   calls.push({cmd:"cmd_get_commit_graph",args:a});
   if(graphFail)throw new Error("walk exploded");
   const count=a.maxCommits>5000?TOTAL:FIRST_PAGE;
-  return {rows:graphRows(count),head_id:hex(0),refs:[{name:"main",kind:"local",commit_id:hex(0),is_head:true},{name:"feature",kind:"local",commit_id:hex(1),is_head:false}],has_more:count<TOTAL,mainline_id:hex(0),mainline_name:"main"};
+  return {rows:graphRows(count).filter(r=>r.id!==hiddenCommit),head_id:hex(0),refs:[{name:"main",kind:"local",commit_id:hex(0),is_head:true},{name:"feature",kind:"local",commit_id:hex(1),is_head:false}],has_more:count<TOTAL,mainline_id:hex(0),mainline_name:"main"};
  },
  cmd_get_file_diff:a=>{calls.push({cmd:"cmd_get_file_diff",args:a});return {text:a.filePath===emptyDiffPath?"":patch(a.filePath,"worktree change"),truncated:false};},
  cmd_get_commit_diff:a=>{calls.push({cmd:"cmd_get_commit_diff",args:a});return {text:patch("one.ts",`commit ${a.commitId.slice(0,4)}`),truncated:false};},
@@ -243,6 +245,13 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  await closeByEscape();
  check("closing the menu with Escape keeps an armed comparison",()=>!!preview.querySelector("[data-compare-armed]"));
  key(list(),"Escape");await tick();
+ // The commit leaves the graph under an open menu, then comes back.
+ rightClick(row(2));await until(()=>menu(),"menu before its commit goes");
+ hiddenCommit=hex(2);await graphStore.loadGraph(get(repoStore).currentPath,"",null);
+ await until(()=>!row(2)&&!menu(),"menu gone with its commit");
+ hiddenCommit=null;await graphStore.loadGraph(get(repoStore).currentPath,"",null);
+ await until(()=>row(2),"commit back");await wait(120);
+ check("a menu that went with its commit does not come back with it",()=>!menu());
 
  // --- older history -----------------------------------------------------------
  tab("History").click();await until(()=>list(),"history for paging");
