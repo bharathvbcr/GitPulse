@@ -95,6 +95,13 @@ not published upstream releases.
   `wkwebview/mod.rs` (only the `mac-proxy` feature and the debug inspector probe
   name it, so a default release build warns), and the removal of the `wasm.wasm` example binary and the lines of
   the example script that load it.
+- WRY's Darwin `WryNavigationDelegate` (`wkwebview/class/wry_navigation_delegate.rs`
+  and `wkwebview/navigation.rs`) implements `webView:didFailProvisionalNavigation:withError:`
+  and `webView:didFailNavigation:withError:` and exposes
+  `WebViewBuilderExtDarwin::with_on_navigation_error_handler`, suppressing
+  `NSURLErrorCancelled` (`-999`) and `WebKitErrorDomain` `102`
+  (`WKErrorFrameLoadInterruptedByPolicyChange`) so external browser load failures
+  surface natively without pre-flight TCP probing.
 - On macOS, TAO 0.38 declares `TaoApp` and `TaoWindow` with `define_class!`, and
   its `sendEvent:` overrides let Objective-C exceptions unwind to AppKit's
   handler: tao

@@ -345,6 +345,10 @@
     installUnicodeGraphemesAndMode2027,
     type GraphemeModeController,
   } from "../terminal/graphemeMode";
+  import {
+    installXtermKeyboardProtocols,
+    type XtermKeyboardProtocolsController,
+  } from "../terminal/kittyKeyboard";
   import "@xterm/xterm/css/xterm.css";
   import AlertCircle from "@lucide/svelte/icons/alert-circle";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
@@ -840,6 +844,9 @@
   let findInput = $state<HTMLInputElement | null>(null);
   let query = $state("");
   let caseSensitive = $state(false);
+  let wholeWord = $state(false);
+  let regex = $state(false);
+  let invalidPattern = $state(false);
   let resultIndex = $state(-1);
   let resultCount = $state(0);
   let fontSize = $state(get(interfaceStore).terminalFontSize);
@@ -989,6 +996,7 @@
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
   let graphemeMode: GraphemeModeController | null = null;
+  let xtermKeyProtocols: XtermKeyboardProtocolsController | null = null;
   let ligaturesAddon: ITerminalAddon | null = null;
   /** The xterm on screen, for what an addon needs an open terminal for. */
   let openXterm: XTerm | null = null;
@@ -1624,6 +1632,7 @@
       fontFamily: resolvedTermFontFamily(), fontSize, lineHeight: TERM_LINE_HEIGHT, scrollback: sessionScrollback(), theme: termTheme(),
       macOptionIsMeta: macOptionOptions(os, prefs.terminalOptionAsMeta).macOptionIsMeta,
       smooth: prefs.terminalSmoothWheel && !prefersReducedMotion(), mac: os === "macos",
+      ligatures: prefs.terminalLigatures,
       openLink: (event, uri) => { void activateLink(uri, event); },
       hoverLink: (link) => hoverLink(link?.uri ?? null, link?.range),
     });
@@ -1762,17 +1771,20 @@
     boundRepeats(created);
     // xterm's built-in width table is Unicode 6, which gives every emoji one
     // cell while the font draws two. Both newer tables are loaded before
-    // anything is written. The terminal starts on Unicode 11, as the Rust engine
-    // counts (crates/waylode-term/vt/src/width.rs): a screen handed over between
-    // the two must not change its columns. A program that measures whole grapheme
-    // clusters turns them on with DEC mode 2027 (`CSI ? 2027 h`).
+    // anything is written. The terminal starts on Unicode 15+ grapheme clusters
+    // (DEC mode 2027 enabled), matching the Rust engine (`waylode-term-vt`) so
+    // a screen handed over between the two keeps identical columns. Legacy
+    // programs that expect Unicode 11 single-scalar widths unset Mode 2027
+    // with `CSI ? 2027 l`.
     graphemeMode?.dispose();
     graphemeMode = installUnicodeGraphemesAndMode2027(
       created,
       Unicode11Addon,
       UnicodeGraphemesAddon,
-      false,
+      true,
     );
+    xtermKeyProtocols?.dispose();
+    xtermKeyProtocols = installXtermKeyboardProtocols(created);
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
@@ -2031,9 +2043,16 @@
     // Returning false is what stops the write; anything the panel declines
     // falls through to the shell untouched.
     created.attachCustomKeyEventHandler((event) => {
-      if (event.type !== "keydown") return true;
-      if (handleViewChord(event)) return false;
-      return !onChord(event);
+      if (event.type === "keydown") {
+        if (handleViewChord(event)) return false;
+        if (onChord(event)) return false;
+      }
+      if (!(created instanceof RustTerminal) && xtermKeyProtocols) {
+        const metaIsAlt = get(interfaceStore).terminalOptionAsMeta;
+        const mac = get(hostPlatform).os === "macos";
+        if (xtermKeyProtocols.handleKeyEvent(event, metaIsAlt, mac)) return false;
+      }
+      return true;
     });
     // Fired for the keys xterm writes to the PTY. In screen reader mode it
     // leaves the keydown uncancelled, so Shift+Tab would also move focus out of
@@ -3399,16 +3418,18 @@
   }
 
   function clearFind() {
+    invalidPattern = false;
     searchAddon?.clearDecorations();
-    if (term instanceof RustTerminal) void term.find("", { caseSensitive, backwards: false, incremental: false });
+    if (term instanceof RustTerminal) void term.find("", { caseSensitive, backwards: false, incremental: false, regex, wholeWord });
   }
 
   /** The Rust engine finds, highlights and scrolls to the match; the counts come back. */
   async function findInRust(t: RustTerminal, backwards: boolean, incremental: boolean) {
     suppressSelectToCopy = true;
     try {
-      const found = await t.find(query, { caseSensitive, backwards, incremental });
+      const found = await t.find(query, { caseSensitive, backwards, incremental, regex, wholeWord });
       if (!found || term !== t) return;
+      invalidPattern = found.invalid;
       resultCount = found.count;
       resultIndex = found.index;
       if (found.range) {
@@ -3426,17 +3447,30 @@
   function runFind(backwards = false, incremental = false) {
     if (term instanceof RustTerminal) { void findInRust(term, backwards, incremental); return; }
     if (!searchAddon) return;
-    const nextKey = JSON.stringify([query, caseSensitive]);
+    const nextKey = JSON.stringify([query, caseSensitive, wholeWord, regex]);
     // addon-search 0.16 assigns its options before comparing them, so a case
     // toggle alone leaves old highlights/counts cached. Invalidate at this seam.
     if (searchKey !== nextKey) searchAddon.clearDecorations();
     searchKey = nextKey;
     if (!query) {
+      invalidPattern = false;
       searchAddon.clearDecorations();
       resultCount = 0;
       resultIndex = -1;
       return;
     }
+    if (regex) {
+      try {
+        new RegExp(query, caseSensitive ? "" : "i");
+      } catch {
+        invalidPattern = true;
+        searchAddon.clearDecorations();
+        resultCount = 0;
+        resultIndex = -1;
+        return;
+      }
+    }
+    invalidPattern = false;
     // A find that moves the view does so on purpose, from the find bar or the re-run when the tab comes back, both
     // outside the container the reader's gestures are heard on: it is the app's scroll, not the viewport settling.
     // A find that moves nothing (no match, or a match already on screen) is neither, so the pin stays: it is stood
@@ -3444,7 +3478,7 @@
     const resumePin = revealPin.suspend();
     const viewportBefore = term?.buffer.active.viewportY;
     const options = {
-      caseSensitive, incremental,
+      caseSensitive, wholeWord, regex, incremental,
       decorations: buildSearchDecorations(tokenReader()),
     };
     let found = false;
@@ -3574,6 +3608,11 @@
 
   const ERASE_CAPTURE_EVENTS = ["keydown", "keyup", "keypress", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend"] as const;
 
+  function isEnhancedKeyboardActive(): boolean {
+    if (term instanceof RustTerminal) return term.enhancedKeyboardProtocol;
+    return xtermKeyProtocols?.isEnhancedActive() === true;
+  }
+
   function eraseInputFromDom(event: Event): TerminalInputEvent {
     const source = event as KeyboardEvent & InputEvent;
     return {
@@ -3592,6 +3631,7 @@
       code: typeof source.code === "string" ? source.code : undefined,
       screenReader: term?.options.screenReaderMode === true,
       timeStamp: Number.isFinite(event.timeStamp) ? event.timeStamp : undefined,
+      enhancedKeyboard: isEnhancedKeyboardActive(),
     };
   }
 
@@ -3814,9 +3854,10 @@
         // would send it as a single DEL. Shift+Enter sends ESC CR for
         // multi-line prompts in coding agent TUIs and normal-screen shells.
         const alternateScreen = term?.buffer.active.type === "alternate";
+        const enhancedKeyboard = isEnhancedKeyboardActive();
         const edit = event.type === "keydown"
           ? (macLineEditing(event, $hostPlatform.os, alternateScreen) ??
-             agentPromptKeymap(event, launcher, alternateScreen))
+             agentPromptKeymap(event, launcher, alternateScreen, enhancedKeyboard))
           : null;
         if (edit !== null) {
           target.value = "";
@@ -4037,6 +4078,8 @@
       commandBlocks.clear();
       graphemeMode?.dispose();
       graphemeMode = null;
+      xtermKeyProtocols?.dispose();
+      xtermKeyProtocols = null;
       openXterm = null;
       ligaturesAddon?.dispose();
       ligaturesAddon = null;
@@ -4068,12 +4111,16 @@
     untrack(() => void applyLigatures());
   });
   /**
-   * Puts the setting on the xterm on screen. The addon can only join a terminal
-   * that is open, and is read when it is first wanted: it brings a font parser,
-   * which nobody who leaves this off should load, or depend on to get a terminal.
+   * Applies the programming font ligatures setting to whichever engine is live:
+   * updates `RustTerminal` options directly, or lazily loads/disposes
+   * `@xterm/addon-ligatures` on fallback xterm.js panes.
    */
   async function applyLigatures(): Promise<void> {
     const wanted = () => get(interfaceStore).terminalLigatures;
+    if (term instanceof RustTerminal) {
+      term.options.ligatures = wanted();
+      return;
+    }
     if (!wanted()) {
       ligaturesAddon?.dispose();
       ligaturesAddon = null;
@@ -4437,6 +4484,8 @@
   $effect(() => {
     query;
     caseSensitive;
+    wholeWord;
+    regex;
     if (!findOpen || !active) return;
     const timer = setTimeout(() => runFind(false, true), 120);
     return () => clearTimeout(timer);
@@ -4768,10 +4817,12 @@
         <div class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
           <Search size={13} class="text-textMuted shrink-0" />
           <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
-          <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
+          <span role="status" class="text-micro whitespace-nowrap tabular-nums {invalidPattern ? 'text-danger' : 'text-textMuted'}">{query ? (invalidPattern ? "Invalid pattern" : terminalSearchSummary(resultIndex, resultCount)) : ""}</span>
           <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
-          <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
-          <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
+          <button type="button" class="gp-icon-btn text-meta!" class:text-accent={wholeWord} aria-label="Match whole word" aria-pressed={wholeWord} title="Match whole word" onclick={() => (wholeWord = !wholeWord)}>Ab</button>
+          <button type="button" class="gp-icon-btn font-mono text-meta!" class:text-accent={regex} aria-label="Regular expression" aria-pressed={regex} title="Regular expression" onclick={() => (regex = !regex)}>.*</button>
+          <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query || invalidPattern} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
+          <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query || invalidPattern} onclick={() => runFind()}><ChevronDown size={13} /></button>
           <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
         </div>
       {/if}

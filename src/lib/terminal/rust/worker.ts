@@ -169,7 +169,7 @@ class Pane {
       else if (kind === EVENT.bell) send({ t: "bell", id });
       else if (kind === EVENT.anchor) send({ t: "anchors", id, moved: new Int32Array(bytes.buffer) });
       else if (kind === EVENT.selection) send({ t: "selection", id, text: decoder.decode(bytes), range });
-      else if (kind === EVENT.found) send({ t: "found", id, request: this.finding, index: a, count: b, range });
+      else if (kind === EVENT.found) send({ t: "found", id, request: this.finding, index: a, count: b, range, invalid: bytes.length > 0 });
     }
     if (withState) this.reportState();
   }
@@ -194,11 +194,12 @@ class Pane {
       this.drawnAt = now;
       const { epoch, crowded, glyphs } = this.engine.requests(this.at, this.metrics);
       if (epoch !== this.epoch) { this.epoch = epoch; this.gl.setMetrics(this.metrics, this.baseline); }
-      for (const { slot, flags, bytes } of glyphs) {
-        if (flags & 8) { this.gl.uploadMask(slot, bytes); continue; }
-        const made = this.raster(decoder.decode(bytes), flags);
-        if (made.kind === "mask") this.gl.uploadMask(slot, made.bytes);
-        else { this.gl.uploadInk(slot, made.bytes); x.pane_glyph_is_colour(this.at, slot); }
+      for (const { slot, flags, x: gx, y: gy, w: gw, h: gh, span, bytes } of glyphs) {
+        const rect = { x: gx, y: gy, w: gw, h: gh };
+        if (flags & 8) { this.gl.uploadMask(slot, bytes, rect); continue; }
+        const made = this.raster(decoder.decode(bytes), flags, span);
+        if (made.kind === "mask") this.gl.uploadMask(slot, made.bytes, rect);
+        else { this.gl.uploadInk(slot, made.bytes, rect); x.pane_glyph_is_colour(this.at, slot); }
       }
       this.gl.draw(this.engine.frame(this.at));
       // One screen needs more glyphs than the atlas has room for: draw it again with a larger one.
@@ -387,13 +388,17 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
     case "shown": pane.setShown(message.shown); return;
     case "focus": x.pane_focus(at, Number(message.focused), now); break;
     case "key": {
-      pane.typedAt = now;
+      const eventType = message.eventType ?? 1;
+      if (eventType !== 3) pane.typedAt = now;
       const key = encoder.encode(message.key);
       const code = encoder.encode(message.code);
-      const both = new Uint8Array(key.length + code.length);
-      both.set(key);
-      both.set(code, key.length);
-      x.pane_key(at, engine.put(both), key.length, message.mods, now);
+      const text = message.text ? encoder.encode(message.text) : new Uint8Array(0);
+      const packed = new Uint8Array(key.length + code.length + text.length);
+      packed.set(key);
+      packed.set(code, key.length);
+      if (text.length > 0) packed.set(text, key.length + code.length);
+      const packedMods = (message.mods & 0x0f) | ((eventType & 0x03) << 4);
+      x.pane_key(at, engine.put(packed), key.length, code.length, packedMods, message.shiftedKey ?? 0, message.baseLayoutKey ?? 0, now);
       pane.report(false);
       took(message.seq);
       break;
@@ -411,7 +416,16 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
     case "select": x.pane_select(at, SELECT[message.what], message.from, message.to); break;
     case "find":
       pane.finding = message.request;
-      x.pane_find(at, engine.put(encoder.encode(message.query)), Number(message.caseSensitive) | Number(message.backwards) << 1 | Number(message.incremental) << 2, now);
+      x.pane_find(
+        at,
+        engine.put(encoder.encode(message.query)),
+        Number(message.caseSensitive)
+          | (Number(message.backwards) << 1)
+          | (Number(message.incremental) << 2)
+          | (Number(message.regex) << 3)
+          | (Number(message.wholeWord) << 4),
+        now,
+      );
       break;
     case "underline": x.pane_underline(at, message.line, message.from, message.endLine, message.to); break;
     case "rows": pane.report(true); send({ t: "rows", id, request: message.request, ...engine.rows(at, message.from, message.to, message.normal, message.links) }); return;

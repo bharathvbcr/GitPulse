@@ -11,9 +11,10 @@
 
 use crate::cell::{Cell, Small};
 use crate::charset::Charset;
+use crate::grapheme::{JoinAction, classify_join, may_join_without_zwj};
 use crate::parser::decode;
 use crate::screen::Screen;
-use crate::width::width;
+use crate::width::{width, width_for};
 
 const SOFT_HYPHEN: u32 = 0xad;
 /// Most repetitions one REP prints, unless the screen has more cells: a few bytes must not keep the
@@ -112,7 +113,12 @@ impl Screen {
             return 0;
         }
         self.cut_wide_before();
-        let (cols, pen, link) = (self.cols, self.pen, self.link);
+        let (cols, pen, link, mode_2027) = (
+            self.cols,
+            self.pen,
+            self.link,
+            self.flags.grapheme_clustering,
+        );
         let (mut x, mut join, mut at) = (self.buf.x, self.join, 0);
         loop {
             let line = &mut self.buf.rows[self.buf.y];
@@ -121,6 +127,8 @@ impl Screen {
             let (first, start) = (x, at);
             // The text is what history will hold, but for characters dropped or alone.
             let mut same = true;
+            // Some((cell, marks)) when a 1-cell base at the right margin widens and must wrap.
+            let mut wrap_widened: Option<(Cell, String)> = None;
             let full = loop {
                 let Some(&byte) = text.get(at) else {
                     break false;
@@ -133,7 +141,64 @@ impl Screen {
                     },
                     _ => break false,
                 };
-                let cells = width(code);
+                if mode_2027 && code >= 0x80 && join != 0 && x > 0 {
+                    if let Some(base_col) = x.checked_sub(usize::from(join))
+                        && (may_join_without_zwj(code) || line.has_marks(base_col))
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        let prev_cell = line.cell(base_col);
+                        if prev_cell.has_content() {
+                            match classify_join(prev_cell.ch(), line.marks(prev_cell), ch) {
+                                JoinAction::AttachKeepWidth => {
+                                    at += bytes;
+                                    if width(code) == 0 {
+                                        same &= line.mark_noted(x, ch);
+                                    } else {
+                                        same = false;
+                                        line.add_mark(base_col, ch);
+                                    }
+                                    continue;
+                                }
+                                JoinAction::AttachAndWidenTo2 => {
+                                    at += bytes;
+                                    same = false;
+                                    if prev_cell.width() == 2 {
+                                        line.add_mark(base_col, ch);
+                                        continue;
+                                    }
+                                    if x < cols {
+                                        line.add_mark(base_col, ch);
+                                        line.widen(base_col);
+                                        let spacer_pen =
+                                            line.pen_number(prev_cell.style, prev_cell.link);
+                                        line.put(x, Small::new(0, 0, spacer_pen));
+                                        x += 1;
+                                        join = 2;
+                                        continue;
+                                    }
+                                    // Right-margin widening under autowrap: move the widened cluster to the next row.
+                                    let mut marks = line.marks(prev_cell).to_owned();
+                                    marks.push(ch);
+                                    let blank_pen =
+                                        line.pen_number(prev_cell.style, prev_cell.link);
+                                    line.put(base_col, Small::new(0, 1, blank_pen));
+                                    wrap_widened = Some((
+                                        Cell::new(
+                                            prev_cell.code(),
+                                            2,
+                                            prev_cell.style,
+                                            prev_cell.link,
+                                        ),
+                                        marks,
+                                    ));
+                                    break true;
+                                }
+                                JoinAction::Break => {}
+                            }
+                        }
+                    }
+                }
+                let cells = width_for(code, mode_2027);
                 if x + usize::from(cells) > cols && code != SOFT_HYPHEN {
                     break true;
                 }
@@ -142,10 +207,16 @@ impl Screen {
                     // Nothing to see, and it leaves no trace.
                     same = false;
                 } else if cells == 1 {
+                    if mode_2027 && code >= 0x10000 && width(code) != 1 {
+                        same = false;
+                    }
                     line.put(x, Small::new(code, 1, number));
                     x += 1;
                     join = 1;
                 } else if cells == 2 {
+                    if mode_2027 && code >= 0x10000 && width(code) != 2 {
+                        same = false;
+                    }
                     line.put(x, Small::new(code, 2, number));
                     line.put(x + 1, Small::new(0, 0, number));
                     x += 2;
@@ -171,9 +242,22 @@ impl Screen {
             if !full {
                 break;
             }
-            line.fill(x, cols, Cell::null(pen, link));
-            self.wrap();
-            x = 0;
+            if let Some((widened, marks)) = wrap_widened {
+                self.wrap();
+                let next_line = &mut self.buf.rows[self.buf.y];
+                next_line.set(0, widened);
+                for ch in marks.chars() {
+                    next_line.add_mark(0, ch);
+                }
+                next_line.set(1, Cell::spacer(widened.style, widened.link));
+                x = 2;
+                join = 2;
+            } else {
+                line.fill(x, cols, Cell::null(pen, link));
+                self.wrap();
+                x = 0;
+                join = 0;
+            }
         }
         (self.buf.x, self.join) = (x, join);
         self.cut_wide_after();
@@ -194,7 +278,73 @@ impl Screen {
             Some(ch) if ch.is_ascii() => self.charset().map(ch) as u32,
             _ => code,
         };
-        let cells = width(code);
+        let mode_2027 = self.flags.grapheme_clustering;
+        if mode_2027 && code >= 0x80 && self.join != 0 && self.buf.x > 0 {
+            if let (Some(base_col), Some(ch)) = (
+                self.buf.x.checked_sub(usize::from(self.join)),
+                char::from_u32(code),
+            ) {
+                let prev_cell = self.buf.rows[self.buf.y].cell(base_col);
+                if prev_cell.has_content() {
+                    let action = classify_join(
+                        prev_cell.ch(),
+                        self.buf.rows[self.buf.y].marks(prev_cell),
+                        ch,
+                    );
+                    match action {
+                        JoinAction::AttachKeepWidth => {
+                            self.line().add_mark(base_col, ch);
+                            return;
+                        }
+                        JoinAction::AttachAndWidenTo2 => {
+                            if prev_cell.width() == 2 {
+                                self.line().add_mark(base_col, ch);
+                                return;
+                            }
+                            let (x, cols) = (self.buf.x, self.cols);
+                            if x < cols {
+                                if self.flags.insert {
+                                    let blank = Cell::null(self.pen, self.link);
+                                    let line = &mut self.buf.rows[self.buf.y];
+                                    line.insert(cols, x, 1, blank);
+                                }
+                                let line = self.line();
+                                line.add_mark(base_col, ch);
+                                line.widen(base_col);
+                                line.set(x, Cell::spacer(prev_cell.style, prev_cell.link));
+                                self.buf.x += 1;
+                                self.join = 2;
+                                return;
+                            }
+                            if self.flags.autowrap {
+                                let mut marks =
+                                    self.buf.rows[self.buf.y].marks(prev_cell).to_owned();
+                                marks.push(ch);
+                                self.line()
+                                    .set(base_col, Cell::null(prev_cell.style, prev_cell.link));
+                                self.wrap();
+                                let widened =
+                                    Cell::new(prev_cell.code(), 2, prev_cell.style, prev_cell.link);
+                                let line = self.line();
+                                line.set(0, widened);
+                                for mark in marks.chars() {
+                                    line.add_mark(0, mark);
+                                }
+                                line.set(1, Cell::spacer(prev_cell.style, prev_cell.link));
+                                self.buf.x = 2;
+                                self.join = 2;
+                            } else {
+                                // No-autowrap at right margin: keep mark attached without overflowing row bounds.
+                                self.line().add_mark(base_col, ch);
+                            }
+                            return;
+                        }
+                        JoinAction::Break => {}
+                    }
+                }
+            }
+        }
+        let cells = width_for(code, mode_2027);
         if cells == 0 && self.join != 0 && self.buf.x > 0 {
             let x = self.buf.x;
             let line = self.line();

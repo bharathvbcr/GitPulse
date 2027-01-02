@@ -62,7 +62,7 @@ describe("a frame", () => {
       expect([from, count]).toEqual([0, 8]);
     }
     const [, glyphs, lines] = cells(gl);
-    expect(glyphs.uniforms).toMatchObject({ slotPx: [30, 40], pad: [5, 2], perRow: [3], mask: [0], ink: [0] });
+    expect(glyphs.uniforms).toMatchObject({ slotH: [40], pad: [5, 2], mask: [0], ink: [0], slotRects: [2] });
     expect(lines.uniforms).toMatchObject({ line: [2], baseline: [28] });
   });
 
@@ -123,13 +123,13 @@ describe("the atlas", () => {
     const { gl, renderer } = setup();
     renderer.uploadMask(4, Uint8Array.of(1));
     renderer.draw(frame());
-    expect(gl.textures).toHaveLength(1);
+    expect(gl.textures).toHaveLength(2);
     renderer.uploadInk(2, Uint8Array.of(2));
     renderer.uploadMask(5, Uint8Array.of(3));
-    expect(gl.textures.map((one) => [one.format, one.size])).toEqual([["R8", 100], ["RGBA8", 100]]);
+    expect(gl.textures.map((one) => [one.format, one.size])).toEqual([["R8", 100], ["RG16UI", 256], ["RGBA8", 100]]);
     // Three slots of 30 by 40 to a line.
     expect(gl.textures[0].uploads).toMatchObject([{ x: 30, y: 40, w: 30, h: 40, bytes: Uint8Array.of(1) }, { x: 60, y: 40, bytes: Uint8Array.of(3) }]);
-    expect(gl.textures[1].uploads).toMatchObject([{ x: 60, y: 0, w: 30, h: 40, bytes: Uint8Array.of(2) }]);
+    expect(gl.textures[2].uploads).toMatchObject([{ x: 60, y: 0, w: 30, h: 40, bytes: Uint8Array.of(2) }]);
     renderer.draw(frame());
     expect(cells(gl).at(-2)!.uniforms.ink).toEqual([1]);
   });
@@ -139,10 +139,24 @@ describe("the atlas", () => {
     renderer.uploadInk(0, new Uint8Array());
     renderer.draw(frame());
     renderer.setMetrics({ ...METRICS, atlasPx: 200 }, 28);
-    expect(gl.textures.map((one) => [one.size, one.deleted])).toEqual([[100, true], [100, true], [200, false]]);
+    expect(gl.textures.map((one) => [one.size, one.deleted])).toEqual([[100, true], [256, true], [100, true], [200, false], [256, false]]);
     renderer.draw(frame({ dirty: new Uint32Array() }));
     expect(gl.buffered.map((one) => one.whole)).toEqual([true, true]);
     expect(cells(gl).at(-2)!.uniforms.ink).toEqual([0]);
+  });
+
+  it("uploads variable-width rects into the atlas and records their origins in slotRects for GLYPH_VS", () => {
+    const { gl, renderer } = setup();
+    const rect3 = { x: 16, y: 40, w: 40, h: 40 };
+    renderer.uploadMask(7, new Uint8Array(40 * 40).fill(9), rect3);
+    renderer.draw(frame());
+    const maskTex = gl.textures.find((one) => one.format === "R8" && !one.deleted)!;
+    const rectTex = gl.textures.find((one) => one.format === "RG16UI" && !one.deleted);
+    expect(rectTex).toBeDefined();
+    expect(maskTex.uploads.at(-1)).toMatchObject({ x: 16, y: 40, w: 40, h: 40 });
+    expect(rectTex!.uploads.at(-1)).toMatchObject({ x: 7, y: 0, w: 1, h: 1, bytes: Uint16Array.of(16, 40) });
+    const glyphDraw = cells(gl).at(-2)!;
+    expect(glyphDraw.uniforms).toMatchObject({ slotH: [40], pad: [5, 2], slotRects: [2] });
   });
 });
 

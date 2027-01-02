@@ -17,6 +17,7 @@ mod charset;
 mod colors;
 mod dispatch;
 mod edit;
+mod grapheme;
 mod grid;
 mod history;
 mod input;
@@ -193,6 +194,8 @@ impl Terminal {
             // alternate screen by itself.
             alternate_scroll: self.screen.alt,
             mouse: self.screen.mouse,
+            kitty_keyboard: self.screen.kitty_flags(),
+            modify_other_keys: flags.modify_other_keys,
         }
     }
 
@@ -280,7 +283,13 @@ impl Terminal {
         meta_is_alt: bool,
         out: &mut Vec<u8>,
     ) -> bool {
-        self.screen.key(key, code, mods, meta_is_alt, out)
+        self.key_event(KeyEvent::press(key, code, mods), meta_is_alt, out)
+    }
+
+    /// Writes what a structured key event (press, repeat, or release, with optional shifted/base
+    /// codepoints and associated text) sends the program; false when it sends nothing.
+    pub fn key_event(&self, event: KeyEvent<'_>, meta_is_alt: bool, out: &mut Vec<u8>) -> bool {
+        self.screen.key_event(event, meta_is_alt, out)
     }
 
     /// Writes a mouse event for the program; false when it did not ask for this one.
@@ -355,10 +364,18 @@ impl Terminal {
         case_sensitive: bool,
         backwards: bool,
         incremental: bool,
+        regex: bool,
+        whole_word: bool,
     ) -> Found {
         self.screen.revision += 1;
-        self.screen
-            .find(query, case_sensitive, backwards, incremental)
+        self.screen.find(
+            query,
+            case_sensitive,
+            backwards,
+            incremental,
+            regex,
+            whole_word,
+        )
     }
 
     /// Calls `each` with start, end and whether it is the active one, for every match in a line.

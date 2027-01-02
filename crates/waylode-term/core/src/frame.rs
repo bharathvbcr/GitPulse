@@ -8,7 +8,7 @@
 //! [`TermGrid::row_stamp`] changes, or a highlight or block cursor on it changes. Once the
 //! buffers have grown to the grid's size a frame allocates nothing, new glyphs aside.
 
-use crate::atlas::{request_flag, Atlas, Full, COLOR_GLYPH};
+use crate::atlas::{request_flag, Atlas, Full, COLOR_GLYPH, MAX_SPAN_CELLS};
 pub use crate::atlas::{GlyphRequest, MaskFn, Metrics, MetricsError};
 use crate::grid::{attr, CursorShape, GridCell, RowBuf, TermGrid};
 use crate::theme::{Palette, ResolvedStyle, Rgba};
@@ -209,6 +209,7 @@ pub struct FrameBuilder {
     marks: Vec<Mark>,
     row_buf: RowBuf,
     stats: FrameStats,
+    ligatures: bool,
     #[cfg(test)]
     pub(crate) fault: Fault,
 }
@@ -237,9 +238,23 @@ impl FrameBuilder {
             marks: Vec::new(),
             row_buf: RowBuf::default(),
             stats: FrameStats::default(),
+            ligatures: false,
             #[cfg(test)]
             fault: Fault::None,
         })
+    }
+
+    /// Whether contiguous single-column ASCII runs are coalesced for font ligatures.
+    pub fn ligatures(&self) -> bool {
+        self.ligatures
+    }
+
+    /// Turns multi-cell ASCII run coalescing on or off; rebuilds visible rows on the next build.
+    pub fn set_ligatures(&mut self, enabled: bool) {
+        if self.ligatures != enabled {
+            self.ligatures = enabled;
+            self.keys.fill(None);
+        }
     }
 
     /// Forgets everything drawn so far, glyphs included. For a lost GPU context or a changed
@@ -523,7 +538,11 @@ impl FrameBuilder {
                 let ends = (m.start as u64) << 32 | m.end as u64;
                 mix(mix(hash, ends), 1 + m.kind as u64)
             });
-            if self.block_cursor_on(row) {
+            if self.block_cursor_on(row)
+                || (self.ligatures
+                    && self.cursor.shape != CursorDraw::None
+                    && self.cursor.row == row)
+            {
                 let ends = (self.cursor.col as u64) << 32 | self.cursor.width_cells as u64;
                 marks = mix(mix(marks, ends), 1 << 32);
             }
@@ -604,37 +623,136 @@ impl FrameBuilder {
         let mut last_style = None;
         let mut attrs = 0;
         let mut base = Instance::default();
-        for (col, (cell, instance)) in row.cells.iter().zip(out.iter_mut()).enumerate() {
-            let wide_tail = cell.is_wide_tail() && col > 0 && row.cells[col - 1].is_wide();
-            if !wide_tail && last_style != Some(cell.style) {
-                let style = row.style(*cell);
-                last_style = Some(cell.style);
-                attrs = style.attrs;
-                let resolved = palette.resolve(&style);
-                base = Instance {
-                    glyph: 0,
-                    fg: Rgba::opaque(resolved.fg).packed(),
-                    bg: resolved.bg.map_or(0, |c| Rgba::opaque(c).packed()),
-                    deco: decoration(attrs, &resolved),
-                };
+        if !self.ligatures {
+            for (col, (cell, instance)) in row.cells.iter().zip(out.iter_mut()).enumerate() {
+                let wide_tail = cell.is_wide_tail() && col > 0 && row.cells[col - 1].is_wide();
+                if !wide_tail && last_style != Some(cell.style) {
+                    let style = row.style(*cell);
+                    last_style = Some(cell.style);
+                    attrs = style.attrs;
+                    let resolved = palette.resolve(&style);
+                    base = Instance {
+                        glyph: 0,
+                        fg: Rgba::opaque(resolved.fg).packed(),
+                        bg: resolved.bg.map_or(0, |c| Rgba::opaque(c).packed()),
+                        deco: decoration(attrs, &resolved),
+                    };
+                }
+                // A wide glyph's second half keeps its colours and decoration.
+                *instance = base;
+                if cell.is_spacer() || attrs & attr::HIDDEN != 0 {
+                    continue;
+                }
+                let (ch, marks) = row.text(*cell);
+                if marks.is_empty() && ch.is_whitespace() {
+                    continue;
+                }
+                let wide = cell.is_wide() && col + 1 < self.cols;
+                let style = flag(attrs & attr::BOLD != 0, request_flag::BOLD)
+                    | flag(attrs & attr::ITALIC != 0, request_flag::ITALIC)
+                    | flag(wide, request_flag::WIDE);
+                let marks = &marks[..marks.len().min(MAX_MARKS)];
+                match self.atlas.glyph(ch, marks, style) {
+                    Ok(bits) => instance.glyph = bits | if wide { WIDE_GLYPH } else { 0 },
+                    Err(Full) => dropped += 1,
+                }
             }
-            // A wide glyph's second half keeps its colours and decoration.
-            *instance = base;
-            if cell.is_spacer() || attrs & attr::HIDDEN != 0 {
-                continue;
-            }
-            let (ch, marks) = row.text(*cell);
-            if marks.is_empty() && ch.is_whitespace() {
-                continue;
-            }
-            let wide = cell.is_wide() && col + 1 < self.cols;
-            let style = flag(attrs & attr::BOLD != 0, request_flag::BOLD)
-                | flag(attrs & attr::ITALIC != 0, request_flag::ITALIC)
-                | flag(wide, request_flag::WIDE);
-            let marks = &marks[..marks.len().min(MAX_MARKS)];
-            match self.atlas.glyph(ch, marks, style) {
-                Ok(bits) => instance.glyph = bits | if wide { WIDE_GLYPH } else { 0 },
-                Err(Full) => dropped += 1,
+        } else {
+            let n = row.cells.len().min(self.cols);
+            let row_cells = &row.cells[..n];
+            let max_span = self.atlas.max_span_cells();
+            let cursor_cols = (self.cursor.shape != CursorDraw::None
+                && self.cursor.row == screen_row)
+                .then_some((
+                    self.cursor.col as usize,
+                    (self.cursor.col + self.cursor.width_cells) as usize,
+                ));
+            let in_cursor = |c: usize| cursor_cols.is_some_and(|(s, e)| c >= s && c < e);
+            let is_mark_boundary = |c: usize| {
+                !self.marks.is_empty()
+                    && self.marks.iter().any(|m| {
+                        let r = whole_glyphs(row_cells, m.start as usize, m.end as usize);
+                        r.start == c || r.end == c
+                    })
+            };
+            let mut run_buf = [0u8; MAX_SPAN_CELLS];
+            let mut col = 0;
+            while col < n {
+                let cell = row_cells[col];
+                let wide_tail = cell.is_wide_tail() && col > 0 && row_cells[col - 1].is_wide();
+                if !wide_tail && last_style != Some(cell.style) {
+                    let style = row.style(cell);
+                    last_style = Some(cell.style);
+                    attrs = style.attrs;
+                    let resolved = palette.resolve(&style);
+                    base = Instance {
+                        glyph: 0,
+                        fg: Rgba::opaque(resolved.fg).packed(),
+                        bg: resolved.bg.map_or(0, |c| Rgba::opaque(c).packed()),
+                        deco: decoration(attrs, &resolved),
+                    };
+                }
+                out[col] = base;
+                if cell.is_spacer() || attrs & attr::HIDDEN != 0 {
+                    col += 1;
+                    continue;
+                }
+                let (ch, marks) = row.text(cell);
+                if marks.is_empty() && ch.is_whitespace() {
+                    col += 1;
+                    continue;
+                }
+                if max_span >= 2
+                    && !cell.is_wide()
+                    && marks.is_empty()
+                    && ch.is_ascii_graphic()
+                    && !in_cursor(col)
+                {
+                    run_buf[0] = ch as u8;
+                    let mut len = 1usize;
+                    while col + len < n && len < max_span {
+                        let next_col = col + len;
+                        if in_cursor(next_col) || is_mark_boundary(next_col) {
+                            break;
+                        }
+                        let next_cell = row_cells[next_col];
+                        if next_cell.style != cell.style
+                            || next_cell.is_spacer()
+                            || next_cell.is_wide()
+                        {
+                            break;
+                        }
+                        let (next_ch, next_marks) = row.text(next_cell);
+                        if !next_marks.is_empty() || !next_ch.is_ascii_graphic() {
+                            break;
+                        }
+                        run_buf[len] = next_ch as u8;
+                        len += 1;
+                    }
+                    if len >= 2 {
+                        for inst in &mut out[col + 1..col + len] {
+                            *inst = base;
+                        }
+                        let style = flag(attrs & attr::BOLD != 0, request_flag::BOLD)
+                            | flag(attrs & attr::ITALIC != 0, request_flag::ITALIC);
+                        match self.atlas.run(&run_buf[..len], style) {
+                            Ok(bits) => out[col].glyph = bits,
+                            Err(Full) => dropped += len as u32,
+                        }
+                        col += len;
+                        continue;
+                    }
+                }
+                let wide = cell.is_wide() && col + 1 < self.cols;
+                let style = flag(attrs & attr::BOLD != 0, request_flag::BOLD)
+                    | flag(attrs & attr::ITALIC != 0, request_flag::ITALIC)
+                    | flag(wide, request_flag::WIDE);
+                let marks = &marks[..marks.len().min(MAX_MARKS)];
+                match self.atlas.glyph(ch, marks, style) {
+                    Ok(bits) => out[col].glyph = bits | if wide { WIDE_GLYPH } else { 0 },
+                    Err(Full) => dropped += 1,
+                }
+                col += 1;
             }
         }
 

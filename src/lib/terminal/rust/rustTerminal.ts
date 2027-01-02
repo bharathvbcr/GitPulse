@@ -17,9 +17,10 @@ import { isWheelNotch } from "../scrollFeel";
 import { ATLAS_PX, measureCell, type FontSpec } from "./glyphs";
 import type { Metrics } from "./gl";
 import {
-  MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, OPTION_MAC, OPTION_META_IS_ALT, OPTION_SMOOTH, THEME_WORDS,
+  MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, OPTION_LIGATURES, OPTION_MAC, OPTION_META_IS_ALT, OPTION_SMOOTH, THEME_WORDS,
   type FromWorker, type PaneState, type RowText, type ThemeWords, type ToWorker,
 } from "./protocol";
+import { associatedKeyText, baseLayoutCodepoint, shiftedCodepoint } from "../kittyKeyboard";
 import { attachTextInput } from "./textInput";
 
 export interface RustTerminalOptions {
@@ -31,6 +32,7 @@ export interface RustTerminalOptions {
   macOptionIsMeta: boolean;
   smooth: boolean;
   mac: boolean;
+  ligatures?: boolean;
   /** A link the program marked itself (OSC 8) is under the pointer, or no more. Its text can say anything. */
   hoverLink: (link: { uri: string; range: LinkRange } | null) => void;
   /** Such a link was clicked. Only web addresses get here. */
@@ -85,7 +87,7 @@ export function themeWords(theme: ITheme): ThemeWords {
 const modsOf = (e: MouseEvent | KeyboardEvent) =>
   (e.shiftKey ? MOD_SHIFT : 0) | (e.altKey ? MOD_ALT : 0) | (e.ctrlKey ? MOD_CTRL : 0) | (e.metaKey ? MOD_META : 0);
 
-const EMPTY: PaneState = { cols: 0, rows: 0, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, mouse: 0, lines: 0, evicted: 0, offset: 0 };
+const EMPTY: PaneState = { cols: 0, rows: 0, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, kittyKeyboard: 0, modifyOtherKeys: 0, mouse: 0, lines: 0, evicted: 0, offset: 0 };
 
 export type PasteEnd = "taken" | "refused" | "lost";
 
@@ -242,6 +244,17 @@ export class RustTerminal {
     };
   }
 
+  /** Active Kitty keyboard protocol progressive flags (bits 0..5). */
+  get kittyKeyboardFlags(): number { return this.state.kittyKeyboard; }
+
+  /** Active xterm `modifyOtherKeys` mode (0, 1, or 2). */
+  get modifyOtherKeysMode(): number { return this.state.modifyOtherKeys; }
+
+  /** True when either Kitty keyboard protocol or `modifyOtherKeys` is active. */
+  get enhancedKeyboardProtocol(): boolean {
+    return this.state.kittyKeyboard !== 0 || this.state.modifyOtherKeys !== 0;
+  }
+
   get dimensions() {
     const { cellW, cellH } = this.metrics;
     const canvas = { width: this.cols * cellW, height: this.rows * cellH };
@@ -271,6 +284,8 @@ export class RustTerminal {
     set macOptionIsMeta(value: boolean) { term.settings.macOptionIsMeta = value; term.sendOptions(); },
     get smooth() { return term.settings.smooth; },
     set smooth(value: boolean) { term.settings.smooth = value; term.sendOptions(); },
+    get ligatures() { return Boolean(term.settings.ligatures); },
+    set ligatures(value: boolean) { if (Boolean(term.settings.ligatures) !== value) { term.settings.ligatures = value; term.sendOptions(); } },
     /** Always off: a session that needs a screen reader is given xterm. */
     screenReaderMode: false,
   }))(this);
@@ -360,11 +375,27 @@ export class RustTerminal {
     this.stops.push(attachTextInput({
       textarea: this.textarea, preedit: this.preedit, mac: this.settings.mac,
       text: (text) => this.input(text, true),
-      key: (e) => this.post({ t: "key", id: this.id, key: e.key, code: e.code, mods: modsOf(e), seq: this.number(1) }),
+      key: (e, eventType = 1) => {
+        const metaIsAlt = this.settings.macOptionIsMeta;
+        this.post({
+          t: "key",
+          id: this.id,
+          key: e.key,
+          code: e.code,
+          mods: modsOf(e),
+          seq: this.number(1),
+          eventType,
+          shiftedKey: shiftedCodepoint(e.key, e.code, e.shiftKey),
+          baseLayoutKey: baseLayoutCodepoint(e.code),
+          text: eventType === 3 ? "" : associatedKeyText(e, metaIsAlt),
+        });
+      },
       allow: (event) => this.keyHandler(event),
       page: (direction) => this.scrollLines(direction * (this.rows - 1)),
       selectAll: () => this.selectAll(),
       metaIsAlt: () => this.settings.macOptionIsMeta,
+      kittyFlags: () => this.state.kittyKeyboard,
+      modifyOtherKeys: () => this.state.modifyOtherKeys,
     }));
     this.on(this.textarea, "focus", () => { this.element.classList.add("focus"); this.post({ t: "focus", id: this.id, focused: true }); });
     this.on(this.textarea, "blur", () => { this.textarea.value = ""; this.element.classList.remove("focus"); this.post({ t: "focus", id: this.id, focused: false }); });
@@ -414,8 +445,18 @@ export class RustTerminal {
   /** The pixel ratio may have changed: cells are cut again, and glyphs drawn again. */
   clearTextureAtlas() { this.refont(); }
 
-  async find(query: string, options: { caseSensitive: boolean; backwards: boolean; incremental: boolean }) {
-    const answer = await this.ask((request) => ({ t: "find", id: this.id, query, ...options, request }));
+  async find(query: string, options: { caseSensitive: boolean; backwards: boolean; incremental: boolean; regex?: boolean; wholeWord?: boolean }) {
+    const answer = await this.ask((request) => ({
+      t: "find",
+      id: this.id,
+      query,
+      caseSensitive: options.caseSensitive,
+      backwards: options.backwards,
+      incremental: options.incremental,
+      regex: options.regex ?? false,
+      wholeWord: options.wholeWord ?? false,
+      request,
+    }));
     return answer?.t === "found" ? answer : null;
   }
 
@@ -617,9 +658,9 @@ export class RustTerminal {
   }
 
   private optionBits() {
-    const { macOptionIsMeta, smooth, mac } = this.settings;
+    const { macOptionIsMeta, smooth, mac, ligatures } = this.settings;
     // Alt is always Meta off the Mac, as xterm has it.
-    return (macOptionIsMeta || !mac ? OPTION_META_IS_ALT : 0) | (smooth ? OPTION_SMOOTH : 0) | (mac ? OPTION_MAC : 0);
+    return (macOptionIsMeta || !mac ? OPTION_META_IS_ALT : 0) | (smooth ? OPTION_SMOOTH : 0) | (mac ? OPTION_MAC : 0) | (ligatures ? OPTION_LIGATURES : 0);
   }
 
   // ---- Pointer --------------------------------------------------------------

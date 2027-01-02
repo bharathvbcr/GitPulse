@@ -377,7 +377,7 @@ function runXterm(test: Case): { text: string; numbered: boolean; anchored: bool
     + `history ${buffer.ybase} evicted ${numbered ? evicted : -1} alt ${alt} `
     + `Modes { bracketed_paste: ${modes.bracketedPasteMode}, app_cursor: ${modes.applicationCursorKeys}, `
     + `app_keypad: ${modes.applicationKeypad}, focus_reports: ${modes.sendFocus}, alternate_scroll: ${alt}, `
-    + `mouse: ${MOUSE[core.mouseStateService.activeProtocol]} }\n`;
+    + `mouse: ${MOUSE[core.mouseStateService.activeProtocol]}, kitty_keyboard: 0, modify_other_keys: 0 }\n`;
   if (anchored) for (const marker of markers) out += `${marker.isDisposed || !normal.markers.includes(marker) ? -1 : marker.line} `;
   out += "\n";
   for (let y = 0; y < buffer.ybase + core.rows; y++) out += rowOf(core, buffer.lines.get(y), core.cols);

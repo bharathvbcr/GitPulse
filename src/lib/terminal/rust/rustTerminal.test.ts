@@ -6,10 +6,10 @@ import type { ILink, ITheme } from "@xterm/xterm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeElement, installPage, type FakeTarget } from "./__tests__/fakes";
 import type { FromWorker, PaneState, RowText, ToWorker } from "./protocol";
-import { OPTION_MAC, OPTION_META_IS_ALT, OPTION_SMOOTH, THEME_WORDS } from "./protocol";
+import { OPTION_LIGATURES, OPTION_MAC, OPTION_META_IS_ALT, OPTION_SMOOTH, THEME_WORDS } from "./protocol";
 import { colourWord, RustTerminal, themeWords, type RustTerminalOptions } from "./rustTerminal";
 
-const STATE: PaneState = { cols: 80, rows: 24, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, mouse: 0, lines: 1, evicted: 0, offset: 0 };
+const STATE: PaneState = { cols: 80, rows: 24, baseY: 0, viewportY: 0, cursorX: 0, cursorY: 0, alternate: false, bracketedPaste: false, applicationCursor: false, kittyKeyboard: 0, modifyOtherKeys: 0, mouse: 0, lines: 1, evicted: 0, offset: 0 };
 const row = (line: number, text: string, part: Partial<RowText> = {}): RowText => ({ line, wrapped: false, text, columns: null, widths: null, links: [], ...part });
 /** Lets every promise that can go on do so. */
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -316,11 +316,20 @@ describe("size and font", () => {
     options.scrollback = 50;
     options.smooth = false;
     options.macOptionIsMeta = true;
-    expect(t.of("options").map((m) => [m.options, m.history])).toEqual([[OPTION_SMOOTH | OPTION_MAC, 50], [OPTION_MAC, 50], [OPTION_MAC | OPTION_META_IS_ALT, 50]]);
+    options.ligatures = true;
+    options.ligatures = true; // no-op when unchanged
+    options.ligatures = false;
+    expect(t.of("options").map((m) => [m.options, m.history])).toEqual([
+      [OPTION_SMOOTH | OPTION_MAC, 50],
+      [OPTION_MAC, 50],
+      [OPTION_MAC | OPTION_META_IS_ALT, 50],
+      [OPTION_MAC | OPTION_META_IS_ALT | OPTION_LIGATURES, 50],
+      [OPTION_MAC | OPTION_META_IS_ALT, 50],
+    ]);
     const theme = { background: "#102030" };
     options.theme = theme;
     expect(t.of("theme")[0].theme[17]).toBe(0xff302010);
-    expect([options.scrollback, options.smooth, options.macOptionIsMeta, options.theme]).toEqual([50, false, true, theme]);
+    expect([options.scrollback, options.smooth, options.macOptionIsMeta, options.ligatures, options.theme]).toEqual([50, false, true, false, theme]);
   });
 });
 
@@ -498,11 +507,11 @@ describe("what a session reads", () => {
     // Rows and columns come as row, column; xterm has x and y.
     expect(t.term.getSelectionPosition()).toEqual({ start: { x: 4, y: 3 }, end: { x: 6, y: 5 } });
     expect(changed).toHaveBeenCalledTimes(1);
-    const finding = t.term.find("needle", { caseSensitive: true, backwards: false, incremental: true });
+    const finding = t.term.find("needle", { caseSensitive: true, backwards: false, incremental: true, regex: true, wholeWord: true });
     const [asked] = t.of("find");
-    expect(asked).toMatchObject({ query: "needle", caseSensitive: true, backwards: false, incremental: true });
-    t.say({ t: "found", id: t.term.id, request: asked.request, index: 1, count: 2, range: [9, 0, 9, 6] });
-    expect(await finding).toMatchObject({ index: 1, count: 2 });
+    expect(asked).toMatchObject({ query: "needle", caseSensitive: true, backwards: false, incremental: true, regex: true, wholeWord: true });
+    t.say({ t: "found", id: t.term.id, request: asked.request, index: 1, count: 2, range: [9, 0, 9, 6], invalid: false });
+    expect(await finding).toMatchObject({ index: 1, count: 2, invalid: false });
     expect(t.term.getSelectionPosition()?.start).toEqual({ x: 0, y: 9 });
   });
 

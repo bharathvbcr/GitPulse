@@ -243,7 +243,7 @@ fn selection_and_search_ask_for_a_new_frame() {
     assert!(moved(&t));
     t.select_none();
     assert!(moved(&t));
-    t.find("one", true, false, false);
+    t.find("one", true, false, false, false, false);
     assert!(moved(&t));
     assert!(!moved(&t));
 }
@@ -253,10 +253,10 @@ fn selection_and_search_ask_for_a_new_frame() {
 #[test]
 fn matches_show_on_every_row_they_touch() {
     let mut t = term(4, 3, "xxabcdefab");
-    let found = t.find("abcdef", true, false, false);
+    let found = t.find("abcdef", true, false, false, false, false);
     assert_eq!(
-        (found.index, found.count, found.range),
-        (0, 1, Some((0, 2, 1, 4)))
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 2, 1, 4)), false)
     );
     let on = |t: &Terminal, line| {
         let mut out = Vec::new();
@@ -268,25 +268,133 @@ fn matches_show_on_every_row_they_touch() {
         (vec![(2, 4, true)], vec![(0, 4, true)], vec![])
     );
     // Another query starts from where the last one was found; the next one back is the last of all.
-    assert_eq!(t.find("ab", true, true, false).index, 0);
-    assert_eq!(t.find("ab", true, true, false).index, 1);
+    assert_eq!(t.find("ab", true, true, false, false, false).index, 0);
+    assert_eq!(t.find("ab", true, true, false, false, false).index, 1);
     assert_eq!(
         (on(&t, 0), on(&t, 2)),
         (vec![(2, 4, false)], vec![(0, 2, true)])
     );
-    let found = t.find("", true, false, false);
-    assert_eq!((found.index, found.count, found.range), (-1, 0, None));
+    let found = t.find("", true, false, false, false, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, false)
+    );
     assert!(on(&t, 0).is_empty());
 }
 
 #[test]
 fn typing_on_keeps_the_match_it_still_fits() {
     let mut t = term(20, 2, "car cat cats");
-    assert_eq!(t.find("ca", true, false, true).index, 0);
-    assert_eq!(t.find("cat", true, false, true).range, Some((0, 4, 0, 7)));
-    assert_eq!(t.find("cat", true, false, true).range, Some((0, 4, 0, 7)));
-    assert_eq!(t.find("cat", true, false, false).range, Some((0, 8, 0, 11)));
-    assert_eq!(t.find("cats", true, true, true).range, Some((0, 8, 0, 12)));
+    assert_eq!(t.find("ca", true, false, true, false, false).index, 0);
+    assert_eq!(
+        t.find("cat", true, false, true, false, false).range,
+        Some((0, 4, 0, 7))
+    );
+    assert_eq!(
+        t.find("cat", true, false, true, false, false).range,
+        Some((0, 4, 0, 7))
+    );
+    assert_eq!(
+        t.find("cat", true, false, false, false, false).range,
+        Some((0, 8, 0, 11))
+    );
+    assert_eq!(
+        t.find("cats", true, true, true, false, false).range,
+        Some((0, 8, 0, 12))
+    );
+}
+
+#[test]
+fn regex_and_whole_word_search_respect_case_boundaries_wrapping_and_wide_chars() {
+    // Regex matching + case sensitivity.
+    let mut t = term(30, 3, "err 404 WARN 500\r\nerr 200");
+    let found = t.find(r"err \d+", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 2, Some((0, 0, 0, 7)), false)
+    );
+    let found = t.find(r"warn \d+", false, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 8, 0, 16)), false)
+    );
+    let found = t.find(r"warn \d+", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, false)
+    );
+
+    // Whole-word boundaries using xterm SEPARATORS (space, parens, quotes, etc.).
+    let mut t = term(40, 2, "cat caterpillar (cat) foo_cat 'cat'");
+    let found = t.find("cat", true, false, false, false, true);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 3, Some((0, 0, 0, 3)), false)
+    );
+    let found = t.find("cat", true, false, false, false, true);
+    assert_eq!(found.range, Some((0, 17, 0, 20)));
+    let found = t.find("cat", true, false, false, false, true);
+    assert_eq!(found.range, Some((0, 31, 0, 34)));
+
+    // Combined regex + whole-word.
+    let found = t.find(r"c.t", true, false, false, true, true);
+    assert_eq!((found.count, found.invalid), (3, false));
+
+    // Wrapped line regex + whole-word.
+    let mut t = term(6, 3, "hi abcdef ok");
+    let found = t.find(r"abc[a-z]+", true, false, false, true, true);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 3, 1, 3)), false)
+    );
+
+    // Wide characters: end column must cover both cells of the wide character.
+    let mut t = term(20, 2, "a \u{4e2d}\u{6587} b");
+    let found = t.find(r"\u{4e2d}.", true, false, false, true, true);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 2, 0, 6)), false)
+    );
+}
+
+#[test]
+fn regex_zero_length_and_invalid_patterns_never_panic() {
+    let mut t = term(20, 2, "baab");
+    // Zero-length matches are skipped; non-empty matches from the same pattern still work.
+    let found = t.find("^", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, false)
+    );
+    let found = t.find("a*", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 1, 0, 3)), false)
+    );
+
+    // Invalid syntax clears prior matches and flags `invalid`.
+    let found = t.find("[unclosed", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, true)
+    );
+    let mut remaining = Vec::new();
+    t.matches_on(0, |from, to, active| remaining.push((from, to, active)));
+    assert!(remaining.is_empty());
+
+    // Size-limit exceeded is also reported as invalid instead of panicking or OOMing.
+    let found = t.find("a{100000}", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (-1, 0, None, true)
+    );
+
+    // Returning to a valid query clears `invalid`.
+    let found = t.find("aa", true, false, false, true, false);
+    assert_eq!(
+        (found.index, found.count, found.range, found.invalid),
+        (0, 1, Some((0, 1, 0, 3)), false)
+    );
 }
 
 /* -------------------------------------------------------- events and rows */
@@ -796,4 +904,510 @@ fn a_prompt_that_was_drawn_again_lower_down_does_not_cut_what_stands_above_it() 
     t.feed(format!("x\r\r\n{notice}\r\n{DRAW}{INFO}% x").as_bytes());
     t.resize(30, 10);
     assert_eq!([times(&t, &notice), times(&t, INFO.trim_end())], [1, 2]);
+}
+
+/* ------------------------------------------- Unicode 15+ graphemes & Mode 2027 */
+
+fn cell_widths(t: &Terminal, line: i32, cols: usize) -> Vec<u8> {
+    let mut buf = RowBuf::default();
+    t.read_row(line, &mut buf);
+    (0..cols)
+        .map(|col| {
+            let cell = buf.cells[col];
+            if cell.is_wide() {
+                2
+            } else if cell.is_wide_tail() {
+                0
+            } else {
+                1
+            }
+        })
+        .collect()
+}
+
+fn replies(t: &mut Terminal) -> Vec<String> {
+    let mut out = Vec::new();
+    t.drain_events(|event| {
+        if let Event::Reply(bytes) = event {
+            out.push(String::from_utf8_lossy(bytes).into_owned());
+        }
+    });
+    out
+}
+
+#[test]
+fn mode_2027_stage1_parity_fixtures() {
+    // All 11 cases from crates/waylode-gpui-term/fixtures/stage1-parity-fixtures.json (graphemes_mode_2027).
+    let width_cases: &[(&str, &str, usize, &[u8])] = &[
+        ("zwj_family_emoji_clustered", "👨‍👩‍👧‍👦x", 3, &[2, 0, 1]),
+        ("vs16_heart_widened", "❤️x", 3, &[2, 0, 1]),
+        ("regional_indicator_flag_pair", "🇺🇸x", 3, &[2, 0, 1]),
+        ("fitzpatrick_skin_tone_modifier", "👍🏽x", 3, &[2, 0, 1]),
+        (
+            "combining_acute_clustered",
+            "cafe\u{0301}x",
+            5,
+            &[1, 1, 1, 1, 1],
+        ),
+        (
+            "mode_2027_unset_falls_back_to_single_scalar_zwj",
+            "\x1b[?2027l👨‍👩‍👧‍👦x",
+            9,
+            &[2, 0, 2, 0, 2, 0, 2, 0, 1],
+        ),
+        (
+            "mode_2027_unset_falls_back_to_single_scalar_vs16",
+            "\x1b[?2027l❤️x",
+            2,
+            &[1, 1],
+        ),
+        (
+            "mode_2027_toggle_off_then_on",
+            "\x1b[?2027l\x1b[?2027h👨‍👩‍👧‍👦x",
+            3,
+            &[2, 0, 1],
+        ),
+    ];
+
+    for &(name, stream, expected_x, expected_widths) in width_cases {
+        let t = term(40, 4, stream);
+        assert_eq!(t.cursor().col, expected_x, "{name}: cursor_x");
+        assert_eq!(
+            cell_widths(&t, 0, expected_x),
+            expected_widths,
+            "{name}: widths"
+        );
+    }
+
+    let reply_cases: &[(&str, &str, &str)] = &[
+        (
+            "decrqm_mode_2027_default_set",
+            "\x1b[?2027$p",
+            "\x1b[?2027;1$y",
+        ),
+        (
+            "decrqm_mode_2027_after_unset",
+            "\x1b[?2027l\x1b[?2027$p",
+            "\x1b[?2027;2$y",
+        ),
+        (
+            "decrqm_mode_2027_after_re_enable",
+            "\x1b[?2027l\x1b[?2027h\x1b[?2027$p",
+            "\x1b[?2027;1$y",
+        ),
+    ];
+
+    for &(name, stream, expected_reply) in reply_cases {
+        let mut t = term(40, 4, stream);
+        assert_eq!(replies(&mut t), vec![expected_reply.to_owned()], "{name}");
+    }
+}
+
+#[test]
+fn mode_2027_additional_clusters_and_unicode_15_emoji() {
+    // Unicode 14/15 emoji U+1FAE0 (melting face): width 2 when Mode 2027 is on, width 1 when off.
+    let on = term(20, 2, "\u{1fae0}x");
+    assert_eq!(on.cursor().col, 3);
+    assert_eq!(cell_widths(&on, 0, 3), vec![2, 0, 1]);
+
+    let off = term(20, 2, "\x1b[?2027l\u{1fae0}x");
+    assert_eq!(off.cursor().col, 2);
+    assert_eq!(cell_widths(&off, 0, 2), vec![1, 1]);
+
+    // Keycap sequence: 1 + VS16 + U+20E3 -> width 2.
+    let keycap = term(20, 2, "1\u{fe0f}\u{20e3}x");
+    assert_eq!(keycap.cursor().col, 3);
+    assert_eq!(cell_widths(&keycap, 0, 3), vec![2, 0, 1]);
+
+    // Subdivision flag tag sequence (Scotland): U+1F3F4 + tags + cancel tag -> width 2.
+    let scotland = term(
+        20,
+        2,
+        "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}x",
+    );
+    assert_eq!(scotland.cursor().col, 3);
+    assert_eq!(cell_widths(&scotland, 0, 3), vec![2, 0, 1]);
+
+    // Adjacent flag pairs pair cleanly without merging across pairs.
+    let flags = term(20, 2, "🇺🇸🇯🇵x");
+    assert_eq!(flags.cursor().col, 5);
+    assert_eq!(cell_widths(&flags, 0, 5), vec![2, 0, 2, 0, 1]);
+}
+
+#[test]
+fn mode_2027_right_margin_widening_autowrap_and_no_autowrap() {
+    // Autowrap ON: 1-cell base at col 3 (cols=4) widened by VS16 wraps cleanly to row 1.
+    let wrapped = term(4, 3, "abc❤️z");
+    assert_eq!(wrapped.cursor().line, 1);
+    assert_eq!(wrapped.cursor().col, 3);
+    assert_eq!(row(&wrapped, 0), ("abc".to_owned(), false));
+    assert_eq!(row(&wrapped, 1), ("❤️z".to_owned(), true));
+    assert_eq!(cell_widths(&wrapped, 1, 3), vec![2, 0, 1]);
+
+    // Same when split across feed() calls at the VS16 boundary.
+    let mut split = Terminal::new(4, 3, 10);
+    split.feed("abc❤".as_bytes());
+    split.feed("\u{fe0f}z".as_bytes());
+    assert_eq!(split.cursor().line, 1);
+    assert_eq!(split.cursor().col, 3);
+    assert_eq!(row(&split, 0), ("abc".to_owned(), false));
+    assert_eq!(row(&split, 1), ("❤️z".to_owned(), true));
+    assert_eq!(cell_widths(&split, 1, 3), vec![2, 0, 1]);
+
+    // Autowrap ON: Regional Indicator pair at col 3 wraps cleanly to row 1.
+    let ri_wrapped = term(4, 3, "abc🇺🇸z");
+    assert_eq!(ri_wrapped.cursor().line, 1);
+    assert_eq!(ri_wrapped.cursor().col, 3);
+    assert_eq!(row(&ri_wrapped, 1), ("🇺🇸z".to_owned(), true));
+    assert_eq!(cell_widths(&ri_wrapped, 1, 3), vec![2, 0, 1]);
+
+    // Autowrap OFF: widening scalar at col 3 must not overflow row bounds or wrap.
+    let no_wrap = term(4, 3, "\x1b[?7labc❤️");
+    assert_eq!(no_wrap.cursor().line, 0);
+    assert!(no_wrap.cursor().col <= 4);
+    assert_eq!(row(&no_wrap, 0), ("abc❤️".to_owned(), false));
+    assert_eq!(cell_widths(&no_wrap, 0, 4)[3], 1);
+}
+
+#[test]
+fn mode_2027_pack_unpack_and_serialize_round_trip() {
+    // Scroll clustered & Unicode 15+ rows into packed history, then verify unpacked widths and text.
+    let payload = "👨‍👩‍👧‍👦|❤️|🇺🇸|👍🏽|\u{1fae0}|x";
+    let mut t = Terminal::new(40, 2, 10);
+    t.feed(format!("{payload}\r\nline1\r\nline2").as_bytes());
+    assert_eq!(t.history_rows(), 1);
+    assert_eq!(row(&t, 0), (payload.to_owned(), false));
+    assert_eq!(
+        cell_widths(&t, -1, 16),
+        vec![2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 1]
+    );
+
+    // Serialize round-trip with Mode 2027 enabled.
+    let bytes = t.serialize();
+    let mut restored = Terminal::new(40, 2, 10);
+    restored.feed(&bytes);
+    assert_eq!(restored.history_rows(), 1);
+    assert_eq!(row(&restored, 0), (payload.to_owned(), false));
+    assert_eq!(
+        cell_widths(&restored, -1, 16),
+        vec![2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 1]
+    );
+    restored.feed(b"\x1b[?2027$p");
+    assert_eq!(replies(&mut restored), vec!["\x1b[?2027;1$y".to_owned()]);
+
+    // Serialize round-trip with Mode 2027 disabled.
+    let mut off = Terminal::new(40, 2, 10);
+    off.feed(b"\x1b[?2027l");
+    off.feed("❤️|\u{1fae0}|x".as_bytes());
+    let off_col = off.cursor().col;
+    assert_eq!(off_col, 5);
+    let off_bytes = off.serialize();
+    let mut off_restored = Terminal::new(40, 2, 10);
+    off_restored.feed(&off_bytes);
+    assert_eq!(off_restored.cursor().col, off_col);
+    assert_eq!(cell_widths(&off_restored, 0, off_col), vec![1, 1, 1, 1, 1]);
+    off_restored.feed(b"\x1b[?2027$p");
+    assert_eq!(
+        replies(&mut off_restored),
+        vec!["\x1b[?2027;2$y".to_owned()]
+    );
+}
+
+/* ------------------------------------------- kitty keyboard & modifyOtherKeys */
+
+fn encode_key(t: &Terminal, key: &str, code: &str, mods: u8) -> String {
+    let mut out = Vec::new();
+    t.key(key, code, waylode_term_vt::Mods(mods), true, &mut out);
+    String::from_utf8(out).expect("utf-8 key sequence")
+}
+
+#[test]
+fn kitty_keyboard_stack_query_push_pop_set_alt_and_resets() {
+    let mut t = term(80, 24, "\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?0u"]);
+
+    // Push, query, push again, pop.
+    t.feed(b"\x1b[>1u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?1u"]);
+
+    t.feed(b"\x1b[>31u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?31u"]);
+
+    t.feed(b"\x1b[<1u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?1u"]);
+
+    // Set modes: 1=replace, 2=or, 3=clear.
+    t.feed(b"\x1b[=4;2u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?5u"]);
+
+    t.feed(b"\x1b[=1;3u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?4u"]);
+
+    t.feed(b"\x1b[=9;1u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?9u"]);
+
+    // Alternate screen has an independent stack.
+    t.feed(b"\x1b[?1049h\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?0u"]);
+
+    t.feed(b"\x1b[>7u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?7u"]);
+
+    t.feed(b"\x1b[?1049l\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?9u"]);
+
+    // Stack cap at 16 entries evicts oldest.
+    t.feed(b"\x1b[<99u");
+    for i in 1..=20u8 {
+        t.feed(format!("\x1b[>{}u", i & 0x1f).as_bytes());
+    }
+    t.feed(b"\x1b[<15u\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?5u"]);
+
+    // DECSTR clears Kitty stack.
+    t.feed(b"\x1b[!p\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?0u"]);
+
+    // RIS clears Kitty stack.
+    t.feed(b"\x1b[>3u\x1bc\x1b[?u");
+    assert_eq!(events(&mut t), vec!["reply ^[?0u"]);
+}
+
+#[test]
+fn kitty_flag_1_disambiguates_keys_without_breaking_plain_text() {
+    use waylode_term_vt::Mods;
+    let t = term(80, 24, "\x1b[>1u");
+
+    assert_eq!(encode_key(&t, "Escape", "Escape", 0), "\x1b[27u");
+    assert_eq!(encode_key(&t, "Enter", "Enter", Mods::SHIFT), "\x1b[13;2u");
+    assert_eq!(encode_key(&t, "Enter", "Enter", Mods::CTRL), "\x1b[13;5u");
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\x1b[105;5u");
+    assert_eq!(encode_key(&t, "m", "KeyM", Mods::CTRL), "\x1b[109;5u");
+    assert_eq!(encode_key(&t, "[", "BracketLeft", Mods::CTRL), "\x1b[91;5u");
+    assert_eq!(
+        encode_key(&t, "A", "KeyA", Mods::CTRL | Mods::SHIFT),
+        "\x1b[97;6u"
+    );
+    assert_eq!(encode_key(&t, ";", "Semicolon", Mods::CTRL), "\x1b[59;5u");
+    assert_eq!(encode_key(&t, "Tab", "Tab", Mods::SHIFT), "\x1b[9;2u");
+    assert_eq!(encode_key(&t, "Tab", "Tab", Mods::CTRL), "\x1b[9;5u");
+
+    // Plain keys remain legacy under flag 1 alone.
+    assert_eq!(encode_key(&t, "Enter", "Enter", 0), "\r");
+    assert_eq!(encode_key(&t, "Tab", "Tab", 0), "\t");
+    assert_eq!(encode_key(&t, "Backspace", "Backspace", 0), "\x7f");
+    assert_eq!(encode_key(&t, "a", "KeyA", 0), "a");
+    assert_eq!(encode_key(&t, "A", "KeyA", Mods::SHIFT), "A");
+}
+
+#[test]
+fn kitty_flags_4_8_and_16_encode_alternates_all_keys_modifiers_and_text() {
+    use waylode_term_vt::Mods;
+
+    // Flag 4: shifted alternate key.
+    let t4 = term(80, 24, "\x1b[>5u"); // 1 | 4
+    assert_eq!(
+        encode_key(&t4, "A", "KeyA", Mods::CTRL | Mods::SHIFT),
+        "\x1b[97:65;6u"
+    );
+
+    // Flag 8: report all keys including plain characters and standalone modifiers.
+    let t8 = term(80, 24, "\x1b[>8u");
+    assert_eq!(encode_key(&t8, "a", "KeyA", 0), "\x1b[97u");
+    assert_eq!(encode_key(&t8, "Enter", "Enter", 0), "\x1b[13u");
+    assert_eq!(
+        encode_key(&t8, "Shift", "ShiftLeft", Mods::SHIFT),
+        "\x1b[57441;2u"
+    );
+    assert_eq!(
+        encode_key(&t8, "Control", "ControlLeft", Mods::CTRL),
+        "\x1b[57442;5u"
+    );
+
+    // Flag 16: associated text with flag 8 (+ flag 4).
+    let t_all = term(80, 24, "\x1b[>29u"); // 1 | 4 | 8 | 16
+    assert_eq!(encode_key(&t_all, "a", "KeyA", 0), "\x1b[97;1;97u");
+    assert_eq!(
+        encode_key(&t_all, "A", "KeyA", Mods::SHIFT),
+        "\x1b[97:65;2;65u"
+    );
+    // Ctrl+a produces no printable associated text.
+    assert_eq!(encode_key(&t_all, "a", "KeyA", Mods::CTRL), "\x1b[97;5u");
+}
+
+#[test]
+fn modify_other_keys_modes_query_and_kitty_precedence() {
+    use waylode_term_vt::Mods;
+    let mut t = term(80, 24, "\x1b[?4m");
+    assert_eq!(events(&mut t), vec!["reply ^[>4;0m"]);
+
+    // Mode 1: disambiguates keys without standard legacy encoding.
+    t.feed(b"\x1b[>4;1m\x1b[?4m");
+    assert_eq!(events(&mut t), vec!["reply ^[>4;1m"]);
+    assert_eq!(
+        encode_key(&t, "Enter", "Enter", Mods::SHIFT),
+        "\x1b[27;2;13~"
+    );
+    assert_eq!(
+        encode_key(&t, "A", "KeyA", Mods::CTRL | Mods::SHIFT),
+        "\x1b[27;6;65~"
+    );
+    assert_eq!(
+        encode_key(&t, ";", "Semicolon", Mods::CTRL),
+        "\x1b[27;5;59~"
+    );
+    // Ctrl+I stays legacy in mode 1.
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\t");
+
+    // Mode 2: encodes Shift+Enter and Ctrl+I as CSI 27 ; mod ; code ~.
+    t.feed(b"\x1b[>4;2m\x1b[?4m");
+    assert_eq!(events(&mut t), vec!["reply ^[>4;2m"]);
+    assert_eq!(
+        encode_key(&t, "Enter", "Enter", Mods::SHIFT),
+        "\x1b[27;2;13~"
+    );
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\x1b[27;5;105~");
+
+    // Kitty flags take precedence over modifyOtherKeys.
+    t.feed(b"\x1b[>1u");
+    assert_eq!(encode_key(&t, "Enter", "Enter", Mods::SHIFT), "\x1b[13;2u");
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\x1b[105;5u");
+
+    // Popping Kitty restores modifyOtherKeys; DECSTR/RIS resets modifyOtherKeys to 0.
+    t.feed(b"\x1b[<1u");
+    assert_eq!(encode_key(&t, "i", "KeyI", Mods::CTRL), "\x1b[27;5;105~");
+    t.feed(b"\x1b[!p\x1b[?4m");
+    assert_eq!(events(&mut t), vec!["reply ^[>4;0m"]);
+    assert_eq!(encode_key(&t, "Enter", "Enter", Mods::SHIFT), "\r");
+}
+
+#[test]
+fn kitty_flag_2_event_types_and_flag_4_base_layout_codepoints() {
+    use waylode_term_vt::{KeyEvent, KeyEventType, Mods};
+
+    let encode_ev = |t: &Terminal, ev: KeyEvent<'_>| -> String {
+        let mut out = Vec::new();
+        t.key_event(ev, true, &mut out);
+        String::from_utf8(out).expect("utf-8")
+    };
+
+    // Without flag 2, release events emit nothing.
+    let t1 = term(80, 24, "\x1b[>1u");
+    assert_eq!(
+        encode_ev(
+            &t1,
+            KeyEvent {
+                key: "a",
+                code: "KeyA",
+                mods: Mods(Mods::CTRL),
+                event_type: KeyEventType::Release,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "",
+            }
+        ),
+        ""
+    );
+
+    // With all 5 flags (31), press/repeat/release, shifted, base-layout, and associated text work.
+    let t31 = term(80, 24, "\x1b[>31u");
+    // Press, repeat, release on plain 'a'.
+    assert_eq!(
+        encode_ev(&t31, KeyEvent::press("a", "KeyA", Mods(0))),
+        "\x1b[97;1;97u"
+    );
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "a",
+                code: "KeyA",
+                mods: Mods(0),
+                event_type: KeyEventType::Repeat,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "a",
+            }
+        ),
+        "\x1b[97;1:2;97u"
+    );
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "a",
+                code: "KeyA",
+                mods: Mods(0),
+                event_type: KeyEventType::Release,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "a",
+            }
+        ),
+        "\x1b[97;1:3u"
+    );
+
+    // Non-US layout (Cyrillic 'с' U+0441 = 1089 on KeyC -> base 'c' = 99).
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "с",
+                code: "KeyC",
+                mods: Mods(Mods::CTRL),
+                event_type: KeyEventType::Press,
+                shifted_key: 0,
+                base_layout_key: b'c' as u32,
+                text: "",
+            }
+        ),
+        "\x1b[1089::99;5u"
+    );
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "С",
+                code: "KeyC",
+                mods: Mods(Mods::CTRL | Mods::SHIFT),
+                event_type: KeyEventType::Press,
+                shifted_key: 'С' as u32,
+                base_layout_key: b'c' as u32,
+                text: "",
+            }
+        ),
+        "\x1b[1089:1057:99;6u"
+    );
+
+    // Arrow key repeat & release with flag 2.
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "ArrowUp",
+                code: "ArrowUp",
+                mods: Mods(0),
+                event_type: KeyEventType::Repeat,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "",
+            }
+        ),
+        "\x1b[1;1:2A"
+    );
+    assert_eq!(
+        encode_ev(
+            &t31,
+            KeyEvent {
+                key: "ArrowUp",
+                code: "ArrowUp",
+                mods: Mods(Mods::CTRL),
+                event_type: KeyEventType::Release,
+                shifted_key: 0,
+                base_layout_key: 0,
+                text: "",
+            }
+        ),
+        "\x1b[1;5:3A"
+    );
 }

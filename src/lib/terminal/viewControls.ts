@@ -178,8 +178,9 @@ export function agentPromptKeymap(
   },
   launcher: LauncherKind,
   alternateScreen: boolean,
+  enhancedKeyboard = false,
 ): string | null {
-  if (isImeComposition(event)) return null;
+  if (enhancedKeyboard || isImeComposition(event)) return null;
   if (event.metaKey || event.ctrlKey || event.altKey) return null;
   if (event.shiftKey && event.key === "Enter") {
     if (isPromptLauncher(launcher) || (launcher === "shell" && !alternateScreen)) {

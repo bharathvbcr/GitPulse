@@ -861,7 +861,7 @@ fn marks_follow_a_match_across_wrapped_rows_while_it_scrolls() {
 #[test]
 fn an_atlas_too_small_for_one_screen_says_so_and_settles() {
     let mut rig = Rig::new(TestGrid::new(8, 40, 200));
-    // 24 px slots of 20 px height: 5 * 6 slots, 29 of them usable.
+    // 24 px wide slots of 20 px height: 5 * 6 = 30 shelf-packed slots fit in 128x128.
     let small = Metrics {
         atlas_px: 128,
         ..METRICS
@@ -887,7 +887,7 @@ fn an_atlas_too_small_for_one_screen_says_so_and_settles() {
             .filter(|c| !c.0.is_empty())
             .count()
     };
-    assert_eq!(drawn(&rig), 29, "what fits is drawn");
+    assert_eq!(drawn(&rig), 30, "what fits is drawn");
     // It does not keep trying: same content, no work; one more row, no emptying.
     let epoch = rig.frame.atlas_epoch();
     for i in 0..20 {
@@ -1280,4 +1280,145 @@ fn a_grid_that_breaks_its_promises_cannot_bring_the_pane_down() {
             }
         }
     }
+}
+
+const SPAN_SHIFT: u32 = 18;
+const SPAN_MASK: u32 = 0xf << SPAN_SHIFT;
+
+fn span_of(glyph: u32) -> u32 {
+    if glyph & 0xffff == 0 {
+        0
+    } else {
+        ((glyph & SPAN_MASK) >> SPAN_SHIFT) + 1
+    }
+}
+
+#[test]
+fn ligatures_coalesce_two_to_eight_cell_runs_and_contextual_ascii() {
+    let mut rig = Rig::new(TestGrid::new(3, 32, 0));
+    rig.grid.cursor.visible = false;
+    rig.frame.set_ligatures(true);
+    assert!(rig.frame.ligatures());
+    // 2-cell, 3-cell, 8-cell, and contextual ASCII run (foo->bar = 8 cells) plus 10-cell split (8 + 2).
+    rig.grid.write(0, 0, "-> !== ========", Style::default());
+    rig.grid
+        .write(1, 0, "foo->bar 0123456789", Style::default());
+    rig.draw();
+
+    let slot0 = rig.frame.slot_rows().iter().position(|&r| r == 0).unwrap();
+    let row0 = &rig.frame.instances()[slot0 * 32..][..32];
+    // "->" at 0..2
+    assert_eq!(span_of(row0[0].glyph), 2);
+    assert_eq!(row0[1].glyph, 0);
+    // space at 2
+    assert_eq!(row0[2].glyph, 0);
+    // "!==" at 3..6
+    assert_eq!(span_of(row0[3].glyph), 3);
+    assert_eq!(row0[4].glyph, 0);
+    assert_eq!(row0[5].glyph, 0);
+    // "========" at 7..15 (8-cell)
+    assert_eq!(span_of(row0[7].glyph), 8);
+    for c in 8..15 {
+        assert_eq!(row0[c].glyph, 0);
+        assert_eq!(row0[c].fg, row0[7].fg);
+        assert_eq!(row0[c].bg, row0[7].bg);
+    }
+
+    let slot1 = rig.frame.slot_rows().iter().position(|&r| r == 1).unwrap();
+    let row1 = &rig.frame.instances()[slot1 * 32..][..32];
+    // "foo->bar" at 0..8 (8-cell contextual run)
+    assert_eq!(span_of(row1[0].glyph), 8);
+    for c in 1..8 {
+        assert_eq!(row1[c].glyph, 0);
+    }
+    // "0123456789" splits at MAX_SPAN_CELLS (8) into 8 + 2
+    assert_eq!(span_of(row1[9].glyph), 8);
+    assert_eq!(span_of(row1[17].glyph), 2);
+    assert_eq!(row1[18].glyph, 0);
+
+    // Check shelf-packed pixel rects on the requests.
+    let reqs = rig.frame.requests();
+    let by_text = |needle: &str| {
+        reqs.iter()
+            .find(|r| {
+                &rig.frame.arena()[r.text_off as usize..][..r.text_len as usize]
+                    == needle.as_bytes()
+            })
+            .unwrap_or_else(|| panic!("missing request for {needle:?}"))
+    };
+    let r2 = by_text("->");
+    let r3 = by_text("!==");
+    let r8 = by_text("========");
+    let pad_x = METRICS.cell_w.div_ceil(2) as u16;
+    assert_eq!(r2.span, 2);
+    assert_eq!(r2.w, 2 * METRICS.cell_w as u16 + 2 * pad_x);
+    assert_eq!(r2.h, METRICS.cell_h as u16 + 4);
+    assert_eq!(r3.span, 3);
+    assert_eq!(r3.w, 3 * METRICS.cell_w as u16 + 2 * pad_x);
+    assert_eq!(r8.span, 8);
+    assert_eq!(r8.w, 8 * METRICS.cell_w as u16 + 2 * pad_x);
+    // Non-overlapping shelf coordinates.
+    assert!(r3.x >= r2.x + r2.w || r3.y >= r2.y + r2.h);
+}
+
+#[test]
+fn ligatures_split_at_cursor_and_highlight_boundaries_and_evict_cleanly() {
+    let mut rig = Rig::new(TestGrid::new(2, 20, 0));
+    rig.frame.set_ligatures(true);
+    rig.grid.write(0, 0, "=====", Style::default());
+    // Place a bar cursor at column 2 (middle of "=====").
+    rig.grid.cursor = GridCursor {
+        col: 2,
+        line: 0,
+        visible: true,
+        blinking: false,
+        shape: CursorShape::Beam,
+    };
+    rig.draw();
+    let slot0 = rig.frame.slot_rows().iter().position(|&r| r == 0).unwrap();
+    let row0 = &rig.frame.instances()[slot0 * 20..][..20];
+    // cols 0..2 => "==" (span 2), col 2 => "=" (span 1 under cursor), cols 3..5 => "==" (span 2)
+    assert_eq!(span_of(row0[0].glyph), 2);
+    assert_eq!(row0[1].glyph, 0);
+    assert_eq!(span_of(row0[2].glyph), 1);
+    assert_eq!(span_of(row0[3].glyph), 2);
+    assert_eq!(row0[4].glyph, 0);
+
+    // Move cursor to column 3 (and bump grid revision as a terminal cursor move does):
+    // row must rebuild and re-split as "===" (3), "=" (1), "=" (1).
+    rig.grid.cursor.col = 3;
+    rig.grid.write(1, 0, "->", Style::default());
+    assert_eq!(rig.draw(), FrameStatus::Changed);
+    let row0 = &rig.frame.instances()[slot0 * 20..][..20];
+    assert_eq!(span_of(row0[0].glyph), 3);
+    assert_eq!(span_of(row0[3].glyph), 1);
+    assert_eq!(span_of(row0[4].glyph), 1);
+
+    // Selection boundary inside "->": select only col 1 ('>') on row 1.
+    rig.marks
+        .push((rig.grid.origin() + 1, mark(1, 2, MarkKind::Selection)));
+    rig.draw();
+    let slot1 = rig.frame.slot_rows().iter().position(|&r| r == 1).unwrap();
+    let row1 = &rig.frame.instances()[slot1 * 20..][..20];
+    assert_eq!(span_of(row1[0].glyph), 1);
+    assert_eq!(span_of(row1[1].glyph), 1);
+
+    // Atlas eviction under many unique multi-cell runs in a small atlas.
+    let small = Metrics {
+        atlas_px: 128,
+        ..METRICS
+    };
+    let mut evict = Rig::new(TestGrid::new(2, 16, 100));
+    evict.grid.cursor.visible = false;
+    evict.frame = FrameBuilder::new(small, None).expect("metrics");
+    evict.frame.set_ligatures(true);
+    for i in 0..80u32 {
+        evict.grid.print(&format!("r{i:02}->x{i:02}"));
+        evict.frame();
+        assert_eq!(evict.frame.stats().glyphs_dropped, 0);
+    }
+    assert!(
+        evict.frame.atlas_epoch() > 0,
+        "small atlas should evict and advance epoch"
+    );
 }

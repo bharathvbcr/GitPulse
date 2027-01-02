@@ -10,7 +10,9 @@ use waylode_term_core::frame::{CursorLook, FrameBuilder, FrameStatus, Mark, Mark
 use waylode_term_core::grid::{RgbColor, TermGrid};
 use waylode_term_core::theme::{Rgba, Theme};
 use waylode_term_core::view::View;
-use waylode_term_vt::{Event, Found, Mods, Mouse, MouseEvent, MouseKind, Terminal, Unit};
+use waylode_term_vt::{
+    Event, Found, KeyEvent, KeyEventType, Mods, Mouse, MouseEvent, MouseKind, Terminal, Unit,
+};
 
 /// Half a blink, as xterm.js blinks.
 const BLINK_MS: f64 = 600.0;
@@ -59,6 +61,7 @@ pub enum Notice {
         index: i32,
         count: u32,
         range: Option<Range>,
+        invalid: bool,
     },
 }
 
@@ -101,6 +104,7 @@ pub struct Options {
     pub meta_is_alt: bool,
     pub smooth: bool,
     pub mac: bool,
+    pub ligatures: bool,
 }
 
 /// The page's mirror of a pane, as `src/lib/terminal/rust/engine.ts` reads it.
@@ -162,6 +166,7 @@ impl Pane {
                 meta_is_alt: false,
                 smooth: true,
                 mac: false,
+                ligatures: false,
             },
             focused: false,
             drag: Drag::None,
@@ -186,7 +191,7 @@ impl Pane {
 
     /// New cells or a new font: every glyph is asked for again. `false` when no glyph fits.
     pub fn set_metrics(&mut self, cell_w: u32, cell_h: u32, atlas_px: u32) -> bool {
-        let Ok(frame) = FrameBuilder::new(
+        let Ok(mut frame) = FrameBuilder::new(
             Metrics {
                 cell_w,
                 cell_h,
@@ -196,6 +201,7 @@ impl Pane {
         ) else {
             return false;
         };
+        frame.set_ligatures(self.options.ligatures);
         self.frame = Some(frame);
         self.cell = (f64::from(cell_w), f64::from(cell_h));
         self.view.set_cell_height(f64::from(cell_h));
@@ -247,6 +253,9 @@ impl Pane {
 
     pub fn set_options(&mut self, options: Options, history: usize) {
         self.options = options;
+        if let Some(frame) = &mut self.frame {
+            frame.set_ligatures(options.ligatures);
+        }
         self.term.set_history(history);
     }
 
@@ -461,12 +470,18 @@ impl Pane {
     }
 
     pub fn key(&mut self, key: &str, code: &str, mods: Mods, now: f64) -> bool {
+        self.key_event(KeyEvent::press(key, code, mods), now)
+    }
+
+    pub fn key_event(&mut self, event: KeyEvent<'_>, now: f64) -> bool {
         self.out.clear();
         let taken = self
             .term
-            .key(key, code, mods, self.options.meta_is_alt, &mut self.out);
+            .key_event(event, self.options.meta_is_alt, &mut self.out);
         if taken {
-            self.typed(now);
+            if event.event_type != KeyEventType::Release {
+                self.typed(now);
+            }
             self.send();
         }
         taken
@@ -780,15 +795,23 @@ impl Pane {
         case_sensitive: bool,
         backwards: bool,
         incremental: bool,
+        regex: bool,
+        whole_word: bool,
         now: f64,
     ) {
         let Found {
             index,
             count,
             range: found,
-        } = self
-            .term
-            .find(query, case_sensitive, backwards, incremental);
+            invalid,
+        } = self.term.find(
+            query,
+            case_sensitive,
+            backwards,
+            incremental,
+            regex,
+            whole_word,
+        );
         if let Some((row, ..)) = found {
             self.view
                 .reveal_line(&self.term, row as i32 - self.history());
@@ -798,6 +821,7 @@ impl Pane {
             index,
             count,
             range: found.map(range),
+            invalid,
         });
     }
 
@@ -965,7 +989,9 @@ impl Pane {
         };
         let flags = i32::from(self.term.alt_screen())
             | i32::from(modes.bracketed_paste) << 1
-            | i32::from(modes.app_cursor) << 2;
+            | i32::from(modes.app_cursor) << 2
+            | i32::from(modes.kitty_keyboard & 0x1f) << 3
+            | i32::from(modes.modify_other_keys & 0x03) << 8;
         State([
             self.term.columns() as i32,
             self.term.screen_rows() as i32,

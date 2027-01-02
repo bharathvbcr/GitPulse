@@ -5,8 +5,8 @@
 
 //! What each control character and escape sequence does.
 //!
-//! The set is xterm.js's under the app's options: window reports, the kitty protocols and
-//! win32 input are off there, so they are ignored and not answered here either.
+//! Covers xterm.js's set plus the progressive Kitty keyboard protocol (`CSI ?/>/</= u`) and
+//! xterm `modifyOtherKeys` (`CSI > 4 ; m` / `CSI ? 4 m`).
 
 use waylode_term_core::grid::CursorShape;
 
@@ -44,6 +44,8 @@ keys! {
     DECRST = b"?l"; SGR = b"m"; DSR = b"n"; DECDSR = b"?n"; DECSTR = b"!p"; XTVERSION = b">q";
     DECSCUSR = b" q"; DECSTBM = b"r"; SCOSC = b"s"; SCORC = b"u"; DECIC = b"'}"; DECDC = b"'~";
     DECSCA = b"\"q"; DECRQM = b"$p"; DECRQM_PRIVATE = b"?$p";
+    KITTY_QUERY = b"?u"; KITTY_PUSH = b">u"; KITTY_POP = b"<u"; KITTY_SET = b"=u";
+    XTMODKEYS = b">m"; XTQMODKEYS = b"?m";
 }
 
 impl Handler for Screen {
@@ -302,6 +304,39 @@ impl Screen {
                 _ => {}
             },
             DECRQM | DECRQM_PRIVATE => self.report_mode(params.first(), key == DECRQM_PRIVATE),
+            KITTY_QUERY => {
+                let flags = self.kitty_flags();
+                self.reply(format!("\x1b[?{flags}u").as_bytes());
+            }
+            KITTY_PUSH => {
+                let flags = params.first().max(0) as u8;
+                self.kitty_push(flags);
+            }
+            KITTY_POP => self.kitty_pop(count),
+            KITTY_SET => {
+                let flags = params.first().max(0) as u8;
+                let mode = if params.len() >= 2 && params.get(1) != 0 {
+                    params.get(1)
+                } else {
+                    1
+                };
+                self.kitty_set(flags, mode);
+            }
+            XTMODKEYS => {
+                if params.first() == 4 {
+                    if params.len() < 2 {
+                        self.flags.modify_other_keys = 0;
+                    } else if let mode @ 0..=2 = params.get(1) {
+                        self.flags.modify_other_keys = mode as u8;
+                    }
+                } else if params.len() == 1 && params.first() == 0 {
+                    self.flags.modify_other_keys = 0;
+                }
+            }
+            XTQMODKEYS if params.first() == 4 => {
+                let mode = self.flags.modify_other_keys;
+                self.reply(format!("\x1b[>4;{mode}m").as_bytes());
+            }
             _ => {}
         }
     }
@@ -368,6 +403,7 @@ impl Screen {
                 self.update = Some(self.updates);
                 self.update_untouched = true;
             }
+            2027 => self.flags.grapheme_clustering = on,
             2031 => self.flags.color_reports = on,
             _ => {}
         }
@@ -401,6 +437,7 @@ impl Screen {
             (_, 47 | 1047 | 1049) => state(self.alt),
             (_, 2004) => state(self.flags.bracketed_paste),
             (_, 2026) => state(self.update.is_some()),
+            (_, 2027) => state(self.flags.grapheme_clustering),
             _ => 0,
         };
         let marker = if private { "?" } else { "" };

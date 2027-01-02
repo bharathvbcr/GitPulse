@@ -64,9 +64,10 @@ pub async fn cmd_browser_open(
     validate_id(&id)?;
     bounds.validate()?;
     let url = loadable(&url, policy::reach())?;
-    // wry reports no failed navigation, so whether anything answers there is
-    // asked first, and said before the load (`browser::unreachable_event`).
-    // A check that could not run says nothing.
+    // Loopback URLs are probed before the load (`browser::unreachable_event`)
+    // so closed local dev servers surface immediately; external URLs skip
+    // probing and rely on WKNavigationDelegate load errors. A check that could
+    // not run says nothing.
     let unreachable = {
         let (id, url) = (id.clone(), url.clone());
         crate::commands::off_thread(move || {
@@ -108,9 +109,10 @@ pub async fn cmd_browser_set_visible(
 pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
     validate_id(&id)?;
     let url = loadable(&url, policy::reach())?;
-    // wry reports no failed navigation, so whether anything answers there is
-    // asked first, and said before the load (`browser::unreachable_event`).
-    // A check that could not run says nothing.
+    // Loopback URLs are probed before the load (`browser::unreachable_event`)
+    // so closed local dev servers surface immediately; external URLs skip
+    // probing and rely on WKNavigationDelegate load errors. A check that could
+    // not run says nothing.
     let unreachable = {
         let (id, url) = (id.clone(), url.clone());
         crate::commands::off_thread(move || {
@@ -499,6 +501,24 @@ mod tests {
             let load = body.find("on_main_thread(").expect("the load");
             assert!(report < load, "imp::{name} says it only after the load");
         }
+        // Pre-load probing only runs for loopback URLs; external URLs return None
+        // immediately without requiring remote TCP probes.
+        assert_eq!(
+            super::super::unreachable_event("t1", "https://nonexistent.example.invalid/"),
+            None
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        crate::test_support::wait_refused(addr);
+        let closed_url = format!("http://127.0.0.1:{}/", addr.port());
+        assert_eq!(
+            super::super::unreachable_event("t1", &closed_url),
+            Some(super::super::PaneEvent {
+                id: "t1".into(),
+                event: super::super::PageEvent::Unreachable { url: closed_url },
+            })
+        );
     }
 
     #[test]

@@ -132,15 +132,47 @@ exports! {
     /// `bracketed`: how the page thinks the program takes it. 0 when that is wrong, and nothing was pasted.
     fn pane_paste(pane, bytes: len, bracketed: u32, now: f64) -> u32 { u32::from(pane.paste(text(bytes), bracketed != 0, now)) }
 
-    /// `flags`: 1 case-sensitive, 2 backwards, 4 incremental.
+    /// `flags`: 1 case-sensitive, 2 backwards, 4 incremental, 8 regex, 16 whole-word.
     fn pane_find(pane, bytes: len, flags: u32, now: f64) {
-        pane.find(text(bytes), flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, now);
+        pane.find(
+            text(bytes),
+            flags & 1 != 0,
+            flags & 2 != 0,
+            flags & 4 != 0,
+            flags & 8 != 0,
+            flags & 16 != 0,
+            now,
+        );
     }
 
-    /// The scratch buffer holds the key's name, `key_len` bytes, then its code.
-    fn pane_key(pane, bytes: len, key_len: usize, mods: u32, now: f64) -> u32 {
-        let (key, code) = bytes.split_at(key_len.min(bytes.len()));
-        u32::from(pane.key(text(key), text(code), mods_of(mods), now))
+    /// The scratch buffer holds `key` (`key_len` bytes), `code` (`code_len` bytes), and associated
+    /// UTF-8 `text` (remaining bytes). `mods` bits 0..4 hold `Mods`, bits 4..6 hold `KeyEventType`
+    /// (0 or 1 = press, 2 = repeat, 3 = release).
+    fn pane_key(
+        pane,
+        bytes: len,
+        key_len: usize,
+        code_len: usize,
+        mods: u32,
+        shifted_key: u32,
+        base_layout_key: u32,
+        now: f64
+    ) -> u32 {
+        let key_end = key_len.min(bytes.len());
+        let code_end = key_end.saturating_add(code_len).min(bytes.len());
+        let key = text(&bytes[..key_end]);
+        let code = text(&bytes[key_end..code_end]);
+        let assoc_text = text(&bytes[code_end..]);
+        let event = waylode_term_vt::KeyEvent {
+            key,
+            code,
+            mods: mods_of(mods & 0x0f),
+            event_type: waylode_term_vt::KeyEventType::from_u8(((mods >> 4) & 0x03) as u8),
+            shifted_key,
+            base_layout_key,
+            text: assoc_text,
+        };
+        u32::from(pane.key_event(event, now))
     }
 }
 
@@ -162,9 +194,17 @@ exports! { plain
 
     fn pane_metrics(pane, cell_w: u32, cell_h: u32, atlas_px: u32) -> u32 { u32::from(pane.set_metrics(cell_w, cell_h, atlas_px)) }
 
-    /// `flags`: 1 Option/Alt is Meta, 2 smooth wheel, 4 a Mac.
+    /// `flags`: 1 Option/Alt is Meta, 2 smooth wheel, 4 a Mac, 8 programming font ligatures.
     fn pane_options(pane, flags: u32, history: usize) {
-        pane.set_options(Options { meta_is_alt: flags & 1 != 0, smooth: flags & 2 != 0, mac: flags & 4 != 0 }, history);
+        pane.set_options(
+            Options {
+                meta_is_alt: flags & 1 != 0,
+                smooth: flags & 2 != 0,
+                mac: flags & 4 != 0,
+                ligatures: flags & 8 != 0,
+            },
+            history,
+        );
     }
 
     fn pane_focus(pane, focused: u32, now: f64) { pane.set_focus(focused != 0, now) }
@@ -346,7 +386,14 @@ pub unsafe extern "C" fn pane_events(pane: *mut Pane) -> usize {
                     index,
                     count,
                     range,
-                } => (8, *index, *count as i32, *range, &[]),
+                    invalid,
+                } => (
+                    8,
+                    *index,
+                    *count as i32,
+                    *range,
+                    if *invalid { &[1] } else { &[] },
+                ),
             };
             for value in [kind, a, b, i32::from(range.is_some())] {
                 word(&mut io.out, value);
