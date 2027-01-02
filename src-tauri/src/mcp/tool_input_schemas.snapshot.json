@@ -3,37 +3,68 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
+      "cursor": {
+        "additionalProperties": false,
+        "properties": {
+          "after_symbol": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "depth": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "generation_id": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_limit": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "depth"
+        ],
+        "type": "object"
+      },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
+      "min_rung": {
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "targets": {
-        "description": "Symbols or file paths (max 16) (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
-        "maxItems": 16,
+        "maxItems": 512,
         "minItems": 1,
         "type": "array"
       }
@@ -48,43 +79,60 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
+      "language": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
       "languages": {
-        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
         "items": {
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
+      "min_rung": {
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "path": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
       "paths": {
-        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 32,
+        "minItems": 1,
         "type": "array"
       },
       "query": {
-        "description": "A plain-language question or description of behaviour. (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -100,27 +148,54 @@
     "additionalProperties": false,
     "properties": {
       "at": {
-        "description": "An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. Give this or `since`, never both. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       },
+      "budget": {
+        "maximum": 100000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "cursor": {
+        "additionalProperties": false,
+        "properties": {
+          "after_symbol": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "depth": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "generation_id": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_limit": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "depth"
+        ],
+        "type": "object"
+      },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "since": {
-        "description": "The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both. (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       }
     },
@@ -133,13 +208,11 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
-      "kind": {
-        "description": "Only this kind: `exact` (the same code), `structural` (the same shape, other names) or `near` (small edits apart). Omit for all.",
+      "clone_kind": {
         "enum": [
           "exact",
           "structural",
@@ -148,20 +221,60 @@
         "maxLength": 32,
         "type": "string"
       },
+      "cross_file_only": {
+        "type": "boolean"
+      },
+      "delta": {
+        "type": "boolean"
+      },
+      "granularity": {
+        "enum": [
+          "symbols",
+          "blocks",
+          "all"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "include_tests": {
+        "type": "boolean"
+      },
+      "min_confidence": {
+        "maximum": 1,
+        "minimum": 0,
+        "type": "number"
+      },
       "min_nodes": {
-        "description": "Leave out groups whose smallest member has fewer syntax nodes than this",
         "maximum": 4294967295,
         "minimum": 1,
         "type": "integer"
       },
+      "min_similarity": {
+        "maximum": 1,
+        "minimum": 0,
+        "type": "number"
+      },
       "path": {
-        "description": "Only groups holding a symbol from this repository-relative file or directory; one the index does not hold is refused (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
+      "paths": {
+        "items": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array"
+      },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "since": {
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -176,13 +289,91 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
+      "delta": {
+        "type": "boolean"
+      },
+      "kind": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "kinds": {
+        "items": {
+          "enum": [
+            "file",
+            "module",
+            "class",
+            "struct",
+            "enum",
+            "interface",
+            "trait",
+            "function",
+            "method",
+            "field",
+            "variable",
+            "route",
+            "endpoint",
+            "eventsubscriber",
+            "markupanchor",
+            "stylerule",
+            "macro",
+            "dependency",
+            "subsystem",
+            "community"
+          ],
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "type": "array"
+      },
+      "language": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "languages": {
+        "items": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "type": "array"
+      },
+      "min_confidence": {
+        "maximum": 1,
+        "minimum": 0,
+        "type": "number"
+      },
+      "path": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "paths": {
+        "items": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array"
+      },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "since": {
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -196,34 +387,47 @@
   "devmap_dependencies": {
     "additionalProperties": false,
     "properties": {
+      "access_modes": {
+        "items": {
+          "enum": [
+            "read",
+            "write",
+            "read_write",
+            "unrecorded"
+          ],
+          "maxLength": 32,
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "type": "array"
+      },
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "target": {
-        "description": "File or symbol whose dependencies to read (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       }
     },
@@ -237,82 +441,156 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
+      "cursor": {
+        "additionalProperties": false,
+        "properties": {
+          "after_symbol": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "depth": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "generation_id": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_limit": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "depth"
+        ],
+        "type": "object"
+      },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "kind": {
-        "description": "One symbol kind; same as a single entry of kinds (at most 64 characters)",
+        "enum": [
+          "file",
+          "module",
+          "class",
+          "struct",
+          "enum",
+          "interface",
+          "trait",
+          "function",
+          "method",
+          "field",
+          "variable",
+          "route",
+          "endpoint",
+          "eventsubscriber",
+          "markupanchor",
+          "stylerule",
+          "macro",
+          "dependency",
+          "subsystem",
+          "community"
+        ],
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "kinds": {
-        "description": "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed (each item at most 64 characters)",
         "items": {
+          "enum": [
+            "file",
+            "module",
+            "class",
+            "struct",
+            "enum",
+            "interface",
+            "trait",
+            "function",
+            "method",
+            "field",
+            "variable",
+            "route",
+            "endpoint",
+            "eventsubscriber",
+            "markupanchor",
+            "stylerule",
+            "macro",
+            "dependency",
+            "subsystem",
+            "community"
+          ],
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "language": {
-        "description": "One language; same as a single entry of languages (at most 64 characters)",
-        "maxLength": 64,
+        "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "languages": {
-        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
         "items": {
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "limit": {
-        "description": "Maximum definitions to return (default 20)",
         "maximum": 100,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
+      "min_rung": {
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
       "path": {
-        "description": "One path prefix; same as a single entry of paths (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "paths": {
-        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 32,
+        "minItems": 1,
         "type": "array"
       },
       "query": {
-        "description": "Symbol name or fragment (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -327,40 +605,83 @@
   "devmap_impact": {
     "additionalProperties": false,
     "properties": {
+      "access_modes": {
+        "items": {
+          "enum": [
+            "read",
+            "write",
+            "read_write",
+            "unrecorded"
+          ],
+          "maxLength": 32,
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "type": "array"
+      },
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
+      "cursor": {
+        "additionalProperties": false,
+        "properties": {
+          "after_symbol": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "depth": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "generation_id": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_limit": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "depth"
+        ],
+        "type": "object"
+      },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
+      "layers": {
+        "type": "boolean"
+      },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "target": {
-        "description": "Symbol or file path (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       }
     },
@@ -373,35 +694,53 @@
   "devmap_neighbors": {
     "additionalProperties": false,
     "properties": {
+      "access_modes": {
+        "items": {
+          "enum": [
+            "read",
+            "write",
+            "read_write",
+            "unrecorded"
+          ],
+          "maxLength": 32,
+          "type": "string"
+        },
+        "maxItems": 4,
+        "minItems": 1,
+        "type": "array"
+      },
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
+      "min_rung": {
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "targets": {
-        "description": "Symbols or file paths (max 16) (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
@@ -419,24 +758,24 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "content": {
-        "description": "Proposed full replacement content (at most 1048576 characters)",
         "maxLength": 1048576,
         "type": "string"
       },
       "file": {
-        "description": "Repository-relative path being edited (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       },
+      "min_confidence": {
+        "maximum": 1,
+        "minimum": 0,
+        "type": "number"
+      },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -453,67 +792,110 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "kind": {
-        "description": "One symbol kind; same as a single entry of kinds (at most 64 characters)",
+        "enum": [
+          "file",
+          "module",
+          "class",
+          "struct",
+          "enum",
+          "interface",
+          "trait",
+          "function",
+          "method",
+          "field",
+          "variable",
+          "route",
+          "endpoint",
+          "eventsubscriber",
+          "markupanchor",
+          "stylerule",
+          "macro",
+          "dependency",
+          "subsystem",
+          "community"
+        ],
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "kinds": {
-        "description": "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed (each item at most 64 characters)",
         "items": {
+          "enum": [
+            "file",
+            "module",
+            "class",
+            "struct",
+            "enum",
+            "interface",
+            "trait",
+            "function",
+            "method",
+            "field",
+            "variable",
+            "route",
+            "endpoint",
+            "eventsubscriber",
+            "markupanchor",
+            "stylerule",
+            "macro",
+            "dependency",
+            "subsystem",
+            "community"
+          ],
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "language": {
-        "description": "One language; same as a single entry of languages (at most 64 characters)",
-        "maxLength": 64,
+        "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "languages": {
-        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
         "items": {
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "path": {
-        "description": "One path prefix; same as a single entry of paths (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "paths": {
-        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 32,
+        "minItems": 1,
         "type": "array"
       },
       "query": {
-        "description": "Symbol name or prefix (at most 4096 characters)",
+        "maxLength": 4096,
+        "type": "string"
+      },
+      "repo_path": {
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
+      "semantic": {
+        "type": "boolean"
       }
     },
     "required": [
@@ -525,11 +907,16 @@
   "devmap_status": {
     "additionalProperties": false,
     "properties": {
+      "no_freshness_walk": {
+        "type": "boolean"
+      },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "summary": {
+        "type": "boolean"
       }
     },
     "required": [
@@ -541,52 +928,46 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
-        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "from": {
-        "description": "Origin symbol or file (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "to": {
-        "description": "Destination symbol or file (at most 4096 characters)",
         "maxLength": 4096,
-        "minLength": 1,
         "type": "string"
       }
     },
     "required": [
       "repo_path",
-      "from",
-      "to"
+      "from"
     ],
     "type": "object"
   },
@@ -2069,7 +2450,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -3019,7 +3400,7 @@
       },
       "cursor": {
         "description": "Where to continue. Oldest first (the default): return events with an id greater than this; 0 (the default) starts at the beginning of history. With order \"desc\": return events with an id less than this; omit it to start at the newest event.",
-        "maximum": 9223372036854775807,
+        "maximum": 9223372036854776000,
         "minimum": 0,
         "type": "integer"
       },

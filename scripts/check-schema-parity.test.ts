@@ -14,7 +14,9 @@ import {
   SCHEMAS,
   SERVE_CONTRACT,
   SIDECAR_MANIFEST_GOLDEN,
+  compareDevmapInputSchemas,
   contractRow,
+  devmapInputSchemasRow,
   devmapReading,
   gitpulseToolNames,
   jarvisPin,
@@ -504,15 +506,14 @@ describe("parseArgs", () => {
 });
 
 describe("devmap tool-list row", () => {
-  const UPSTREAM_SRC = `
-const TOOLS: &[(&str, &str)] = &[
-    ("devmap_status", "status"),
-    // ("devmap_commented", "commented"),
-    ("devmap_search", "search"),
-    ("devmap_ask", "ask"),
-];
-pub const TOOL_NAMES: &[&str] = &{ [] };
-`;
+  const UPSTREAM_SCHEMA = JSON.stringify({
+    schema_version: 1,
+    tools: [
+      { name: "devmap_status", inputSchema: { type: "object", properties: {} } },
+      { name: "devmap_search", inputSchema: { type: "object", properties: {} } },
+      { name: "devmap_ask", inputSchema: { type: "object", properties: {} } },
+    ],
+  });
   const GITPULSE_SRC = `
 /// "devmap_doc" is prose.
 pub const TOOL_NAMES: &[&str] = &[
@@ -530,27 +531,27 @@ pub const TOOL_NAMES: &[&str] = &[
     readFileSync(fileURLToPath(new URL("../src-tauri/src/mcp/devmap_parity.rs", import.meta.url)), "utf8"),
   );
   // A fixture upstream built from the real list plus tools GitPulse does not serve.
-  const upstreamFixture = `const TOOLS: &[(&str, &str)] = &[${[...(realNames ?? []), "devmap_not_served_here"]
-    .map((n) => `("${n}", "x"),`)
-    .join("")}];`;
-
-  it("parses upstream's TOOLS table and skips commented entries", () => {
-    expect(upstreamToolNames(UPSTREAM_SRC)).toEqual(["devmap_status", "devmap_search", "devmap_ask"]);
+  const upstreamFixture = JSON.stringify({
+    schema_version: 1,
+    tools: [...(realNames ?? []), "devmap_not_served_here"].map((name) => ({ name })),
   });
-  it("parses upstream's ToolDef table, whose entries carry nested slices", () => {
-    const toolDefs = `const TOOLS: &[ToolDef] = &[
-    ToolDef { name: "devmap_status", cmd: "status", narrowing_params: &["summary"], budget_note: None },
-    // ToolDef { name: "devmap_commented", cmd: "x", narrowing_params: &[] },
-    ToolDef { name: "devmap_search", cmd: "search", blurb: "a ] in a string", narrowing_params: &["budget", "paths"] },
-];
-pub const TOOL_NAMES: &[&str] = &[];`;
-    expect(upstreamToolNames(toolDefs)).toEqual(["devmap_status", "devmap_search"]);
+
+  it("parses upstream's devmap.mcp.schema.json tools array", () => {
+    expect(upstreamToolNames(UPSTREAM_SCHEMA)).toEqual(["devmap_status", "devmap_search", "devmap_ask"]);
+  });
+  it("parses Waylode's vendored contracts/devmap.mcp.schema.json cleanly", () => {
+    const vendored = readFileSync(fileURLToPath(new URL("../contracts/devmap.mcp.schema.json", import.meta.url)), "utf8");
+    const names = upstreamToolNames(vendored);
+    expect(names).not.toBeNull();
+    expect(names?.length).toBeGreaterThanOrEqual(39);
   });
   it("parses GitPulse's TOOL_NAMES and skips doc comments", () => {
     expect(gitpulseToolNames(GITPULSE_SRC)).toEqual(["devmap_search", "devmap_status"]);
   });
-  it("returns null when there is no list", () => {
-    expect(upstreamToolNames("fn main() {}")).toBeNull();
+  it("returns null when JSON is invalid or has no tools array", () => {
+    expect(upstreamToolNames("not json")).toBeNull();
+    expect(upstreamToolNames(JSON.stringify({ tools: [] }))).toBeNull();
+    expect(upstreamToolNames(JSON.stringify({ tools: [{ name: "" }] }))).toBeNull();
     expect(gitpulseToolNames("const TOOL_NAMES: &[&str] = &[];")).toBeNull();
   });
 
@@ -564,7 +565,9 @@ pub const TOOL_NAMES: &[&str] = &[];`;
     }
   });
   it("matches GitPulse's real list against the fixture upstream", () => {
-    expect(toolNamesRowAt("/nowhere", REV, shown(upstreamFixture)).verdict).toBe("match");
+    const row = toolNamesRowAt("/nowhere", REV, shown(upstreamFixture));
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain(`${(realNames ?? []).length} of upstream's ${(realNames ?? []).length + 1} tools`);
   });
 
   it("passes a subset, whatever the order", () => {
@@ -587,7 +590,7 @@ pub const TOOL_NAMES: &[&str] = &[];`;
   });
 
   it("is unverifiable when the vendored rev names no commit", () => {
-    expect(toolNamesRowAt("/nowhere", null, shown(UPSTREAM_SRC)).verdict).toBe("unverifiable");
+    expect(toolNamesRowAt("/nowhere", null, shown(UPSTREAM_SCHEMA)).verdict).toBe("unverifiable");
   });
   it("is unverifiable when git cannot show the file at the rev", () => {
     const fail = ((..._a: unknown[]) => ({ status: 128, stdout: "", stderr: "fatal: bad object" }) as never) as never;
@@ -595,8 +598,138 @@ pub const TOOL_NAMES: &[&str] = &[];`;
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toContain("bad object");
   });
-  it("is unverifiable when the file at the rev has no TOOLS table", () => {
-    expect(toolNamesRowAt("/nowhere", REV, shown("fn x() {}")).verdict).toBe("unverifiable");
+  it("is unverifiable when the file at the rev has no tools array", () => {
+    expect(toolNamesRowAt("/nowhere", REV, shown("{}")).verdict).toBe("unverifiable");
+  });
+});
+
+describe("devmap_* input schema parity", () => {
+  const sampleContract = {
+    schema_version: 1,
+    tools: [
+      {
+        name: "devmap_clones",
+        inputSchema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            budget: { type: "integer", minimum: 1, maximum: 100000 },
+            clone_kind: { type: "string", enum: ["exact", "renamed", "near", "all"] },
+            min_similarity: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+          },
+          required: [],
+        },
+      },
+      {
+        name: "devmap_trace",
+        inputSchema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            from: { type: "string", maxLength: 512 },
+            to: { type: "string", maxLength: 512 },
+          },
+          required: ["from"],
+        },
+      },
+      {
+        name: "devmap_affected_tests",
+        inputSchema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            targets: { type: "array", items: { type: "string", maxLength: 1024 }, minItems: 1, maxItems: 512 },
+          },
+          required: ["targets"],
+        },
+      },
+    ],
+  };
+
+  function alignedSnapshot() {
+    return {
+      devmap_clones: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          repo_path: { type: "string", maxLength: 4096 },
+          budget: { type: "integer", minimum: 1, maximum: 100000 },
+          clone_kind: { type: "string", enum: ["exact", "renamed", "near", "all"], maxLength: 7 },
+          min_similarity: { type: "number", minimum: 0, maximum: 1 },
+        },
+        required: ["repo_path"],
+      },
+      devmap_trace: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          repo_path: { type: "string", maxLength: 4096 },
+          from: { type: "string", maxLength: 512 },
+          to: { type: "string", maxLength: 512 },
+        },
+        required: ["repo_path", "from"],
+      },
+      devmap_affected_tests: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          repo_path: { type: "string", maxLength: 4096 },
+          targets: { type: "array", items: { type: "string", maxLength: 1024 }, minItems: 1, maxItems: 512 },
+        },
+        required: ["repo_path", "targets"],
+      },
+      non_devmap_tool: {
+        type: "object",
+        additionalProperties: false,
+        properties: { budget: { type: "integer", minimum: 1, maximum: 200000 } },
+        required: [],
+      },
+    };
+  }
+
+  it("matches when all devmap_* input schemas align with canonical contract", () => {
+    expect(compareDevmapInputSchemas(alignedSnapshot(), sampleContract)).toEqual([]);
+  });
+
+  it("flags a renamed property such as clone_kind -> kind", () => {
+    const snap = alignedSnapshot();
+    const { clone_kind, ...rest } = snap.devmap_clones.properties;
+    snap.devmap_clones.properties = { ...rest, kind: clone_kind } as never;
+    const diffs = compareDevmapInputSchemas(snap, sampleContract);
+    expect(diffs.some((d) => d.includes("devmap_clones: missing property clone_kind"))).toBe(true);
+    expect(diffs.some((d) => d.includes("devmap_clones: unexpected property kind"))).toBe(true);
+  });
+
+  it("flags enum drift, required drift, budget.maximum drift, and targets.maxItems drift", () => {
+    const snap = alignedSnapshot();
+    snap.devmap_clones.properties.clone_kind.enum = ["exact", "near"];
+    snap.devmap_clones.properties.budget.maximum = 200000;
+    snap.devmap_trace.required = ["repo_path", "from", "to"];
+    snap.devmap_affected_tests.properties.targets.maxItems = 16;
+    const diffs = compareDevmapInputSchemas(snap, sampleContract);
+    expect(diffs.some((d) => d.includes("devmap_clones.clone_kind: enum"))).toBe(true);
+    expect(diffs.some((d) => d.includes("devmap_clones.budget: maximum"))).toBe(true);
+    expect(diffs.some((d) => d.includes("devmap_trace: required"))).toBe(true);
+    expect(diffs.some((d) => d.includes("devmap_affected_tests.targets: maxItems"))).toBe(true);
+  });
+
+  it("devmapInputSchemasRow returns match on aligned files, stale on drift, and absent when contractPath is null", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-devmap-schemas-"));
+    tempDirs.push(dir);
+    const snapPath = path.join(dir, "snapshot.json");
+    const contractPath = path.join(dir, "devmap.mcp.schema.json");
+    writeFileSync(snapPath, JSON.stringify(alignedSnapshot()));
+    writeFileSync(contractPath, JSON.stringify(sampleContract));
+
+    expect(devmapInputSchemasRow({ reader: "r", snapshotPath: snapPath, contractPath }).verdict).toBe("match");
+    expect(devmapInputSchemasRow({ reader: "r", snapshotPath: snapPath, contractPath: null }).verdict).toBe("absent");
+
+    const drifted = alignedSnapshot();
+    drifted.devmap_clones.properties.budget.maximum = 200000;
+    writeFileSync(snapPath, JSON.stringify(drifted));
+    const stale = devmapInputSchemasRow({ reader: "r", snapshotPath: snapPath, contractPath });
+    expect(stale.verdict).toBe("stale");
+    expect(stale.detail).toContain("devmap_clones.budget: maximum");
   });
 });
 
