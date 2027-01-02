@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use crate::codeintel::{NameQueryOptions, WalkBounds, MCP_DEFAULT_WALK_DEPTH};
 
 use super::validate::{tool_args, Spec, ToolArgs, Unit};
-use super::{budget_spec, parse, path_spec, repo_spec, tool, BudgetArgs, RepoArgs, MAX_ARG_CHARS};
+use super::{parse, path_spec, repo_spec, tool, MAX_ARG_CHARS};
 
 /// The `devmap_*` tools Waylode serves: a subset of
 /// `devmap_serve::mcp::TOOL_NAMES` (upstream publishes more), listed in the
@@ -50,6 +50,26 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_blast",
 ];
 
+/// Canonical token budget ceiling for `devmap_*` tools (`devmap.mcp.schema.json`).
+pub const DEVMAP_BUDGET_MAX: u32 = 100_000;
+
+/// Canonical maximum targets accepted by `devmap_affected_tests`
+/// (`DevCouncil` commit `167f3bfd9` / `devmap.mcp.schema.json`).
+/// `devmap_neighbors` remains capped at [`crate::codeintel::MAX_NEIGHBOR_TARGETS`] (16).
+pub const MAX_AFFECTED_TEST_TARGETS: usize = 512;
+
+const ACCESS_MODE_LABELS: &[&str] = &["read", "write", "read_write", "unrecorded"];
+const CLONE_KIND_LABELS: &[&str] = &["exact", "structural", "near"];
+const CLONE_GRANULARITY_LABELS: &[&str] = &["symbols", "blocks", "all"];
+
+fn devmap_budget_spec() -> Spec {
+    Spec::int(
+        "Maximum tokens of results (1 to 100000)",
+        1,
+        u64::from(DEVMAP_BUDGET_MAX),
+    )
+}
+
 fn depth_spec() -> Spec {
     Spec::int(
         "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
@@ -67,51 +87,119 @@ fn confidence_spec() -> Spec {
 }
 
 fn min_rung_spec() -> Spec {
-    path_spec("Optional minimum resolution rung")
+    Spec::one_of(
+        "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        devmap_query::RUNG_LABELS,
+    )
 }
 
-fn targets_spec() -> Spec {
+fn access_modes_spec() -> Spec {
+    Spec::enum_array(
+        "Optional access-mode filter (`read`, `write`, `read_write`, `unrecorded`)",
+        1,
+        ACCESS_MODE_LABELS.len(),
+        ACCESS_MODE_LABELS,
+        None,
+        32,
+    )
+}
+
+fn arg_chars_spec(desc: &'static str) -> Spec {
+    Spec::chars(desc, 0, MAX_ARG_CHARS as usize)
+}
+
+fn neighbor_targets_spec() -> Spec {
     Spec::StrArray {
         desc: "Symbols or file paths (max 16)",
         min_items: 1,
         max_items: crate::codeintel::MAX_NEIGHBOR_TARGETS,
-        item_min: 1,
+        item_min: 0,
         item_max: MAX_ARG_CHARS as usize,
         unit: Unit::Chars,
     }
 }
 
-// Argument structs for the tools whose shape is their own. The ones shared with
-// the `gitpulse_*` surface (`RepoArgs`, `BudgetArgs`) live in the
-// parent module.
+fn affected_targets_spec() -> Spec {
+    Spec::StrArray {
+        desc: "Symbols, file paths, or `file::symbol` IDs the change touches (max 512)",
+        min_items: 1,
+        max_items: MAX_AFFECTED_TEST_TARGETS,
+        item_min: 0,
+        item_max: MAX_ARG_CHARS as usize,
+        unit: Unit::Chars,
+    }
+}
+
+tool_args! {
+    /// Deterministic pagination cursor for layered blast-band queries.
+    pub(super) struct CursorArgs {
+        depth: usize = Spec::int("1-based depth band to resume from", 1, u64::from(u32::MAX)),
+        after_symbol: Option<String> = arg_chars_spec("Exclusive lower bound: resume strictly after this symbol within `depth`"),
+        page_limit: Option<usize> = Spec::int("Maximum symbols to include per band on this page", 1, u64::from(u32::MAX)),
+        generation_id: Option<u32> = Spec::int("Store generation ID that produced this cursor", 0, u64::from(u32::MAX)),
+    }
+}
+
+impl CursorArgs {
+    fn to_blast_cursor(&self) -> devmap_query::BlastBandCursor {
+        devmap_query::BlastBandCursor {
+            depth: self.depth,
+            after_symbol: self.after_symbol.clone(),
+            page_limit: self.page_limit,
+            generation_id: self.generation_id,
+        }
+    }
+}
+
+fn cursor_spec() -> Spec {
+    Spec::Obj {
+        desc: "Optional deterministic pagination cursor from a prior paginated response",
+        schema: CursorArgs::object_schema,
+    }
+}
+
+// Argument structs for all 13 `devmap_*` tools, aligned with canonical
+// `devmap.mcp.schema.json` (plus Waylode's required `repo_path`).
+
+tool_args! {
+    pub(super) struct StatusArgs {
+        repo_path: String = repo_spec(),
+        no_freshness_walk: Option<bool> = Spec::flag("Skip the whole-tree filesystem freshness walk"),
+        summary: Option<bool> = Spec::flag("Return a compact summary status without verbose coverage-gap details"),
+    }
+}
 
 tool_args! {
     pub(super) struct DependenciesArgs {
         repo_path: String = repo_spec(),
-        target: String = path_spec("File or symbol whose dependencies to read"),
-        budget: Option<u32> = budget_spec(),
+        target: String = arg_chars_spec("File or symbol whose dependencies to read"),
+        budget: Option<u32> = devmap_budget_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
+        access_modes: Option<Vec<String>> = access_modes_spec(),
     }
 }
 
 tool_args! {
     pub(super) struct ImpactArgs {
         repo_path: String = repo_spec(),
-        target: String = path_spec("Symbol or file path"),
-        budget: Option<u32> = budget_spec(),
+        target: String = arg_chars_spec("Symbol or file path"),
+        budget: Option<u32> = devmap_budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
+        access_modes: Option<Vec<String>> = access_modes_spec(),
+        layers: Option<bool> = Spec::flag("Return depth-layered blast bands instead of flat edges"),
+        cursor: Option<Box<CursorArgs>> = cursor_spec(),
     }
 }
 
 tool_args! {
     pub(super) struct TraceArgs {
         repo_path: String = repo_spec(),
-        from: String = path_spec("Origin symbol or file"),
-        to: String = path_spec("Destination symbol or file"),
-        budget: Option<u32> = budget_spec(),
+        from: String = arg_chars_spec("Origin symbol or file"),
+        to: Option<String> = arg_chars_spec("Optional destination symbol or file; omit for outgoing trace from `from`"),
+        budget: Option<u32> = devmap_budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
@@ -121,62 +209,114 @@ tool_args! {
 tool_args! {
     pub(super) struct NeighborsArgs {
         repo_path: String = repo_spec(),
-        targets: Vec<String> = targets_spec(),
-        budget: Option<u32> = budget_spec(),
+        targets: Vec<String> = neighbor_targets_spec(),
+        budget: Option<u32> = devmap_budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
+        access_modes: Option<Vec<String>> = access_modes_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct DeadSymbolsArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = devmap_budget_spec(),
+        delta: Option<bool> = Spec::flag("Only report dead symbols introduced since `since`"),
+        kind: Option<String> = path_spec("One symbol kind; same as a single entry of kinds"),
+        kinds: Option<Vec<String>> = kinds_spec(),
+        language: Option<String> = path_spec("One language; same as a single entry of languages"),
+        languages: Option<Vec<String>> = languages_spec(),
+        min_confidence: Option<f32> = confidence_spec(),
+        path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
+        paths: Option<Vec<String>> = paths_spec(),
+        since: Option<String> = path_spec("Base revision for delta dead-symbol comparison"),
     }
 }
 
 tool_args! {
     pub(super) struct ClonesArgs {
         repo_path: String = repo_spec(),
-        budget: Option<u32> = budget_spec(),
-        kind: Option<String> = Spec::one_of(
+        budget: Option<u32> = devmap_budget_spec(),
+        clone_kind: Option<String> = Spec::one_of(
             "Only this kind: `exact` (the same code), `structural` (the same shape, other names) or `near` (small edits apart). Omit for all.",
-            &["exact", "structural", "near"],
+            CLONE_KIND_LABELS,
         ),
+        cross_file_only: Option<bool> = Spec::flag("Only report clone groups spanning multiple files"),
+        delta: Option<bool> = Spec::flag("Only report clone groups introduced since `since`"),
+        granularity: Option<String> = Spec::one_of(
+            "Clone comparison granularity (`symbols`, `blocks`, or `all`)",
+            CLONE_GRANULARITY_LABELS,
+        ),
+        include_tests: Option<bool> = Spec::flag("Include test files in clone detection"),
+        min_confidence: Option<f32> = confidence_spec(),
         min_nodes: Option<u32> = Spec::int(
             "Leave out groups whose smallest member has fewer syntax nodes than this",
             1,
             u64::from(u32::MAX),
         ),
+        min_similarity: Option<f32> = Spec::Num {
+            desc: "Minimum similarity threshold in (0, 1] for `near` clones",
+            min: 0.0,
+            max: 1.0,
+        },
         path: Option<String> = path_spec("Only groups holding a symbol from this repository-relative file or directory; one the index does not hold is refused"),
+        paths: Option<Vec<String>> = paths_spec(),
+        since: Option<String> = path_spec("Base revision for delta clone comparison"),
     }
 }
 
 tool_args! {
     pub(super) struct PreviewArgs {
         repo_path: String = repo_spec(),
-        file: String = path_spec("Repository-relative path being edited"),
+        file: String = arg_chars_spec("Repository-relative path being edited"),
         content: String = Spec::chars("Proposed full replacement content", 0, 1_048_576),
-        budget: Option<u32> = budget_spec(),
+        budget: Option<u32> = devmap_budget_spec(),
+        min_confidence: Option<f32> = confidence_spec(),
     }
 }
 
-// The path, language and kind narrowing `search` and `explore` share. The plural
-// lists and the single-value spellings are the standalone server's, and both are
-// read: a single value is one more entry of its list.
+// The path, language and kind narrowing `search`, `explore`, `dead_symbols`,
+// `clones`, and `ask_evidence` share. Both plural lists and single-value
+// spellings are accepted and merged.
 fn paths_spec() -> Spec {
-    Spec::chars_array(
-        "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused",
-        devmap_query::MAX_SCOPE_PATHS,
-        MAX_ARG_CHARS as usize,
-    )
+    Spec::StrArray {
+        desc: "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused",
+        min_items: 1,
+        max_items: devmap_query::MAX_SCOPE_PATHS,
+        item_min: 1,
+        item_max: MAX_ARG_CHARS as usize,
+        unit: Unit::Chars,
+    }
 }
 
 fn languages_spec() -> Spec {
-    Spec::chars_array(
-        "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused",
-        devmap_query::MAX_SCOPE_LANGUAGES,
+    Spec::StrArray {
+        desc: "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused",
+        min_items: 1,
+        max_items: devmap_query::MAX_SCOPE_LANGUAGES,
+        item_min: 1,
+        item_max: 64,
+        unit: Unit::Chars,
+    }
+}
+
+fn kinds_spec() -> Spec {
+    Spec::enum_array(
+        "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed",
+        1,
+        devmap_query::MAX_SCOPE_KINDS,
+        devmap_query::SYMBOL_KIND_LABELS,
+        Some(1),
         64,
     )
 }
 
-fn kinds_spec() -> Spec {
-    Spec::chars_array(
-        "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed",
-        devmap_query::MAX_SCOPE_KINDS,
+fn kind_enum_spec() -> Spec {
+    Spec::enum_bounded(
+        "One symbol kind; same as a single entry of kinds",
+        devmap_query::SYMBOL_KIND_LABELS,
+        Some(1),
         64,
     )
 }
@@ -184,31 +324,34 @@ fn kinds_spec() -> Spec {
 tool_args! {
     pub(super) struct SearchArgs {
         repo_path: String = repo_spec(),
-        query: String = path_spec("Symbol name or prefix"),
-        budget: Option<u32> = budget_spec(),
+        query: String = arg_chars_spec("Symbol name or prefix"),
+        budget: Option<u32> = devmap_budget_spec(),
         paths: Option<Vec<String>> = paths_spec(),
         path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
         languages: Option<Vec<String>> = languages_spec(),
-        language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
+        language: Option<String> = path_spec("One language; same as a single entry of languages"),
         kinds: Option<Vec<String>> = kinds_spec(),
-        kind: Option<String> = Spec::chars("One symbol kind; same as a single entry of kinds", 1, 64),
+        kind: Option<String> = kind_enum_spec(),
+        semantic: Option<bool> = Spec::flag("Enable semantic search (unsupported in-process; returns a structured error when true)"),
     }
 }
 
 tool_args! {
     pub(super) struct ExploreArgs {
         repo_path: String = repo_spec(),
-        query: String = path_spec("Symbol name or fragment"),
-        budget: Option<u32> = budget_spec(),
+        query: String = arg_chars_spec("Symbol name or fragment"),
+        budget: Option<u32> = devmap_budget_spec(),
         limit: Option<u32> = Spec::int("Maximum definitions to return (default 20)", 1, 100),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
+        cursor: Option<Box<CursorArgs>> = cursor_spec(),
         paths: Option<Vec<String>> = paths_spec(),
         path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
         languages: Option<Vec<String>> = languages_spec(),
-        language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
+        language: Option<String> = path_spec("One language; same as a single entry of languages"),
         kinds: Option<Vec<String>> = kinds_spec(),
-        kind: Option<String> = Spec::chars("One symbol kind; same as a single entry of kinds", 1, 64),
+        kind: Option<String> = kind_enum_spec(),
     }
 }
 
@@ -238,10 +381,12 @@ fn name_query_options(
 tool_args! {
     pub(super) struct AffectedTestsArgs {
         repo_path: String = repo_spec(),
-        targets: Vec<String> = targets_spec(),
-        budget: Option<u32> = budget_spec(),
+        targets: Vec<String> = affected_targets_spec(),
+        budget: Option<u32> = devmap_budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
+        cursor: Option<Box<CursorArgs>> = cursor_spec(),
     }
 }
 
@@ -249,19 +394,24 @@ tool_args! {
     pub(super) struct AskEvidenceArgs {
         repo_path: String = repo_spec(),
         query: String = path_spec("A plain-language question or description of behaviour."),
-        budget: Option<u32> = budget_spec(),
+        budget: Option<u32> = devmap_budget_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
         paths: Option<Vec<String>> = paths_spec(),
+        path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
         languages: Option<Vec<String>> = languages_spec(),
+        language: Option<String> = path_spec("One language; same as a single entry of languages"),
     }
 }
 
 tool_args! {
     pub(super) struct BlastArgs {
         repo_path: String = repo_spec(),
-        since: Option<String> = path_spec("The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both."),
-        at: Option<String> = path_spec("An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. Give this or `since`, never both."),
+        since: Option<String> = arg_chars_spec("The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both."),
+        at: Option<String> = arg_chars_spec("An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. Give this or `since`, never both."),
         depth: Option<u32> = depth_spec(),
+        budget: Option<u32> = devmap_budget_spec(),
+        cursor: Option<Box<CursorArgs>> = cursor_spec(),
     }
 }
 
@@ -740,8 +890,8 @@ pub fn tool_definitions() -> Vec<Value> {
             "devmap_status",
             "DevMap status",
             "Index health for a repository: generation, node/edge counts, freshness, and how many files the index could not read. Call first when another DevMap tool returns an empty or surprising answer.",
-            RepoArgs::properties(),
-            &RepoArgs::required(),
+            StatusArgs::properties(),
+            &StatusArgs::required(),
             with_repository_output(status_output_schema()),
         ),
         tool(
@@ -788,8 +938,8 @@ pub fn tool_definitions() -> Vec<Value> {
             "devmap_dead_symbols",
             "DevMap dead symbols",
             "Unreferenced symbols, the groups that only reference each other, and counts of what was not listed. Read `evidence` and `excluded` before deleting. Unavailable is reported; an empty list never means the check did not run.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            DeadSymbolsArgs::properties(),
+            &DeadSymbolsArgs::required(),
             with_repository_output(dead_symbols_output_schema()),
         ),
         tool(
@@ -858,14 +1008,21 @@ fn bounds(depth: Option<usize>, min_confidence: Option<f32>) -> WalkBounds {
 pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
     match name {
         "devmap_status" => {
-            let a: RepoArgs = parse(name, arguments)?;
+            let a: StatusArgs = parse(name, arguments)?;
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::status(&a.repo_path)),
+                json!(crate::codeintel::status_with(
+                    &a.repo_path,
+                    a.no_freshness_walk.unwrap_or(false),
+                    a.summary.unwrap_or(false),
+                )),
             ))
         }
         "devmap_search" => {
             let a: SearchArgs = parse(name, arguments)?;
+            if a.semantic == Some(true) {
+                return Err("devmap_search: `semantic: true` is not supported in-process by waylode-mcp; use standalone `devmap mcp` or `devmap search --semantic`".into());
+            }
             let options = name_query_options(
                 a.paths,
                 a.path,
@@ -889,11 +1046,12 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             let a: DependenciesArgs = parse(name, arguments)?;
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::dependencies_at_rung(
+                json!(crate::codeintel::dependencies_with_access_modes(
                     &a.repo_path,
                     &a.target,
                     a.budget,
                     a.min_rung.as_deref(),
+                    a.access_modes.as_deref(),
                     bounds(None, a.min_confidence),
                     None
                 )),
@@ -901,13 +1059,17 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_impact" => {
             let a: ImpactArgs = parse(name, arguments)?;
+            if a.layers == Some(true) || a.cursor.is_some() {
+                return Err("devmap_impact: `layers: true` and `cursor` pagination are not supported in-process by waylode-mcp; use standalone `devmap mcp`".into());
+            }
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::impact_at_rung(
+                json!(crate::codeintel::impact_with_access_modes(
                     &a.repo_path,
                     &a.target,
                     a.budget,
                     a.min_rung.as_deref(),
+                    a.access_modes.as_deref(),
                     bounds(a.depth, a.min_confidence),
                     None
                 )),
@@ -915,51 +1077,86 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_trace" => {
             let a: TraceArgs = parse(name, arguments)?;
-            Ok(attributed(
-                &a.repo_path,
-                json!(crate::codeintel::trace_between_at_rung(
+            let response = match a.to.as_deref() {
+                Some(to) => crate::codeintel::trace_between_at_rung(
                     &a.repo_path,
                     &a.from,
-                    &a.to,
+                    to,
                     a.budget,
                     a.min_rung.as_deref(),
                     bounds(a.depth, a.min_confidence),
-                    None
-                )),
-            ))
+                    None,
+                ),
+                None => crate::codeintel::trace_from_at_rung(
+                    &a.repo_path,
+                    &a.from,
+                    a.budget,
+                    a.min_rung.as_deref(),
+                    bounds(a.depth, a.min_confidence),
+                    None,
+                ),
+            };
+            Ok(attributed(&a.repo_path, json!(response)))
         }
         "devmap_neighbors" => {
             let a: NeighborsArgs = parse(name, arguments)?;
             Ok(attributed(
                 &a.repo_path,
                 json!(crate::codeintel::neighbors_envelope(
-                    crate::codeintel::neighbors(
+                    crate::codeintel::neighbors_with_access_modes(
                         &a.repo_path,
                         &a.targets,
                         a.budget,
-                        None,
+                        a.min_rung.as_deref(),
+                        a.access_modes.as_deref(),
                         bounds(a.depth, a.min_confidence)
                     )
                 )),
             ))
         }
         "devmap_dead_symbols" => {
-            let a: BudgetArgs = parse(name, arguments)?;
+            let a: DeadSymbolsArgs = parse(name, arguments)?;
+            let paths: Vec<String> = a.paths.into_iter().flatten().chain(a.path).collect();
+            let languages: Vec<String> = a
+                .languages
+                .into_iter()
+                .flatten()
+                .chain(a.language)
+                .collect();
+            let kinds: Vec<String> = a.kinds.into_iter().flatten().chain(a.kind).collect();
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::dead_symbols(&a.repo_path, a.budget)),
+                json!(crate::codeintel::dead_symbols_with_options(
+                    &a.repo_path,
+                    a.budget,
+                    &paths,
+                    &languages,
+                    &kinds,
+                    a.min_confidence,
+                    a.since.as_deref(),
+                    a.delta.unwrap_or(false),
+                )),
             ))
         }
         "devmap_clones" => {
             let a: ClonesArgs = parse(name, arguments)?;
+            let paths = a.paths.unwrap_or_default();
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::clones(
+                json!(crate::codeintel::clones_with_options(
                     &a.repo_path,
                     a.budget,
-                    a.kind.as_deref(),
+                    a.clone_kind.as_deref(),
                     a.min_nodes,
-                    a.path.as_deref()
+                    a.path.as_deref(),
+                    &paths,
+                    a.include_tests.unwrap_or(false),
+                    a.cross_file_only.unwrap_or(false),
+                    a.min_similarity,
+                    a.min_confidence,
+                    a.granularity.as_deref(),
+                    a.since.as_deref(),
+                    a.delta.unwrap_or(false),
                 )),
             ))
         }
@@ -967,11 +1164,20 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             let a: PreviewArgs = parse(name, arguments)?;
             Ok(attributed(
                 &a.repo_path,
-                proxy_devmap_preview(&a.repo_path, &a.file, &a.content, a.budget),
+                proxy_devmap_preview(
+                    &a.repo_path,
+                    &a.file,
+                    &a.content,
+                    a.budget,
+                    a.min_confidence,
+                ),
             ))
         }
         "devmap_explore" => {
             let a: ExploreArgs = parse(name, arguments)?;
+            if a.min_rung.is_some() {
+                return Err("devmap_explore: `min_rung` is not supported in-process by waylode-mcp; use standalone `devmap mcp`".into());
+            }
             let options = name_query_options(
                 a.paths,
                 a.path,
@@ -981,34 +1187,57 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 a.kind,
                 true,
             );
+            let cursor = a.cursor.as_deref().map(CursorArgs::to_blast_cursor);
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::explore_with(
+                json!(crate::codeintel::explore_with_cursor(
                     &a.repo_path,
                     &a.query,
                     a.budget,
                     a.limit,
                     bounds(a.depth, a.min_confidence),
-                    &options
+                    &options,
+                    cursor.as_ref(),
                 )),
             ))
         }
         "devmap_affected_tests" => {
             let a: AffectedTestsArgs = parse(name, arguments)?;
+            if a.min_rung.is_some() {
+                return Err("devmap_affected_tests: `min_rung` is not supported in-process by waylode-mcp; use standalone `devmap mcp`".into());
+            }
+            if a.cursor.is_some() && a.targets.len() > crate::codeintel::MAX_NEIGHBOR_TARGETS {
+                return Err(format!(
+                    "devmap_affected_tests: `cursor` pagination is only supported for up to {} targets in-process; got {}",
+                    crate::codeintel::MAX_NEIGHBOR_TARGETS,
+                    a.targets.len()
+                )
+                .into());
+            }
+            let cursor = a.cursor.as_deref().map(CursorArgs::to_blast_cursor);
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::affected_tests(
+                json!(crate::codeintel::affected_tests_with_cursor(
                     &a.repo_path,
                     &a.targets,
                     a.budget,
-                    bounds(a.depth, a.min_confidence)
+                    bounds(a.depth, a.min_confidence),
+                    cursor.as_ref(),
                 )),
             ))
         }
         "devmap_ask_evidence" => {
             let a: AskEvidenceArgs = parse(name, arguments)?;
-            let paths = a.paths.unwrap_or_default();
-            let languages = a.languages.unwrap_or_default();
+            if a.min_rung.is_some() {
+                return Err("devmap_ask_evidence: `min_rung` is not supported in-process by waylode-mcp; use standalone `devmap mcp`".into());
+            }
+            let paths: Vec<String> = a.paths.into_iter().flatten().chain(a.path).collect();
+            let languages: Vec<String> = a
+                .languages
+                .into_iter()
+                .flatten()
+                .chain(a.language)
+                .collect();
             Ok(attributed(
                 &a.repo_path,
                 json!(crate::codeintel::ask_evidence_with(
@@ -1024,6 +1253,9 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_blast" => {
             let a: BlastArgs = parse(name, arguments)?;
+            if a.cursor.is_some() {
+                return Err("devmap_blast: `cursor` pagination is not supported in-process by waylode-mcp; use standalone `devmap mcp`".into());
+            }
             if let Some(depth) = a.depth {
                 if depth == 0 || depth > crate::codeintel::MAX_BLAST_DEPTH {
                     return Err(format!(
@@ -1046,11 +1278,12 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             }
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::blast::blast_report(
+                json!(crate::codeintel::blast::blast_report_with_budget(
                     &a.repo_path,
                     since,
                     at,
-                    a.depth
+                    a.depth,
+                    a.budget,
                 )),
             ))
         }
@@ -1067,7 +1300,13 @@ fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
     })
 }
 
-fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Option<u32>) -> Value {
+fn proxy_devmap_preview(
+    repo_path: &str,
+    file: &str,
+    content: &str,
+    budget: Option<u32>,
+    min_confidence: Option<f32>,
+) -> Value {
     // Trust is decided before anything else, so the answer for a repository
     // does not depend on whether `devmap` happens to be on this host's PATH.
     // A repository that names a program is refused, as every other devmap_*
@@ -1095,12 +1334,13 @@ fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Opti
             return json!(crate::codeintel::preview(repo_path, file, content, budget));
         }
     };
-    proxy_devmap_preview_with(
+    proxy_devmap_preview_with_options(
         &binary.path,
         repo_path,
         file,
         content,
         budget,
+        min_confidence,
         |bin, repo, args, stdin| {
             let cmd = crate::engine::process::build_capture_command(
                 bin,
@@ -1123,12 +1363,33 @@ fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Opti
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn proxy_devmap_preview_with<F>(
     binary_path: &str,
     repo_path: &str,
     file: &str,
     content: &str,
     budget: Option<u32>,
+    runner: F,
+) -> Value
+where
+    F: FnOnce(
+        &str,
+        &std::path::Path,
+        &[&str],
+        &[u8],
+    ) -> Result<(bool, i32, Vec<u8>, Vec<u8>), CommandError>,
+{
+    proxy_devmap_preview_with_options(binary_path, repo_path, file, content, budget, None, runner)
+}
+
+fn proxy_devmap_preview_with_options<F>(
+    binary_path: &str,
+    repo_path: &str,
+    file: &str,
+    content: &str,
+    budget: Option<u32>,
+    min_confidence: Option<f32>,
     runner: F,
 ) -> Value
 where
@@ -1148,6 +1409,7 @@ where
     };
     let repo_str = repo.to_string_lossy().into_owned();
     let budget_str = budget.map(|b| b.to_string());
+    let min_confidence_str = min_confidence.map(|mc| mc.to_string());
     let mut args: Vec<&str> = vec![
         "preview",
         "--file",
@@ -1163,6 +1425,10 @@ where
     if let Some(b) = budget_str.as_deref() {
         args.push("--budget");
         args.push(b);
+    }
+    if let Some(mc) = min_confidence_str.as_deref() {
+        args.push("--min-confidence");
+        args.push(mc);
     }
     let (success, status_code, stdout, stderr) =
         match runner(binary_path, &repo, &args, content.as_bytes()) {
@@ -2548,15 +2814,15 @@ mod tests {
             out["groups"]["items"].as_array().unwrap().len()
         };
         assert_eq!(shown(json!({})), 1);
-        assert_eq!(shown(json!({ "kind": "exact", "min_nodes": 40 })), 1);
-        assert_eq!(shown(json!({ "kind": "structural" })), 0);
+        assert_eq!(shown(json!({ "clone_kind": "exact", "min_nodes": 40 })), 1);
+        assert_eq!(shown(json!({ "clone_kind": "structural" })), 0);
         assert_eq!(shown(json!({ "min_nodes": 41 })), 0);
         assert_eq!(shown(json!({ "path": "src/island.rs" })), 1);
 
         let nowhere = groups(json!({ "path": "lib/absent" }));
         assert_eq!(nowhere["available"], false, "{nowhere}");
-        // An unknown kind is refused, not answered unfiltered.
-        let unknown = groups(json!({ "kind": "similar" }));
+        // An unknown clone_kind is refused, not answered unfiltered.
+        let unknown = groups(json!({ "clone_kind": "similar" }));
         assert_eq!(unknown["available"], false, "{unknown}");
         assert!(
             unknown["reason"].as_str().unwrap().contains("similar"),
@@ -2589,7 +2855,307 @@ mod tests {
         };
         let all = gap(json!({ "repo_path": root }));
         assert!(all.contains("257 symbol(s)"), "{all}");
-        let exact = gap(json!({ "repo_path": root, "kind": "exact" }));
+        let exact = gap(json!({ "repo_path": root, "clone_kind": "exact" }));
         assert!(!exact.contains("too alike"), "{exact}");
+    }
+
+    /// Compares a single property schema in Waylode against the canonical
+    /// `devmap.mcp.schema.json` contract, collecting every disagreement.
+    fn compare_contract_property(
+        tool: &str,
+        prop_path: &str,
+        ours: &Value,
+        contract: &Value,
+        diffs: &mut Vec<String>,
+    ) {
+        if prop_path == "repo_path" {
+            // Waylode requires non-empty `repo_path: string` because one server
+            // mediates multiple repositories; canonical allows null/optional.
+            if ours["type"] != "string" {
+                diffs.push(format!(
+                    "{tool}.{prop_path}: expected type string, got {}",
+                    ours["type"]
+                ));
+            }
+            return;
+        }
+        if ours["type"] != contract["type"] {
+            diffs.push(format!(
+                "{tool}.{prop_path}: type mismatch (ours={}, contract={})",
+                ours["type"], contract["type"]
+            ));
+            return;
+        }
+        for key in [
+            "enum",
+            "minItems",
+            "minLength",
+            "minimum",
+            "maximum",
+            "maxLength",
+        ] {
+            if let Some(expected) = contract.get(key) {
+                if ours.get(key) != Some(expected) {
+                    diffs.push(format!(
+                        "{tool}.{prop_path}.{key}: ours={:?}, contract={expected}",
+                        ours.get(key)
+                    ));
+                }
+            }
+        }
+        if let Some(ex_min) = contract.get("exclusiveMinimum") {
+            let ours_min = ours.get("exclusiveMinimum").or_else(|| ours.get("minimum"));
+            if ours_min != Some(ex_min) {
+                diffs.push(format!(
+                    "{tool}.{prop_path}.exclusiveMinimum: ours={ours_min:?}, contract={ex_min}"
+                ));
+            }
+        }
+        if let Some(expected_max_items) = contract.get("maxItems") {
+            // Canonical DevCouncil commit 167f3bfd9 raised `devmap_affected_tests.targets.maxItems`
+            // from 16 to 512; vendored 0.2.5 still holds 16.
+            let expected = if tool == "devmap_affected_tests"
+                && prop_path == "targets"
+                && expected_max_items == &json!(16)
+            {
+                json!(MAX_AFFECTED_TEST_TARGETS)
+            } else {
+                expected_max_items.clone()
+            };
+            if ours.get("maxItems") != Some(&expected) {
+                diffs.push(format!(
+                    "{tool}.{prop_path}.maxItems: ours={:?}, expected={expected}",
+                    ours.get("maxItems")
+                ));
+            }
+        }
+        if contract["type"] == "array" {
+            if let (Some(our_items), Some(contract_items)) =
+                (ours.get("items"), contract.get("items"))
+            {
+                compare_contract_property(
+                    tool,
+                    &format!("{prop_path}[]"),
+                    our_items,
+                    contract_items,
+                    diffs,
+                );
+            }
+        }
+        if contract["type"] == "object" {
+            let our_props = ours["properties"].as_object();
+            let contract_props = contract["properties"].as_object();
+            if let (Some(op), Some(cp)) = (our_props, contract_props) {
+                let our_keys: std::collections::BTreeSet<&str> =
+                    op.keys().map(String::as_str).collect();
+                let contract_keys: std::collections::BTreeSet<&str> =
+                    cp.keys().map(String::as_str).collect();
+                if our_keys != contract_keys {
+                    diffs.push(format!(
+                        "{tool}.{prop_path}.properties: ours={our_keys:?}, contract={contract_keys:?}"
+                    ));
+                }
+                for key in contract_keys.intersection(&our_keys) {
+                    compare_contract_property(
+                        tool,
+                        &format!("{prop_path}.{key}"),
+                        &op[*key],
+                        &cp[*key],
+                        diffs,
+                    );
+                }
+            }
+            let our_req: std::collections::BTreeSet<&str> = ours["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let contract_req: std::collections::BTreeSet<&str> = contract["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if our_req != contract_req {
+                diffs.push(format!(
+                    "{tool}.{prop_path}.required: ours={our_req:?}, contract={contract_req:?}"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn all_devmap_input_schemas_match_vendored_contract() {
+        let contract_doc: Value =
+            serde_json::from_str(include_str!("../../../contracts/devmap.mcp.schema.json"))
+                .expect("vendored devmap.mcp.schema.json parses as JSON");
+        let contract_tools: std::collections::BTreeMap<&str, &Value> = contract_doc["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| (t["name"].as_str().expect("tool name"), &t["inputSchema"]))
+            .collect();
+        assert_eq!(contract_tools.len(), 39, "contract should declare 39 tools");
+
+        let mut diffs = Vec::new();
+        for tool in tool_definitions() {
+            let name = tool["name"].as_str().expect("name");
+            let ours = &tool["inputSchema"];
+            let Some(contract) = contract_tools.get(name) else {
+                diffs.push(format!("{name}: missing from devmap.mcp.schema.json"));
+                continue;
+            };
+            assert!(
+                super::super::validate::unsupported_keywords(ours).is_empty(),
+                "{name} advertised an unsupported JSON Schema keyword"
+            );
+            assert_eq!(
+                ours["additionalProperties"], false,
+                "{name} must keep additionalProperties: false"
+            );
+
+            let our_props = ours["properties"].as_object().expect("our properties");
+            let contract_props = contract["properties"]
+                .as_object()
+                .expect("contract properties");
+            let our_keys: std::collections::BTreeSet<&str> =
+                our_props.keys().map(String::as_str).collect();
+            let contract_keys: std::collections::BTreeSet<&str> =
+                contract_props.keys().map(String::as_str).collect();
+            for missing in contract_keys.difference(&our_keys) {
+                diffs.push(format!("{name}: missing canonical property `{missing}`"));
+            }
+            for extra in our_keys.difference(&contract_keys) {
+                diffs.push(format!("{name}: unexpected extra property `{extra}`"));
+            }
+            for key in contract_keys.intersection(&our_keys) {
+                compare_contract_property(
+                    name,
+                    key,
+                    &our_props[*key],
+                    &contract_props[*key],
+                    &mut diffs,
+                );
+            }
+
+            let our_req: std::collections::BTreeSet<&str> = ours["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut expected_req: std::collections::BTreeSet<&str> = contract["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            expected_req.insert("repo_path");
+            if our_req != expected_req {
+                diffs.push(format!(
+                    "{name}.required: ours={our_req:?}, expected={expected_req:?}"
+                ));
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "devmap_* input schema drift against contracts/devmap.mcp.schema.json:\n{}",
+            diffs.join("\n")
+        );
+    }
+
+    #[test]
+    fn canonical_devmap_arguments_pass_validation_and_bounds() {
+        let validate = |name: &str, args: Value| super::super::validate_arguments(name, &args);
+
+        // 1. devmap_clones accepts canonical `clone_kind` and rejects legacy `kind`.
+        assert!(validate(
+            "devmap_clones",
+            json!({ "repo_path": "/tmp/r", "clone_kind": "exact", "granularity": "blocks", "budget": 100_000 })
+        )
+        .is_ok());
+        assert!(validate(
+            "devmap_clones",
+            json!({ "repo_path": "/tmp/r", "kind": "exact" })
+        )
+        .is_err());
+
+        // 2. devmap_trace accepts calls without optional `to`.
+        assert!(validate(
+            "devmap_trace",
+            json!({ "repo_path": "/tmp/r", "from": "src/a.rs" })
+        )
+        .is_ok());
+
+        // 3. devmap_affected_tests accepts 17..512 targets and rejects 513,
+        // while devmap_neighbors remains capped at 16.
+        let targets_17: Vec<String> = (0..17).map(|i| format!("src/f{i}.rs")).collect();
+        let targets_512: Vec<String> = (0..512).map(|i| format!("src/f{i}.rs")).collect();
+        let targets_513: Vec<String> = (0..513).map(|i| format!("src/f{i}.rs")).collect();
+        assert!(validate(
+            "devmap_affected_tests",
+            json!({ "repo_path": "/tmp/r", "targets": targets_17 })
+        )
+        .is_ok());
+        assert!(validate(
+            "devmap_affected_tests",
+            json!({ "repo_path": "/tmp/r", "targets": targets_512 })
+        )
+        .is_ok());
+        assert!(validate(
+            "devmap_affected_tests",
+            json!({ "repo_path": "/tmp/r", "targets": targets_513 })
+        )
+        .is_err());
+        assert!(validate(
+            "devmap_neighbors",
+            json!({ "repo_path": "/tmp/r", "targets": targets_17 })
+        )
+        .is_err());
+
+        // 4. devmap_blast accepts `budget` up to 100_000 and rejects 100_001.
+        assert!(validate(
+            "devmap_blast",
+            json!({ "repo_path": "/tmp/r", "since": "HEAD~1", "budget": 16_384 })
+        )
+        .is_ok());
+        assert!(validate(
+            "devmap_blast",
+            json!({ "repo_path": "/tmp/r", "since": "HEAD~1", "budget": 100_001 })
+        )
+        .is_err());
+
+        // 5. Unsupported in-process optional flags return explicit errors instead of being silently dropped.
+        assert!(handle(
+            "devmap_search",
+            &json!({ "repo_path": "/tmp/r", "query": "foo", "semantic": true })
+        )
+        .is_err());
+        assert!(handle(
+            "devmap_impact",
+            &json!({ "repo_path": "/tmp/r", "target": "foo", "layers": true })
+        )
+        .is_err());
+        assert!(handle(
+            "devmap_explore",
+            &json!({ "repo_path": "/tmp/r", "query": "foo", "min_rung": "high" })
+        )
+        .is_err());
+        assert!(handle(
+            "devmap_affected_tests",
+            &json!({ "repo_path": "/tmp/r", "targets": ["foo"], "min_rung": "high" })
+        )
+        .is_err());
+        assert!(handle(
+            "devmap_ask_evidence",
+            &json!({ "repo_path": "/tmp/r", "query": "foo", "min_rung": "high" })
+        )
+        .is_err());
+        assert!(handle(
+            "devmap_blast",
+            &json!({ "repo_path": "/tmp/r", "since": "HEAD~1", "cursor": { "depth": 1 } })
+        )
+        .is_err());
     }
 }

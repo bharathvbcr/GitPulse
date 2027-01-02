@@ -431,6 +431,22 @@ pub enum Spec {
         desc: &'static str,
         values: &'static [&'static str],
     },
+    /// String enum with explicit optional `minLength` / `maxLength` bounds.
+    EnumBounded {
+        desc: &'static str,
+        values: &'static [&'static str],
+        min: Option<usize>,
+        max: usize,
+    },
+    /// Array of string enum values with explicit item bounds.
+    EnumArray {
+        desc: &'static str,
+        min_items: usize,
+        max_items: usize,
+        values: &'static [&'static str],
+        item_min: Option<usize>,
+        item_max: usize,
+    },
     Int {
         desc: &'static str,
         min: i64,
@@ -521,6 +537,40 @@ impl Spec {
         Self::Enum { desc, values }
     }
 
+    /// A string enum with explicit optional `minLength` and required `maxLength`.
+    pub const fn enum_bounded(
+        desc: &'static str,
+        values: &'static [&'static str],
+        min: Option<usize>,
+        max: usize,
+    ) -> Self {
+        Self::EnumBounded {
+            desc,
+            values,
+            min,
+            max,
+        }
+    }
+
+    /// An array of string enum values with explicit item length bounds.
+    pub const fn enum_array(
+        desc: &'static str,
+        min_items: usize,
+        max_items: usize,
+        values: &'static [&'static str],
+        item_min: Option<usize>,
+        item_max: usize,
+    ) -> Self {
+        Self::EnumArray {
+            desc,
+            min_items,
+            max_items,
+            values,
+            item_min,
+            item_max,
+        }
+    }
+
     /// The JSON Schema fragment for this argument.
     pub fn schema(&self) -> Value {
         match *self {
@@ -546,6 +596,54 @@ impl Spec {
                 "maxLength": ENUM_MAX_LEN,
                 "description": desc
             }),
+            Self::EnumBounded {
+                desc,
+                values,
+                min,
+                max,
+            } => {
+                let mut schema = json!({
+                    "type": "string",
+                    "enum": values,
+                    "maxLength": max,
+                    "description": desc
+                });
+                if let Some(min) = min {
+                    if min > 0 {
+                        schema["minLength"] = json!(min);
+                    }
+                }
+                schema
+            }
+            Self::EnumArray {
+                desc,
+                min_items,
+                max_items,
+                values,
+                item_min,
+                item_max,
+            } => {
+                let mut item = json!({
+                    "type": "string",
+                    "enum": values,
+                    "maxLength": item_max
+                });
+                if let Some(min) = item_min {
+                    if min > 0 {
+                        item["minLength"] = json!(min);
+                    }
+                }
+                let mut schema = json!({
+                    "type": "array",
+                    "description": desc,
+                    "items": item,
+                    "maxItems": max_items
+                });
+                if min_items > 0 {
+                    schema["minItems"] = json!(min_items);
+                }
+                schema
+            }
             Self::Int { desc, min, max } => json!({
                 "type": "integer",
                 "description": desc,
