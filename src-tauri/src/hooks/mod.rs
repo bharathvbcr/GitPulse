@@ -271,6 +271,12 @@ pub fn read_for(
 /// Whether a `notify` for `argument` has anything to read stdin for. See
 /// [`read_for`].
 fn notify_wants_input(argument: Option<&str>) -> bool {
+    #[cfg(feature = "research-watchdog")]
+    if argument == Some("tool_finished")
+        && crate::engine::research_watchdog::is_runtime_flag_enabled()
+    {
+        return true;
+    }
     match argument.and_then(crate::alerts::bridge::event) {
         None => false,
         Some(event) => {
@@ -7217,6 +7223,154 @@ fn report_agent_touched_file(input: &HookInput) {
 #[cfg(not(target_os = "macos"))]
 fn report_agent_touched_file(_input: &HookInput) {}
 
+#[cfg(feature = "research-watchdog")]
+const MAX_WATCHDOG_HASH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[cfg(feature = "research-watchdog")]
+fn watchdog_hash_file_bounded(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_WATCHDOG_HASH_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+#[cfg(feature = "research-watchdog")]
+fn resolve_watchdog_hook_agent_id(
+    root: &Path,
+    input: &HookInput,
+    branch: Option<&str>,
+) -> Option<String> {
+    let explicit = input.agent_id.trim();
+    if !explicit.is_empty() {
+        return Some(explicit.to_string());
+    }
+    let (provider, _) = peer_provider_and_surface(input);
+    let provider_sid = crate::agent_mailbox::session_key(&input.session_id).ok();
+    let term_sid = session_env();
+    if let Some(peers) = read_hook_peers(root) {
+        if let Some(peer) = peers.into_iter().find(|p| {
+            !p.peer_id.trim().is_empty()
+                && ((provider_sid.is_some()
+                    && p.provider_session_id
+                        .as_deref()
+                        .is_some_and(|s| Some(&s.to_ascii_lowercase()) == provider_sid.as_ref()))
+                    || (term_sid.is_some()
+                        && provider_sid.is_none()
+                        && p.terminal_session_id == term_sid
+                        && crate::engine::agent_bus::canonical_provider(&p.provider) == provider))
+        }) {
+            return Some(peer.peer_id);
+        }
+    }
+    if let Some(sid) = provider_sid {
+        return Some(format!("{provider}:{sid}"));
+    }
+    if let Some(tid) = term_sid {
+        return Some(format!("{provider}:{tid}"));
+    }
+    branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| format!("{provider}:{b}"))
+}
+
+/// Records opt-in Study 008 per-lane watchdog telemetry from `PostToolUse` and
+/// `PostToolUseFailure` hooks. Double-gated behind `research-watchdog` +
+/// `WAYLODE_RESEARCH_WATCHDOG=1` and strictly fail-open so I/O errors never
+/// block an agent tool call.
+#[cfg(feature = "research-watchdog")]
+fn record_hook_watchdog_telemetry(input: &HookInput) {
+    if !crate::engine::research_watchdog::is_runtime_flag_enabled() {
+        return;
+    }
+    let event = input.hook_event_name.as_str();
+    if event != "PostToolUse" && event != "PostToolUseFailure" {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+
+    if event == "PostToolUseFailure" {
+        let Some(root) = trusted_hook_root(input) else {
+            return;
+        };
+        let branch = fast_head_branch(&root);
+        let Some(agent_id) = resolve_watchdog_hook_agent_id(&root, input, branch.as_deref()) else {
+            return;
+        };
+        if let Err(err) = crate::engine::agent_bus::watchdog::record_retry_for_lane(
+            &root.to_string_lossy(),
+            &agent_id,
+            branch.as_deref(),
+            true,
+            now_ms,
+        ) {
+            log::debug!(target: "hooks", "watchdog retry telemetry skipped: {err}");
+        }
+        return;
+    }
+
+    // PostToolUse: record file edit + SHA-256 + retry reset when a repository file was modified,
+    // or reset consecutive retries on any other successful tool call.
+    if let Some(report) = extract_touched_file_report(input).filter(|r| !r.artifact) {
+        let repo_root = PathBuf::from(&report.repo);
+        if crate::repository_trust::require(&repo_root).is_err() {
+            return;
+        }
+        let branch = fast_head_branch(&repo_root);
+        let Some(agent_id) = resolve_watchdog_hook_agent_id(&repo_root, input, branch.as_deref())
+        else {
+            return;
+        };
+        let abs_file = repo_root.join(&report.path);
+        let content_hash = watchdog_hash_file_bounded(&abs_file).unwrap_or_default();
+        if let Err(err) = crate::engine::agent_bus::watchdog::record_file_edit_and_reset_retry(
+            &report.repo,
+            &agent_id,
+            branch.as_deref(),
+            &report.path,
+            &content_hash,
+            now_ms,
+            crate::engine::research_watchdog::DEFAULT_HASH_WINDOW_SIZE,
+        ) {
+            log::debug!(target: "hooks", "watchdog file-edit telemetry skipped: {err}");
+        }
+        return;
+    }
+
+    let Some(root) = trusted_hook_root(input) else {
+        return;
+    };
+    let branch = fast_head_branch(&root);
+    let Some(agent_id) = resolve_watchdog_hook_agent_id(&root, input, branch.as_deref()) else {
+        return;
+    };
+    if let Err(err) = crate::engine::agent_bus::watchdog::record_retry_for_lane(
+        &root.to_string_lossy(),
+        &agent_id,
+        branch.as_deref(),
+        false,
+        now_ms,
+    ) {
+        log::debug!(target: "hooks", "watchdog retry-reset telemetry skipped: {err}");
+    }
+}
+
+#[cfg(not(feature = "research-watchdog"))]
+#[inline]
+fn record_hook_watchdog_telemetry(_input: &HookInput) {}
+
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
 /// Every subcommand `gitpulse-hook` answers to.
@@ -7859,6 +8013,12 @@ pub fn run_peer_inbox(input: &HookInput) -> HookOutput {
     if input.hook_event_name == "UserPromptSubmit" {
         let _ = turn_checkpoint::at_turn_start(input);
     }
+    if matches!(
+        input.hook_event_name.as_str(),
+        "PostToolUse" | "PostToolUseFailure"
+    ) {
+        record_hook_watchdog_telemetry(input);
+    }
     output
 }
 
@@ -8372,6 +8532,7 @@ fn run_notify(
     if argument == Some("tool_finished") {
         record_finished_edit(input);
         report_agent_touched_file(input);
+        record_hook_watchdog_telemetry(input);
     }
     out
 }
