@@ -1551,7 +1551,7 @@ mod tests {
         let brief = super::terminal_command::BriefFile::create("Task brief").unwrap();
         let args = super::terminal_command::arguments(
             "claude",
-            "default",
+            "ask",
             false,
             repo.path().to_str().unwrap(),
             &brief.path,

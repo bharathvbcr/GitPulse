@@ -86,11 +86,32 @@ struct Bench {
 }
 
 impl Bench {
+    /// Without the hook program, so the agent's commands are not checked.
     fn new(script: &str) -> Self {
+        Self::with_hook(script, false)
+    }
+
+    /// With a hook program, so a thread may run in a mode that relies on it.
+    fn gated(script: &str) -> Self {
+        Self::with_hook(script, true)
+    }
+
+    fn with_hook(script: &str, present: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
+        let hook = root.join("waylode-hook");
+        if present {
+            crate::test_support::write_path_stub(
+                &root,
+                "waylode-hook",
+                "#!/bin/sh\nprintf 'waylode-hook 0.0.0\\nsubcommands: collision-guard, command-gate, waylode-shell-gate\\n'\n",
+                "",
+            );
+        }
         let env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
             .set("WAYLODE_CONFIG_DIR", root.join("config").to_str().unwrap())
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &hook)
             .set(crate::tool_config::TOOL_CONFIG_ENV, root.join("tools.json"))
             // What a Waylode started from one of its own terminals carries.
             .set(crate::terminal::TERMINAL_SESSION_ENV, "outer-terminal")
@@ -594,14 +615,18 @@ fn returned_results_are_a_turn_the_person_did_not_write() {
         .state
         .send_delegation_results(&id, "more", &|| true)
         .is_err());
-    let (entries, _) = bench.state.get(&id).unwrap().replay(0);
-    let origins: Vec<Value> = entries
-        .iter()
-        .filter_map(|e| serde_json::from_str::<Value>(&e.line).ok())
-        .filter(|line| line["type"] == "mavi_user")
-        .map(|line| line["origin"].clone())
-        .collect();
-    assert_eq!(origins, [Value::Null, json!("delegation")]);
+    let origins = || -> Vec<Value> {
+        let (entries, _) = bench.state.get(&id).unwrap().replay(0);
+        entries
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(&e.line).ok())
+            .filter(|line| line["type"] == "mavi_user")
+            .map(|line| line["origin"].clone())
+            .collect()
+    };
+    // The session's own thread writes the timeline, after the send returned.
+    wait_until(LIMIT, || origins().len() >= 2);
+    assert_eq!(origins(), [Value::Null, json!("delegation")]);
     bench.state.interrupt(&id).unwrap();
     assert!(bench.asked("session/prompt").is_object());
 }
@@ -779,12 +804,13 @@ fn codex_live_mode_and_model_switches_apply_to_next_turn_and_enforce_guardrails(
 /// refused instead of shown, and a wider one says when it applies.
 #[test]
 fn a_mode_switch_during_a_codex_turn_does_not_claim_to_hold_that_turn() {
-    let bench = Bench::new(&codex_script(
+    let bench = Bench::gated(&codex_script(
         r#"while [ ! -e "$(dirname "$0")/end" ]; do sleep 0.05; done
       say '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"t1","status":"completed"}}'"#,
         ":",
     ));
     let id = bench.open("codex");
+    assert!(!bench.state.summary(&id).unwrap().commands_unchecked);
     person_sets_mode(&bench.state, &id, "edit", false).unwrap();
     bench.state.send_prompt(&id, "edit files").unwrap();
     bench.wait(&id, |s| s.phase == MaviPhase::Working);
@@ -813,6 +839,22 @@ fn a_mode_switch_during_a_codex_turn_does_not_claim_to_hold_that_turn() {
     bench.wait(&id, |s| s.phase == MaviPhase::Idle);
     let inspected = person_sets_mode(&bench.state, &id, "inspect", false).unwrap();
     assert_eq!(inspected.mode, "inspect");
+}
+
+/// The shell gate checks a Codex thread's commands. Without it the thread is not
+/// switched to a mode in which nobody approves them.
+#[test]
+fn a_codex_thread_without_the_gate_is_not_switched_to_an_unwatched_mode() {
+    let bench = Bench::new(&codex_script(":", ":"));
+    let id = bench.open("codex");
+    assert!(bench.state.summary(&id).unwrap().commands_unchecked);
+    for mode in ["auto_review", "preapproved", "bypass"] {
+        let refused = person_sets_mode(&bench.state, &id, mode, mode == "bypass").unwrap_err();
+        assert_eq!(refused.message(), UNCHECKED_SWITCH_REFUSAL, "{mode}");
+        assert_eq!(bench.state.summary(&id).unwrap().mode, "ask", "{mode}");
+    }
+    let edit = person_sets_mode(&bench.state, &id, "edit", false).unwrap();
+    assert_eq!(edit.mode, "edit");
 }
 
 /// The picker offers Waylode's modes, so an ACP agent's live switch is only there
