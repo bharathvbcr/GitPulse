@@ -4,6 +4,10 @@
 //! Integration tests for speculative merge-train slot chaining and in-process
 //! `gix` read paths in `LandQueue`.
 
+mod common;
+#[path = "common/manvi_gate.rs"]
+mod manvi_gate;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -42,10 +46,12 @@ fn make_branch_commit(repo: &Path, branch: &str, file: &str, content: &str, base
 #[cfg(all(unix, feature = "research-speculative-train"))]
 #[test]
 fn unverified_slot_check_failed_spawns_zero_successor_slots() {
-    // Enable the Study 009b runtime gate for this isolated integration test binary.
-    unsafe {
-        std::env::set_var("WAYLODE_RESEARCH_SPECULATIVE_TRAIN", "1");
+    if !manvi_gate::runs_without_manvi("unverified_slot_check_failed_spawns_zero_successor_slots") {
+        return;
     }
+    // Enable the Study 009b runtime gate for this isolated integration test binary.
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial).set("WAYLODE_RESEARCH_SPECULATIVE_TRAIN", "1");
 
     let dir = tempfile::tempdir().expect("tempdir");
     let state_dir = tempfile::tempdir().expect("state_dir");
@@ -124,12 +130,10 @@ fn unverified_slot_check_failed_spawns_zero_successor_slots() {
     let h1 = std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "sf-b1", "main", oid1)));
 
     // Wait until front batch enters scratch verification.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !state.join("front_entered").exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        state.join("front_entered").exists(),
+        common::env::wait_until(Duration::from_secs(10), || {
+            state.join("front_entered").exists()
+        }),
         "front batch must enter scratch verification"
     );
 
@@ -138,12 +142,10 @@ fn unverified_slot_check_failed_spawns_zero_successor_slots() {
     let r2 = repo.to_path_buf();
     let h2 = std::thread::spawn(move || reg2.submit(LandRequest::new(r2, "sf-b2", "main", oid2)));
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !state.join("slot1_entered").exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        state.join("slot1_entered").exists(),
+        common::env::wait_until(Duration::from_secs(10), || {
+            state.join("slot1_entered").exists()
+        }),
         "slot 1 must enter scratch verification for batch 2"
     );
 
@@ -173,6 +175,9 @@ fn unverified_slot_check_failed_spawns_zero_successor_slots() {
 
 #[test]
 fn clean_batch_landing_and_in_process_reads_succeed() {
+    if !manvi_gate::runs_without_manvi("clean_batch_landing_and_in_process_reads_succeed") {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = dir.path();
     git(repo, &["init", "-b", "dev"]);
