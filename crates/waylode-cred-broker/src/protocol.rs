@@ -21,7 +21,7 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_BUNDLE_BYTES: usize = 256 * 1024;
 
 /// Explicit authorization scopes served by the broker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     TrustAnchor,
@@ -44,6 +44,16 @@ impl Scope {
             Scope::ClaudeKey => "claude_key",
             Scope::ForgeToken => "forge_token",
             Scope::ManviProvider => "manvi_provider",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "trust_anchor" => Some(Self::TrustAnchor),
+            "claude_key" => Some(Self::ClaudeKey),
+            "forge_token" => Some(Self::ForgeToken),
+            "manvi_provider" => Some(Self::ManviProvider),
+            _ => None,
         }
     }
 }

@@ -14,6 +14,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'Containerfile.headless'
+      - 'crates/waylode-cred-broker/**'
       - 'sidecar-pins.json'
       - 'scripts/cloud/**'
       - '.github/workflows/headless-release.yml'

@@ -11,10 +11,11 @@
 use crate::peer::{inspect_peer, PeerIdentity, PeerPolicy};
 use crate::protocol::{read_frame, write_frame, Request, Response, Scope};
 use crate::store::{SecretBundle, SecretStore};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Maximum sequential requests served on one connection before closing.
@@ -124,7 +125,85 @@ pub fn bind_private_socket(path: &Path) -> Result<std::os::unix::net::UnixListen
     Ok(listener)
 }
 
-/// Dispatches a single decoded [`Request`] against `store` and `policy` for `peer`.
+/// Immutable scope set bound to a pre-connected `socketpair` client FD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundScopes {
+    allowed: BTreeSet<Scope>,
+    allow_rotate: bool,
+}
+
+impl BoundScopes {
+    /// Creates an immutable scope binding.
+    pub fn new(scopes: impl IntoIterator<Item = Scope>, allow_rotate: bool) -> Self {
+        Self {
+            allowed: scopes.into_iter().collect(),
+            allow_rotate,
+        }
+    }
+
+    /// Parses a comma-separated scope list (e.g. `"claude_key,forge_token"` or `"admin"`).
+    /// Fails closed on empty lists, empty segments, or unknown scope names.
+    pub fn parse_csv(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("scope list must not be empty".into());
+        }
+        let mut allowed = BTreeSet::new();
+        let mut allow_rotate = false;
+        for part in trimmed.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                return Err("scope list contains an empty entry".into());
+            }
+            if token == "admin" {
+                allow_rotate = true;
+            } else if let Some(scope) = Scope::parse(token) {
+                allowed.insert(scope);
+            } else {
+                return Err(format!("unknown scope '{token}'"));
+            }
+        }
+        if allowed.is_empty() && !allow_rotate {
+            return Err("scope list must include at least one scope or 'admin'".into());
+        }
+        Ok(Self {
+            allowed,
+            allow_rotate,
+        })
+    }
+
+    /// Serializes the bound scopes back into canonical comma-separated form.
+    pub fn to_csv(&self) -> String {
+        let mut parts: Vec<&'static str> = self.allowed.iter().map(|s| s.as_str()).collect();
+        if self.allow_rotate {
+            parts.push("admin");
+        }
+        parts.join(",")
+    }
+
+    pub fn allows_scope(&self, scope: Scope) -> bool {
+        self.allowed.contains(&scope)
+    }
+
+    pub fn allows_rotate(&self) -> bool {
+        self.allow_rotate
+    }
+
+    pub fn allowed_scopes(&self) -> &BTreeSet<Scope> {
+        &self.allowed
+    }
+}
+
+/// Pre-connected Unix `socketpair` stream bound to an immutable [`BoundScopes`] set.
+#[cfg(unix)]
+pub struct ClientFdBinding {
+    pub stream: std::os::unix::net::UnixStream,
+    pub scopes: BoundScopes,
+}
+
+/// Dispatches a single decoded [`Request`] against `store` and `policy` for `peer`
+/// using filesystem-socket authorization rules (per-scope `role_tokens` or
+/// trusted/pinned directory fallback).
 #[cfg(unix)]
 pub fn handle_request(
     req: Request,
@@ -132,12 +211,48 @@ pub fn handle_request(
     policy: &PeerPolicy,
     store: &SecretStore,
 ) -> Response {
+    handle_request_with_scopes(req, peer, policy, store, None)
+}
+
+/// Dispatches a single decoded [`Request`] against `store` and `policy` for `peer`.
+///
+/// When `bound_scopes` is `Some(bound)`, the connection is a pre-connected
+/// `socketpair` bound to an immutable scope set: `SO_PEERCRED` UID matching and
+/// `DENIED_BINARIES` rejection are still enforced on every request, and any
+/// request outside `bound` fails closed.
+///
+/// When `bound_scopes` is `None`, the connection came from a filesystem socket
+/// listener and enforces PR #2343 per-scope `role_tokens` (fail-closed) or
+/// trusted/pinned directory fallback.
+#[cfg(unix)]
+pub fn handle_request_with_scopes(
+    req: Request,
+    peer: &PeerIdentity,
+    policy: &PeerPolicy,
+    store: &SecretStore,
+    bound_scopes: Option<&BoundScopes>,
+) -> Response {
     match req {
         Request::Ping => {
             if let Err(reason) = policy.check_uid(peer) {
                 return Response::err("unauthorized", reason);
             }
-            match store.with_read(|b| b.populated_scopes()) {
+            if bound_scopes.is_some() {
+                if let Err(reason) = policy.check_not_denied(peer) {
+                    return Response::err("unauthorized", reason);
+                }
+            }
+            match store.with_read(|b| {
+                let scopes = b.populated_scopes();
+                if let Some(bound) = bound_scopes {
+                    scopes
+                        .into_iter()
+                        .filter(|s| Scope::parse(s).is_some_and(|sc| bound.allows_scope(sc)))
+                        .collect()
+                } else {
+                    scopes
+                }
+            }) {
                 Ok(scopes) => Response::pong(scopes),
                 Err(e) => Response::err("internal", e),
             }
@@ -147,10 +262,14 @@ pub fn handle_request(
             key,
             role_token,
         } => {
-            let auth = store.with_read(|b| {
-                let configured = b.role_token_for(scope.as_str());
-                policy.authorize_scope(peer, scope, role_token.as_deref(), configured)
-            });
+            let auth = if let Some(bound) = bound_scopes {
+                Ok(policy.authorize_bound_scope(peer, scope, bound.allowed_scopes()))
+            } else {
+                store.with_read(|b| {
+                    let configured = b.role_token_for(scope.as_str());
+                    policy.authorize_scope(peer, scope, role_token.as_deref(), configured)
+                })
+            };
             match auth {
                 Ok(Ok(())) => {}
                 Ok(Err(reason)) => return Response::err("forbidden_scope", reason),
@@ -203,10 +322,14 @@ pub fn handle_request(
             key,
             role_token,
         } => {
-            let auth = store.with_read(|b| {
-                let configured = b.role_token_for(scope.as_str());
-                policy.authorize_scope(peer, scope, role_token.as_deref(), configured)
-            });
+            let auth = if let Some(bound) = bound_scopes {
+                Ok(policy.authorize_bound_scope(peer, scope, bound.allowed_scopes()))
+            } else {
+                store.with_read(|b| {
+                    let configured = b.role_token_for(scope.as_str());
+                    policy.authorize_scope(peer, scope, role_token.as_deref(), configured)
+                })
+            };
             match auth {
                 Ok(Ok(())) => {}
                 Ok(Err(reason)) => return Response::err("forbidden_scope", reason),
@@ -224,10 +347,14 @@ pub fn handle_request(
             }
         }
         Request::Rotate { bundle, role_token } => {
-            let auth = store.with_read(|b| {
-                let admin = b.role_token_for("admin");
-                policy.authorize_rotate(peer, role_token.as_deref(), admin)
-            });
+            let auth = if let Some(bound) = bound_scopes {
+                Ok(policy.authorize_bound_rotate(peer, bound.allows_rotate()))
+            } else {
+                store.with_read(|b| {
+                    let admin = b.role_token_for("admin");
+                    policy.authorize_rotate(peer, role_token.as_deref(), admin)
+                })
+            };
             match auth {
                 Ok(Ok(())) => {}
                 Ok(Err(reason)) => return Response::err("unauthorized", reason),
@@ -246,7 +373,7 @@ pub fn handle_request(
 }
 
 /// Serves a single connected Unix stream (either accepted from a listener or
-/// one end of a pre-connected `socketpair`).
+/// one end of a pre-connected `socketpair`) without bound scopes.
 #[cfg(unix)]
 pub fn serve_stream(
     mut stream: std::os::unix::net::UnixStream,
@@ -273,6 +400,91 @@ pub fn serve_stream(
     };
 
     serve_io(&mut stream, &peer, policy, store);
+}
+
+/// Serves a long-lived pre-connected Unix `socketpair` stream bound to an
+/// immutable [`BoundScopes`] set.
+///
+/// Polls with [`ACCEPT_POLL_MS`] so idle supervised daemons remain connected
+/// indefinitely without tripping [`CONN_IO_TIMEOUT`], while still observing
+/// `SIGTERM`/`SIGINT`/`local_shutdown` or client disconnect promptly.
+#[cfg(unix)]
+pub fn serve_bound_stream(
+    mut stream: std::os::unix::net::UnixStream,
+    policy: &PeerPolicy,
+    store: &SecretStore,
+    bound_scopes: &BoundScopes,
+    local_shutdown: &AtomicBool,
+) {
+    use std::os::unix::io::AsRawFd;
+
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(CONN_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONN_IO_TIMEOUT));
+
+    let peer = match inspect_peer(&stream) {
+        Ok(p) => p,
+        Err(reason) => {
+            let resp = Response::err("unauthorized", reason);
+            if let Ok(bytes) = serde_json::to_vec(&resp) {
+                let _ = write_frame(&mut stream, &bytes);
+            }
+            return;
+        }
+    };
+
+    let fd = stream.as_raw_fd();
+    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) && !local_shutdown.load(Ordering::SeqCst) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one initialized `pollfd` for the duration of `poll`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, ACCEPT_POLL_MS) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if (pfd.revents & libc::POLLIN) == 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0
+        {
+            break;
+        }
+
+        let frame = match read_frame(&mut stream) {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) => {
+                let resp = Response::err("invalid_request", "malformed or oversized frame");
+                if let Ok(bytes) = serde_json::to_vec(&resp) {
+                    let _ = write_frame(&mut stream, &bytes);
+                }
+                break;
+            }
+        };
+
+        let resp = match serde_json::from_slice::<Request>(&frame) {
+            Ok(req) => handle_request_with_scopes(req, &peer, policy, store, Some(bound_scopes)),
+            Err(_) => Response::err("invalid_request", "invalid JSON request"),
+        };
+
+        match serde_json::to_vec(&resp) {
+            Ok(bytes) => {
+                if write_frame(&mut stream, &bytes).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 /// Serves bounded length-prefixed JSON requests over any `Read + Write` stream
@@ -313,11 +525,12 @@ pub fn serve_io<S: Read + Write>(
     }
 }
 
-/// Running broker server handle (removes socket and zeroizes secrets on shutdown).
+/// Running broker server handle (removes socket if bound and zeroizes secrets on shutdown).
 #[cfg(unix)]
 pub struct BrokerServer {
-    socket_path: PathBuf,
-    listener: std::os::unix::net::UnixListener,
+    socket_path: Option<PathBuf>,
+    listener: Option<std::os::unix::net::UnixListener>,
+    client_fds: Mutex<Vec<ClientFdBinding>>,
     store: Arc<SecretStore>,
     policy: Arc<PeerPolicy>,
     local_shutdown: Arc<AtomicBool>,
@@ -330,59 +543,208 @@ impl BrokerServer {
         store: Arc<SecretStore>,
         policy: Arc<PeerPolicy>,
     ) -> Result<Self, String> {
-        let listener = bind_private_socket(&socket_path)?;
+        Self::bind_with_client_fds(Some(socket_path), Vec::new(), store, policy)
+    }
+
+    pub fn from_client_fds(
+        client_fds: Vec<ClientFdBinding>,
+        store: Arc<SecretStore>,
+        policy: Arc<PeerPolicy>,
+    ) -> Result<Self, String> {
+        Self::bind_with_client_fds(None, client_fds, store, policy)
+    }
+
+    pub fn bind_with_client_fds(
+        socket_path: Option<PathBuf>,
+        client_fds: Vec<ClientFdBinding>,
+        store: Arc<SecretStore>,
+        policy: Arc<PeerPolicy>,
+    ) -> Result<Self, String> {
+        if socket_path.is_none() && client_fds.is_empty() {
+            return Err(
+                "broker server requires either a --socket path or at least one --client-fd binding"
+                    .into(),
+            );
+        }
+        let listener = match &socket_path {
+            Some(path) => Some(bind_private_socket(path)?),
+            None => None,
+        };
         Ok(Self {
             socket_path,
             listener,
+            client_fds: Mutex::new(client_fds),
             store,
             policy,
             local_shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket_path.as_deref()
     }
 
     pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.local_shutdown)
     }
 
-    /// Runs the accept loop until either `SIGTERM`/`SIGINT` or `local_shutdown`
-    /// is signaled, then wipes all in-memory secrets and removes the socket file.
+    /// Runs the accept loop and/or bound `socketpair` poll loop until `SIGTERM`,
+    /// `SIGINT`, `local_shutdown`, or (in socket-less mode) all bound clients
+    /// disconnect, then wipes all in-memory secrets and removes any socket file.
+    ///
+    /// Bound `--client-fd` streams are multiplexed on a single `poll(2)` loop
+    /// rather than spawning one thread per descriptor so `mlockall(MCL_FUTURE)`
+    /// under tight container `RLIMIT_MEMLOCK` budgets never hits `EAGAIN` on
+    /// per-thread stack allocation.
     pub fn run(&self) {
         use std::os::unix::io::AsRawFd;
-        let fd = self.listener.as_raw_fd();
 
-        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
-            && !self.local_shutdown.load(Ordering::SeqCst)
-        {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` points to one initialized pollfd for the duration of poll.
-            let ready = unsafe { libc::poll(&mut pfd, 1, ACCEPT_POLL_MS) };
-            if ready <= 0 {
+        struct ActiveClient {
+            stream: std::os::unix::net::UnixStream,
+            peer: PeerIdentity,
+            scopes: BoundScopes,
+        }
+
+        let bindings = self
+            .client_fds
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+
+        let mut clients: Vec<ActiveClient> = Vec::with_capacity(bindings.len());
+        for mut binding in bindings {
+            if binding.stream.set_nonblocking(false).is_err() {
                 continue;
             }
-            loop {
-                match self.listener.accept() {
-                    Ok((stream, _addr)) => {
-                        let policy = Arc::clone(&self.policy);
-                        let store = Arc::clone(&self.store);
-                        std::thread::spawn(move || {
-                            serve_stream(stream, &policy, &store);
-                        });
+            let _ = binding.stream.set_read_timeout(Some(CONN_IO_TIMEOUT));
+            let _ = binding.stream.set_write_timeout(Some(CONN_IO_TIMEOUT));
+            match inspect_peer(&binding.stream) {
+                Ok(peer) => clients.push(ActiveClient {
+                    stream: binding.stream,
+                    peer,
+                    scopes: binding.scopes,
+                }),
+                Err(reason) => {
+                    let resp = Response::err("unauthorized", reason);
+                    if let Ok(bytes) = serde_json::to_vec(&resp) {
+                        let _ = write_frame(&mut binding.stream, &bytes);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
                 }
             }
         }
 
+        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+            && !self.local_shutdown.load(Ordering::SeqCst)
+        {
+            if self.listener.is_none() && clients.is_empty() {
+                break;
+            }
+
+            let mut pfds: Vec<libc::pollfd> =
+                Vec::with_capacity(clients.len() + usize::from(self.listener.is_some()));
+            if let Some(listener) = &self.listener {
+                pfds.push(libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            let client_offset = pfds.len();
+            for client in &clients {
+                pfds.push(libc::pollfd {
+                    fd: client.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+
+            // SAFETY: `pfds` is a valid contiguous array of `pfds.len()` initialized `pollfd`s.
+            let ready = unsafe {
+                libc::poll(
+                    pfds.as_mut_ptr(),
+                    pfds.len() as libc::nfds_t,
+                    ACCEPT_POLL_MS,
+                )
+            };
+            if ready <= 0 {
+                continue;
+            }
+
+            if let Some(listener) = &self.listener {
+                if (pfds[0].revents & libc::POLLIN) != 0 {
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _addr)) => {
+                                let policy = Arc::clone(&self.policy);
+                                let store = Arc::clone(&self.store);
+                                std::thread::spawn(move || {
+                                    serve_stream(stream, &policy, &store);
+                                });
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+
+            // Service ready bound socketpair clients; remove closed/errored ones in reverse order.
+            let mut to_remove: Vec<usize> = Vec::new();
+            for (idx, client) in clients.iter_mut().enumerate() {
+                let revents = pfds[client_offset + idx].revents;
+                if revents == 0 {
+                    continue;
+                }
+                if (revents & libc::POLLIN) == 0 && (revents & (libc::POLLHUP | libc::POLLERR)) != 0
+                {
+                    to_remove.push(idx);
+                    continue;
+                }
+                let frame = match read_frame(&mut client.stream) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => {
+                        to_remove.push(idx);
+                        continue;
+                    }
+                    Err(_) => {
+                        let resp = Response::err("invalid_request", "malformed or oversized frame");
+                        if let Ok(bytes) = serde_json::to_vec(&resp) {
+                            let _ = write_frame(&mut client.stream, &bytes);
+                        }
+                        to_remove.push(idx);
+                        continue;
+                    }
+                };
+
+                let resp = match serde_json::from_slice::<Request>(&frame) {
+                    Ok(req) => handle_request_with_scopes(
+                        req,
+                        &client.peer,
+                        &self.policy,
+                        &self.store,
+                        Some(&client.scopes),
+                    ),
+                    Err(_) => Response::err("invalid_request", "invalid JSON request"),
+                };
+
+                match serde_json::to_vec(&resp) {
+                    Ok(bytes) => {
+                        if write_frame(&mut client.stream, &bytes).is_err() {
+                            to_remove.push(idx);
+                        }
+                    }
+                    Err(_) => to_remove.push(idx),
+                }
+            }
+            for idx in to_remove.into_iter().rev() {
+                clients.swap_remove(idx);
+            }
+        }
+
+        drop(clients);
         self.store.wipe();
-        let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(path) = &self.socket_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

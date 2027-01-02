@@ -286,7 +286,8 @@ write_files:
             --bin waylode-mcp \
             --bin waylode-hook \
             --bin waylode-ptyd
-          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do
+          cargo build --manifest-path "$waylode_src/crates/waylode-cred-broker/Cargo.toml" --locked --release --target-dir "$TMP_DIR/target-waylode" --bin waylode-cred-broker
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-cred-broker; do
             install -m 0755 "$TMP_DIR/target-waylode/release/${bin}" "$BIN_DIR/${bin}"
           done
         fi
@@ -368,7 +369,7 @@ write_files:
             if [ -f "$TMP_DIR/suite/wl" ]; then
               install -m 0755 "$TMP_DIR/suite/wl" "$BIN_DIR/wl"
             fi
-            for bin in wayloded waylode-mcp waylode-hook waylode-ptyd; do
+            for bin in wayloded waylode-mcp waylode-hook waylode-ptyd waylode-cred-broker; do
               install -m 0755 "$TMP_DIR/suite/${bin}" "$BIN_DIR/${bin}"
             done
           fi
