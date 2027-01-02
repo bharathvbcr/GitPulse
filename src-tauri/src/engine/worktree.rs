@@ -6309,6 +6309,10 @@ pub struct MergeTeardownResult {
     /// it is off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_resolved: Vec<crate::engine::conflict_service::AutoResolvedFile>,
+    /// The branch had landed before this call, so it merged nothing and asked the
+    /// gate about no merge. For the command only: `checkout_note` says it.
+    #[serde(skip)]
+    pub already_landed: bool,
 }
 
 /// Why a merge and teardown did not merge. It crosses the IPC boundary as
@@ -6843,6 +6847,7 @@ pub(crate) fn merge_and_teardown_configured(
     let checkout_note = integrated.checkout_note;
     let scan_note = integrated.scan_note;
     let auto_resolved = integrated.auto_resolved;
+    let already_landed = integrated.already_landed;
     let checkout_advanced = integrated.checkout_advanced;
     let checkout_fallback = integrated.checkout_fallback;
     let branch_ref = format!("refs/heads/{branch}");
@@ -7026,6 +7031,7 @@ pub(crate) fn merge_and_teardown_configured(
         checkout_note,
         scan_note,
         auto_resolved,
+        already_landed,
     })
 }
 
@@ -7070,6 +7076,8 @@ struct IntegrateBranchOutcome {
     /// What the secret scan has to say about a landing made here.
     scan_note: Option<String>,
     auto_resolved: Vec<crate::engine::conflict_service::AutoResolvedFile>,
+    /// As [`MergeTeardownResult::already_landed`].
+    already_landed: bool,
 }
 
 /// Canonical locked branch integration path backed by `merge_tree`
@@ -7333,6 +7341,7 @@ fn integrate_branch_locked<'a>(
                 )),
                 scan_note: None,
                 auto_resolved: Vec::new(),
+                already_landed: true,
             },
             guard,
         ));
@@ -7355,6 +7364,7 @@ fn integrate_branch_locked<'a>(
                     checkout_note: None,
                     scan_note: None,
                     auto_resolved: Vec::new(),
+                    already_landed: true,
                 },
                 guard,
             ));
@@ -7649,6 +7659,7 @@ fn integrate_branch_locked<'a>(
             checkout_note,
             scan_note,
             auto_resolved,
+            already_landed: false,
         },
         guard,
     ))
@@ -17599,6 +17610,7 @@ some-future-field whatever
             checkout_note: Some("checkout not advanced".into()),
             scan_note: None,
             auto_resolved: Vec::new(),
+            already_landed: false,
         };
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(

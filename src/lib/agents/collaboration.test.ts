@@ -1016,8 +1016,8 @@ describe("undeliveredNote", () => {
     expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "woken_immediately", note }))).toBe(note);
   });
 
-  it("says that the recipient's session is over", () => {
-    const note = "The session of claude:a is over: it reads this once that session is resumed.";
+  it("says that no session of the recipient was seen running", () => {
+    const note = "No session of claude:a was seen running: it may read this only once that session is resumed.";
     expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "requires_resume", note }))).toBe(note);
   });
 });

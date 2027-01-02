@@ -752,8 +752,24 @@ mutants, fuzz, miri, and the short aliases) and `go build` and `go test`. It
 never leases `cargo run`, `clean`, `fmt`, `metadata`, `tree` or `help`,
 `cargo llvm-cov clean`, `report` or `show-env` (the owner's shim lets these
 through too), a call that only asks for `--help` or `-h` before any `--`, `go
-run`, `env`, `mod` or `version`, a nested call (`WAYLODE_LEASE_HELD` / `GITPULSE_LEASE_HELD`, `CARGO_SLOT_HELD`), a `mac_heavy` job
-(`MAC_HEAVY_LABEL`), or anything with `host_load_leases.mode` off.
+run`, `env`, `mod` or `version`, a run that may go on until someone stops it
+(`cargo miri run`, `cargo llvm-cov run`, `cargo fuzz run` without a
+`-max_total_time=` or `-runs=` that ends it, `go test -fuzz` without
+`-fuzztime`), a nested call (`WAYLODE_LEASE_HELD` / `GITPULSE_LEASE_HELD`, `CARGO_SLOT_HELD`), a `mac_heavy` job
+(`MAC_HEAVY_LABEL`), or anything with `host_load_leases.mode` off. The command
+gate reads the same rule (`heavy_commands::leased`), so it says nothing about a
+slot for a call that takes none.
+
+With `shell_shim` on (below), it also stands in front of `bun`, `npm`, `pnpm`,
+`vitest`, `tsc`, `pytest`, `cmake` and `xcodebuild`. A package script (`npm run`,
+`pnpm run`, `bun run`) takes a slot only when its name says that it is a build
+or a test: `build`, `test`, `tests`, `check`, `typecheck`, `type-check`, `lint`
+or `ci`, alone or with more after a `:`, `-` or `_` (`build:web`, `test-unit`),
+and none of what follows is `dev`, `start`, `serve`, `watch`, `preview`,
+`storybook` or `ui`. Any other name runs without a slot, because it may be a
+server (`dev:api`, `start:prod`, `server.ts`). `npm exec` and `pnpm exec` take
+one only for a program that would take one itself (`vitest run`, `tsc`), so an
+MCP server started that way takes none.
 
 **Who is routed through it.** Every agent the app starts on this computer: an
 agent terminal, and a Manvi thread or best-of-N candidate on Claude Code, Codex
@@ -761,6 +777,17 @@ or ACP (`sysload::lease::agent_launch_env`, one rule for all of them). So is
 the Manvi that runs the workbench's work, with the settings in force when it
 starts; the one that only judges commands builds nothing. A plain shell tab is
 a person's own, and a thread on an ssh host builds on that host.
+
+**Only an installed tool has a link.** `cargo` and `go` are each linked only
+when they are found on `PATH`: when the app starts, on its own `PATH` with the
+login shell's (which it waits for) and the usual tool folders added. A link to a
+tool that is not there would make `command -v go` succeed and `go` exit 127. A
+tool installed later gets its link when the next agent is launched, or the next
+Claude session starts, with it on `PATH`; a session already running finds the
+real tool and runs it without a slot, and the command gate says that it has no
+link. A link is taken away when the app starts and the tool is gone. The folder
+also holds `.waylode-hook`, a link nobody runs that says which `waylode-hook` the
+others point at, so it is ready where neither tool is.
 
 **A link points only at a lease wrapper.** Before the app links `cargo` and `go`
 to its `waylode-hook`, and before anything routes a session through the links
@@ -779,8 +806,9 @@ is made or removed on it; it is asked again next time. A definite answer is
 remembered per file (device, inode, size, mtime). The app makes the links on a
 thread of their own at launch, so a slow probe never holds startup. With
 `shell_shim` on (below), `wayloded` and a serving `waylode-mcp` do the same,
-only where a `cargo` or `go` link is missing or broken; one-shot commands
-never make links.
+only where there are no links, one is broken, an installed tool has none, or an
+older version made them without looking whether the tool was installed;
+one-shot commands never make links.
 
 A leased build gets `WAYLODE_LEASE_HELD=<slot>` (plus legacy `GITPULSE_LEASE_HELD`), `CARGO_SLOT_HELD=gitpulse-lease`
 (so the owner's shim does not queue it a second time), and, unless the caller
@@ -814,8 +842,7 @@ build's own children, and a proxy's child (rustup's `cargo`) are not counted.
 
 - Waylode terminal and task-run PTYs for an agent launcher get `lease-bin`
   first on `PATH` and `GITPULSE_LEASE_BIN` (`sysload::lease::launch_env`), and
-  only when the `cargo` and `go` links resolve to a file that answers as a
-  lease wrapper.
+  only when the links in it resolve to a file that answers as a lease wrapper.
 - Every Claude session, launched or observed, gets `export PATH="<lease-bin>:$PATH"`
   appended once to `$CLAUDE_ENV_FILE` by the SessionStart hook (a repeat start
   does not stack copies), and a `leasepath-<session>` record is kept. The launch
@@ -840,7 +867,7 @@ build's own children, and a proxy's child (rustup's `cargo`) are not counted.
     `tsc`, `pytest`, `cmake`, `xcodebuild`) are linked too, each only when it
     is on the `PATH` the agent is launched with, so `command -v pnpm` does not
     find a link to nothing. With the setting off they are taken away at the next
-    app start or agent launch, and only `cargo` and `go` are linked.
+    app start or agent launch, and only `cargo` and `go` can have a link.
 - **A session is called gated only on that record.** The startup files above are
   not evidence, since a command can still change its `PATH`; `GITPULSE_LEASE_BIN` is
   not evidence. Without the record, the session brief says "NOT gating this
@@ -914,8 +941,8 @@ answers without `lease` is `stale` (it would exit 0 without building) and
 fails. Then it asks a login shell which `cargo` it runs with the lease folder
 put first on `PATH`, the way an agent's `PATH` is set, so a profile that
 prepends another folder shows: `gated` (that is the wrapper), `shadowed by
-<path>` (another `cargo` comes first; this never reads as ok) or `absent` (the
-links do not exist yet). A link target or a login shell that could not be asked
+<path>` (another `cargo` comes first; this never reads as ok) or `absent` (there is
+no `cargo` link: the app has not made its links, or found no `cargo`). A link target or a login shell that could not be asked
 is `unverifiable`, not ok.
 
 On this machine `~/.zshenv` re-prepends `~/.claude-bin` for every zsh, so the

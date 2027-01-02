@@ -83,6 +83,7 @@
   } from "../../diff/reviewComments";
   import { focusTabAt, handleTablistKeydown, panelId, tabProps } from "../../dom/tablist";
   import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
+  import { afterPrEditSaved, announcePrEditSaved, beginPrEditSave, onPrEditSaved, samePrEditText } from "../../github/prEditDraft";
   import {
     arrangeChecks,
     buildBranchProtectionChecklist,
@@ -138,8 +139,10 @@
   import { liquidSelection } from "../../ui/transitions";
   import {
     composerDraftStore,
+    prEditDraftKey,
     prReplyDraftKey,
     prReviewDraftKey,
+    type PullRequestEditDraft,
     type PullRequestReplyDraft,
     type PullRequestReviewDraft,
   } from "../../stores/composerDraftStore";
@@ -267,6 +270,8 @@
   const detailKey = $derived(`${repoPath}:${number}`);
   const requestedTab = $derived(initialTab);
   const reviewDraftKey = $derived(prReviewDraftKey(repoPath, number));
+  /** Where an unsaved title, base or description is kept while this row is closed. */
+  const editDraftKey = $derived(prEditDraftKey(repoPath, detail?.repository ?? "", number));
   let hydratedReviewKey = initialReviewDraftKey;
 
   $effect(() => {
@@ -566,6 +571,7 @@
         detailOf = detailKey;
         detail = next;
         void refreshTriage();
+        if (composerDraftStore.has(editDraftKey)) editing = true;
         readAt = Date.now();
         listHeadAtRead = listHead;
         if (next.state === "OPEN") {
@@ -582,11 +588,41 @@
     }
   }
 
+  // An edit sent from this pull request's row before it closed may be saved only now.
+  // What was read here can still be the text from before it.
+  onDestroy(
+    onPrEditSaved(({ key, saved }) => {
+      // Before the first read nothing says whether it is this pull request.
+      if (detail && key !== editDraftKey) return;
+      if (detail) {
+        detail = {
+          ...detail,
+          title: saved.title ?? detail.title,
+          base_ref: saved.base ?? detail.base_ref,
+          body: saved.body ?? detail.body,
+        };
+      }
+      // A read that is under way can have begun before the save, so it begins again.
+      if (refreshing || (!busy && !newCommits)) void load();
+    }),
+  );
+
   /** The reader's Refresh: the detail, and the conversation and threads once those have been read. */
   async function refresh() {
     if (timelineLoaded) void loadTimeline({ force: true });
     if (threads !== null) void loadThreads(true);
     await load();
+  }
+
+  /**
+   * Reads again everything that can hold a merge back: the preflight alone
+   * would leave an older detail blocking it. New commits are announced, not
+   * swapped in, so then only the preflight is read.
+   */
+  async function readMergeState() {
+    if (!newCommits) await load();
+    // `load()` reads the preflight too, but not when GitHub gave no detail.
+    if (newCommits || loadError) await loadPreflight();
   }
 
   $effect(() => {
@@ -707,6 +743,9 @@
     const submittedInline = action.kind === "review" && (action.comments?.length ?? 0) > 0;
     const scopeAtSubmit = reviewScopeKey;
     const commentKeyAtSubmit = commentDraftKey;
+    const editKeyAtSubmit = editDraftKey;
+    const editAtSubmit = composerDraftStore.get<PullRequestEditDraft>(editKeyAtSubmit);
+    const editSaveEnded = action.kind === "edit" ? beginPrEditSave(editKeyAtSubmit) : null;
     try {
       const result = await confirmAndRunPrAction(repoPath, action, detail.repository, { pr: detail });
       if (!result) return;
@@ -723,7 +762,23 @@
         composerDraftStore.delete(commentKeyAtSubmit);
         if (commentDraftKey === commentKeyAtSubmit) commentBody = "";
       } else if ((action.kind === "review" || action.kind === "merge") && draftKey === reviewDraftKey) reviewBody = "";
-      if (action.kind === "edit" && from === detailKey) editing = false;
+      if (action.kind === "edit") {
+        // The row may have been opened again meanwhile, and more typed there.
+        const kept = composerDraftStore.get<PullRequestEditDraft>(editKeyAtSubmit);
+        const { title, base, body } = action;
+        const saved = {
+          ...(title === undefined ? {} : { title }),
+          ...(base === undefined ? {} : { base }),
+          ...(body === undefined ? {} : { body }),
+        };
+        if (kept && editAtSubmit && samePrEditText(kept, editAtSubmit)) composerDraftStore.delete(editKeyAtSubmit);
+        else if (kept) {
+          const next = afterPrEditSaved({ start: kept.before, form: kept }, saved);
+          composerDraftStore.set(editKeyAtSubmit, { kind: "pr-edit", ...next.form, before: next.start });
+        }
+        announcePrEditSaved({ key: editKeyAtSubmit, saved });
+        if (from === detailKey) editing = false;
+      }
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       if (gone || from !== detailKey) return;
       // The list reload may drop this pull request and unmount the row; the
@@ -745,6 +800,12 @@
         failed(from, baseError);
       }
     } finally {
+      if (editSaveEnded) {
+        editSaveEnded();
+        // Without the save there is nothing to undo.
+        const kept = composerDraftStore.get<PullRequestEditDraft>(editKeyAtSubmit);
+        if (kept && samePrEditText(kept, kept.before)) composerDraftStore.delete(editKeyAtSubmit);
+      }
       end();
     }
   }
@@ -1266,7 +1327,8 @@
       onChanged(withVerdict(result.output || done, result.policy));
       if (gone || from !== detailKey) return true;
       if (action.kind === "reply_thread" && timelineLoaded) void loadTimeline({ force: true });
-      await loadThreads(true);
+      // A repository can hold a merge until its threads are resolved.
+      await Promise.all([loadThreads(true), action.kind === "resolve_thread" ? readMergeState() : null]);
       return true;
     } catch (error) {
       const { verb, object } = prActionFailure(action);
@@ -2571,9 +2633,9 @@
             type="button"
             class="gp-btn"
             data-size="sm"
-            disabled={preflightLoading || busy}
-            onclick={() => void loadPreflight()}
-          >{preflightLoading ? "Checking…" : "Re-run"}</button>
+            disabled={preflightLoading || refreshing || busy}
+            onclick={() => void readMergeState()}
+          >{preflightLoading || refreshing ? "Checking…" : "Re-run"}</button>
         </div>
         {#if preflightError}
           <div role="alert" class="text-danger text-meta">{preflightError}</div>
@@ -2867,6 +2929,7 @@
       {#if editing}
         <PullRequestEditForm
           {detail}
+          draftKey={editDraftKey}
           disabled={busy || locked}
           onSave={(action) => void run(action, `Saved the changes to #${number}.`)}
           onCancel={() => (editing = false)}

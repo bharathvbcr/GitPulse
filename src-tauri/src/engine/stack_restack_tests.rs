@@ -210,6 +210,42 @@ fn a_merge_commit_in_a_lower_branch_refuses_with_that_branchs_name() {
     }
 }
 
+#[test]
+fn the_commands_to_do_it_by_hand_are_quoted_for_a_shell() {
+    let repo = Repo::new();
+    let base = repo.tip("main");
+    let below = repo.child("x;y", "main");
+    repo.child("top", "x;y");
+    repo.child("side", "main");
+    repo.child("a&b", "main");
+    repo.git(&["checkout", "-q", "a&b"]);
+    repo.git(&["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+    repo.git(&["checkout", "-q", "main"]);
+    let remote = tempfile::tempdir().unwrap();
+    let at = remote.path().to_str().unwrap();
+    crate::engine::git_cli::git_global(&["init", "-q", "--bare", at]).unwrap();
+    repo.git(&["remote", "add", "origin", at]);
+    repo.git(&["push", "-q", "origin", "x;y"]);
+    repo.commit("main", "later.txt", "later\n");
+    let refused = plan(repo.path(), "top", "main", &base).unwrap_err();
+    for command in [
+        format!("--onto main {} 'x;y'`", short(&base)),
+        format!("--onto 'x;y' {} top`", short(&below)),
+    ] {
+        assert!(
+            refused.message().contains(&command),
+            "{command}: {refused:?}"
+        );
+    }
+
+    let refused = plan(repo.path(), "a&b", "x;y", &base).unwrap_err();
+    let command = format!("--onto 'x;y' {} 'a&b'`", short(&base));
+    assert!(
+        refused.message().contains(&command),
+        "{command}: {refused:?}"
+    );
+}
+
 /// Three branches, the middle one in a worktree of its own. Uncommitted work
 /// there used to be allowed when it did not overlap; now it stops the restack, as
 /// it does in automatic mode.

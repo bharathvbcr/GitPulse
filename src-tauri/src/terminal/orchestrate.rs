@@ -385,8 +385,9 @@ struct AgentsHere {
     /// as another one is.
     over_before: Vec<String>,
     /// The last one that ended a turn without an entry here, as after a restart of the app in that
-    /// turn, and the number of that report. An agent it ran in that turn may have been killed.
-    ended_unknown: Option<(String, u64)>,
+    /// turn, and the number of that report, behind those of up to [`MAX_AGENTS_HERE`] - 1 others.
+    /// An agent that one of them ran in that turn may have been killed.
+    ended_unknown: Vec<(String, u64)>,
 }
 
 impl AgentsHere {
@@ -548,7 +549,7 @@ impl AgentsHere {
     /// that it ran and that was killed since. It can have run only one whose start was reported.
     fn works_beside(&self, session: &str, shell: bool, running: bool) -> bool {
         let is_known = self.list.iter().any(|agent| agent.session == session);
-        let ended = self.ended_unknown.as_ref().filter(|(s, _)| s == session);
+        let ended = self.ended_unknown.iter().find(|(s, _)| s == session);
         let since = ended.map_or(0, |(_, number)| *number);
         is_known
             && self.list.iter().any(|other| {
@@ -636,7 +637,11 @@ impl AgentsHere {
             "turn_finished" | "agent_completed" | "idle_prompt" | "error" => {
                 let Some(agent) = self.find(session) else {
                     if event != "idle_prompt" {
-                        self.ended_unknown = Some((session.to_owned(), number));
+                        self.ended_unknown.retain(|(known, _)| known != session);
+                        if self.ended_unknown.len() >= MAX_AGENTS_HERE {
+                            self.ended_unknown.remove(0);
+                        }
+                        self.ended_unknown.push((session.to_owned(), number));
                     }
                     return;
                 };
@@ -13497,6 +13502,30 @@ pub(crate) mod tests {
         let last = format!("nested-{}", MAX_AGENTS_HERE + 3);
         agents.note("prompt_submitted", &last, false, true, now);
         assert!(agents.find(&last).is_some_and(|agent| agent.in_command));
+    }
+
+    /// After a restart of the app, that an agent it does not know ended its turn is not forgotten
+    /// when another one does the same. What the first one ran and was killed does not work on.
+    #[test]
+    fn the_end_of_an_unknown_agent_is_kept_beside_that_of_another() {
+        let now = Instant::now();
+        let mut agents = AgentsHere::default();
+        for event in ["session_start", "prompt_submitted"] {
+            agents.note(event, "killed", false, false, now);
+        }
+        for ended in ["own", "aside"] {
+            agents.note("turn_finished", ended, false, false, now);
+        }
+        for ended in ["own", "aside"] {
+            agents.note("prompt_submitted", ended, false, false, now);
+            agents.note("turn_finished", ended, false, false, now);
+            assert!(!agents.works_beside(ended, false, false), "{ended}");
+        }
+        // The list has an end.
+        for n in 0..MAX_AGENTS_HERE + 4 {
+            agents.note("turn_finished", &format!("gone-{n}"), false, false, now);
+        }
+        assert_eq!(agents.ended_unknown.len(), MAX_AGENTS_HERE);
     }
 
     /// An agent killed in a shell reports no end of its turn. The shell's next prompt says it.

@@ -10,7 +10,7 @@
    * Like `ScrollCue`, it sits beside the scroller in a `relative` parent of the
    * same size, and after it. A box that scrolls both ways has one per axis.
    */
-  import { observeOverflow, type OverflowAxis } from "../dom/overflowHint";
+  import { claimWheel, observeOverflow, type OverflowAxis } from "../dom/overflowHint";
   import { ownScroll, scrollForThumb, thumbFor } from "../dom/ownedScroll";
   import { isMacOS } from "../platform";
   import { LAYERS } from "../ui/layers";
@@ -105,7 +105,7 @@
   function wheel(event: WheelEvent) {
     if (!target || event.ctrlKey || event.metaKey) return;
     target.dispatchEvent(new WheelEvent("wheel", event));
-    event.preventDefault();
+    claimWheel(event);
   }
 </script>
 

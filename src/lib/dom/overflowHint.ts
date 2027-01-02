@@ -241,6 +241,7 @@ export interface HorizontalWheelTarget {
   scrollLeft: number;
   scrollWidth: number;
   clientWidth: number;
+  parentElement: Element | null;
   addEventListener(type: "wheel", listener: (event: WheelEvent) => void, options: AddEventListenerOptions): void;
   removeEventListener(type: "wheel", listener: (event: WheelEvent) => void): void;
   toggleAttribute?(name: string, force?: boolean): boolean;
@@ -262,7 +263,7 @@ export function wheelDeltaPixels(delta: number, deltaMode: number, pagePx: numbe
 
 export type HorizontalWheelEvent = Pick<
   WheelEvent,
-  "deltaX" | "deltaY" | "deltaMode" | "ctrlKey" | "metaKey" | "defaultPrevented" | "preventDefault"
+  "deltaX" | "deltaY" | "deltaMode" | "ctrlKey" | "metaKey" | "cancelable" | "defaultPrevented" | "preventDefault"
 >;
 
 /** Marks a box the page scrolls itself, by axis. See `bindHorizontalWheel` and `ownScroll`. */
@@ -281,14 +282,56 @@ export function scrollsOnAxis(
   return overflow === "auto" || overflow === "scroll" || el.getAttribute(OWNED_SCROLL[axis]) !== null;
 }
 
+/** The same measures on either axis. */
+export function extent(el: Element, axis: OverflowAxis) {
+  return axis === "y"
+    ? { at: el.scrollTop, view: el.clientHeight, content: el.scrollHeight }
+    : { at: el.scrollLeft, view: el.clientWidth, content: el.scrollWidth };
+}
+
+export function roomToward(el: Element, axis: OverflowAxis, delta: number): boolean {
+  const { at, view, content } = extent(el, axis);
+  return delta < 0 ? at > SCROLL_EPS : at < content - view - SCROLL_EPS;
+}
+
+/**
+ * Whether a box around `el` is scrolled by the browser and has room for this
+ * wheel. A gesture whose first event nobody claimed belongs to the browser: the
+ * rest of it cannot be cancelled, and scrolling for it as well moves two boxes.
+ * With no such box the wheel would move nothing, so it is still ours.
+ */
+export function nativeScrollerTakes(el: { parentElement: Element | null }, axis: OverflowAxis, delta: number): boolean {
+  for (let node = el.parentElement; node; node = node.parentElement) {
+    const { view, content } = extent(node, axis);
+    if (
+      content > view + 1 && roomToward(node, axis, delta) && node.getAttribute(OWNED_SCROLL[axis]) === null &&
+      scrollsOnAxis(node, getComputedStyle(node), axis)
+    ) return true;
+  }
+  return false;
+}
+
+/** Wheels a box has scrolled for: `preventDefault` leaves no trace on one that cannot be cancelled. */
+const claimedWheels = new WeakSet<object>();
+
+/** Says that a box has scrolled for this wheel, to the browser and to the boxes around it. */
+export function claimWheel(event: Pick<WheelEvent, "preventDefault">): void {
+  claimedWheels.add(event);
+  event.preventDefault();
+}
+
+export function wheelClaimed(event: Pick<WheelEvent, "defaultPrevented">): boolean {
+  return event.defaultPrevented || claimedWheels.has(event);
+}
+
 /**
  * Let a mouse wheel pan a strip that only scrolls on X. A strip that hides
  * its track is otherwise reachable only by trackpad, chevron or keyboard.
  *
  * The wheel is left to the page when the strip fits, when the strip is
  * already at the end the wheel points past (so scrolling chains on), when
- * it is a pinch or ctrl/cmd+wheel zoom, and when a nested handler already
- * claimed it.
+ * it is a pinch or ctrl/cmd+wheel zoom, when a nested handler already
+ * claimed it, and when the browser is scrolling a box around the strip with it.
  *
  * On macOS the strip is scrolled only from here, sideways swipes included.
  * WebKit scrolls an `overflow: auto` box outside the web process, so when a
@@ -301,8 +344,9 @@ export function scrollsOnAxis(
 export function bindHorizontalWheel(el: HorizontalWheelTarget, mac = isMacOS()): () => void {
   const owned = mac && typeof el.toggleAttribute === "function";
   const onWheel = (event: HorizontalWheelEvent) => {
-    if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
-    const raw = verticalWheelToHorizontalDelta(event)
+    if (wheelClaimed(event) || event.ctrlKey || event.metaKey) return;
+    const vertical = verticalWheelToHorizontalDelta(event);
+    const raw = vertical
       ?? (owned && Number.isFinite(event.deltaX) && Number.isFinite(event.deltaY) ? event.deltaX : null);
     if (raw === null) return;
     if (el.scrollWidth <= el.clientWidth + SCROLL_EPS) return;
@@ -310,7 +354,8 @@ export function bindHorizontalWheel(el: HorizontalWheelTarget, mac = isMacOS()):
     const from = Number.isFinite(el.scrollLeft) ? el.scrollLeft : 0;
     const to = applyHorizontalScrollDelta(el, delta);
     if (Math.abs(to - from) < SCROLL_EPS) return;
-    event.preventDefault();
+    if (!event.cancelable && nativeScrollerTakes(el, vertical === null ? "x" : "y", raw)) return;
+    claimWheel(event);
     el.scrollLeft = to;
   };
   el.addEventListener("wheel", onWheel, { passive: false });

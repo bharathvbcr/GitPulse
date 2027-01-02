@@ -372,7 +372,8 @@ fn session_brief_writes_lease_path_to_claude_env_file() {
     );
     assert!(!session_has_path(&config, "sess-1"));
 
-    lease::ensure_links(&config, &hook).unwrap();
+    let tools = crate::test_support::fake_build_tools(&temp.path().join("tools"));
+    lease::ensure_links(&config, &hook, &tools).unwrap();
     let route = route_session("sess-1", Some(env_file.as_os_str()), Some(&config), false);
     assert_eq!(route, Route::EnvFile);
     let written = std::fs::read_to_string(&env_file).unwrap();
@@ -412,7 +413,7 @@ fn session_brief_writes_lease_path_to_claude_env_file() {
     assert!(!session_has_path(&config, "sess-4"));
     // A folder that cannot be quoted safely is refused, not escaped.
     let hostile = temp.path().join("we\"ird$dir");
-    lease::ensure_links(&hostile, &hook).unwrap();
+    lease::ensure_links(&hostile, &hook, &tools).unwrap();
     let route = route_session("sess-5", Some(env_file.as_os_str()), Some(&hostile), false);
     assert!(
         matches!(&route, Route::Skipped(w) if w.contains("quoted")),
@@ -424,7 +425,8 @@ fn routed(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
     let config = temp.path().join("config");
     let hook = temp.path().join("waylode-hook");
     crate::test_support::fake_lease_hook(&hook);
-    lease::ensure_links(&config, &hook).unwrap();
+    let tools = crate::test_support::fake_build_tools(&temp.path().join("tools"));
+    lease::ensure_links(&config, &hook, &tools).unwrap();
     (config, temp.path().join("env"))
 }
 

@@ -15,8 +15,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The answer form is shown only for an ask that still waits**, so a second click no
   longer answers an ended one or, instead, what an agent asked another. The app also
-  says whose session is over, since that agent reads a reply only once the session is
-  resumed.
+  says when no session of an agent was seen running, since that agent may read a reply
+  only once its session is resumed.
 
 ### Fixed
 
@@ -61,6 +61,92 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A packet for another clone masks more spellings of this machine's paths**: a Windows
   checkout as Git Bash writes it and, in JSON text, a path behind a flag or another root
   after a line break, or right after an escape such as `\u2014`.
+- **A build tool you haven't installed no longer looks installed to an agent.** On a
+  computer without Go or Rust, `command -v go` or `command -v cargo` succeeded in an
+  agent's session and running the tool then failed with exit code 127. Waylode now puts
+  its build queue only in front of tools it finds. One you install later joins the queue
+  from the next agent you start.
+- **Runs that go on until you stop them no longer hold a build slot.** Fuzzing without a
+  time or run limit (`go test -fuzz`, `cargo fuzz run`), `cargo miri run` and
+  `cargo llvm-cov run` start at once and leave the slots to other sessions' builds. With
+  the `shell_shim` setting on, a script run through npm, pnpm or bun takes a slot only
+  when its name says it is a build or a test, such as `build` or `test:unit`, so dev
+  servers and MCP servers don't wait for one.
+- **A push that names a branch no longer lands on another one.** With
+  `push.default=upstream` on a branch started from `origin/main`, or with a
+  `remote.<name>.push` setting that renames, `git push origin feat` writes `main`. The
+  branch list, stack sync, "Push to" in the push menu and the first push of the
+  checked-out branch now refuse that push and say where it would go, as they refuse one
+  that a `+` in that setting would force. Stack sync asks about every branch, those it
+  force pushes too, before it pushes the first. A setting that is for other branches, or
+  that keeps the full name, stops no push. One that sends it to a short name, as
+  `refs/heads/feat:feat` does, is refused too: that can be a tag there.
+- **A branch started from another repository's branch isn't pushed there unasked.** After
+  `git switch -c feat upstream/main`, Push in the branch list and stack sync created
+  `feat` in the `upstream` repository, even with your fork as `origin`. The branch list
+  now asks first, and stack sync stops before it pushes anything. Once the branch is on
+  that remote, or `branch.<name>.pushRemote` is set, there is no question.
+- **The Git commands that Waylode gives you to run are quoted.** A branch, remote or folder
+  name can hold `;`, `$`, `(` or a space, and pasted as it was it could run something else.
+  This covers what a refused push or restack, a deleted branch and a kept worktree say.
+- **A pull request names a branch where it was pushed to.** With one remote that fetches
+  from a repository and pushes to your fork of it, trying again after a failure, or an
+  agent opening the pull request, looked for the branch in the first repository.
+- **Stack sync pushes each branch where it said it would.** It worked out the remote a
+  second time at the push, so a setting changed while it asked or checked could send a
+  branch to another remote than its pull request names. That push is now refused. The
+  first push of a branch by stack sync also makes the branch track what it was pushed to.
+- **Stack sync stops before the first push when GitHub can't use a base branch.** With a
+  stack pushed to your fork and pull requests that go to the repository it was forked from,
+  the first one opened, and the next was refused with its branch already published: its base
+  was only in the fork. The refusal says so, and what to do. With one remote that fetches
+  from that repository and pushes to your fork, this is noticed only for a base pushed in
+  the same sync.
+- **Merging a worktree that has already landed says why it is still there.** When a program
+  was using it, its branch is protected or locked, or policy refused the removal, Waylode
+  said "The merge ran without being judged by the policy gate." instead. Nothing had run.
+- **Codex and custom agents left on an SSH host.** Resuming a Codex thread after a lost
+  connection, or starting a custom agent in its thread again, now ends the agent that was
+  still running there. Before, both could work in the same folder. If the host refuses to
+  start the agent, the thread shows the host's reason. A custom agent that fails to start
+  on your own machine now shows what it printed, too.
+- **Your Mac's Claude sign-in on an SSH host.** A Manvi thread now asks the `claude` that
+  is about to start there for its version, not only the last runner check. One that is too
+  old to keep the sign-in from the commands the agent runs does not get it, and the thread
+  says so.
+- **Bypass is confirmed for the agent that gets it.** Picking Claude Code from the `&` menu
+  of a new Manvi thread kept the confirmation you had given for the agent before. It is
+  asked for again now.
+- **A changed default agent starts with its own model.** Changing the default agent while a
+  new-thread form was open kept the model of the agent before, and could save that model
+  as Antigravity's default.
+- **"Save this host" is no longer offered for a container runner.** Typing the alias of one
+  as the host of a new Manvi thread offered to save it, and saving always failed because the
+  alias was taken.
+- **Unsaved pull request edits are kept.** A title, base branch or description you were
+  editing was lost when its row closed: opening another pull request, filtering,
+  switching tabs or remotes, a refresh, or Escape. It is now there when you open that pull
+  request again, and **Cancel** asks before it discards anything. If the text changed on
+  GitHub meanwhile, Waylode says so and does not save over it unless you choose to.
+- **Merge follows an approval on GitHub.** **Re-run** in a pull request's preflight, and
+  resolving a review thread, now read the pull request again. Before, Merge could stay
+  disabled until you pressed **Refresh**.
+- **Generate with AI waits for slow models.** Drafting a pull request gave up after a
+  minute, while the model was still allowed three. The draft, or the one made from your
+  commits, now arrives.
+- **Try again no longer ends a session that is slow to appear.** Pressing it while a
+  terminal taken over from Sessions had not answered yet ended an idle shell as soon as it
+  did, with its scrollback, and opened a new one. The terminal is now kept and shown. A new
+  one starts only if taking it over fails.
+- **Scrollbars on macOS follow text that changes in place.** When a file or diff got a
+  longer line but kept its number of lines, the sideways scrollbar was missing or had the
+  wrong size until you scrolled, and so was the vertical one with wrapped lines.
+- **Reversing a swipe on macOS scrolls one thing.** When a swipe reached the end of a list
+  and went on to scroll the page around it, turning back without lifting moved the list and
+  the page together. The page now keeps that swipe while it can scroll.
+- **One Escape closes one thing over a pull request.** With a menu or a repository tab's
+  hover card open, Escape closed it and the pull request behind it. It now closes only the
+  menu or card.
 
 ## [0.2.0-beta.2] - 2026-12-27
 

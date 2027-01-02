@@ -134,6 +134,9 @@ pub struct PolicyVerdict {
 /// it was running it itself. DevCouncil owns the list; Manvi owns the wording.
 const HOST_ACTION: &str = "host action: ";
 
+/// How the text of a refusal starts.
+const REFUSED_BY: &str = "Blocked by ";
+
 impl PolicyVerdict {
     /// Whether this command was allowed as one of Waylode's own.
     pub(crate) fn is_host_action(&self) -> bool {
@@ -296,6 +299,12 @@ impl PolicyVerdict {
             && self.degraded.iter().any(|d| d == UNREADABLE_ONLY_MARKER)
     }
 
+    /// Whether `text`, which a gate gave for not letting a step run, is a refusal
+    /// ([`PolicyVerdict::refusal`]). Anything else says that it could not be judged.
+    pub(crate) fn is_refusal(text: &str) -> bool {
+        text.starts_with(REFUSED_BY)
+    }
+
     /// The refusal, rendered for an error dialog.
     ///
     /// Attributed to whoever actually decided. A refusal GitPulse makes before
@@ -314,7 +323,7 @@ impl PolicyVerdict {
             "GitPulse, before the MANVI harness was asked,"
         };
         format!(
-            "Blocked by {} [{}{}]: {}\n  target: {}",
+            "{REFUSED_BY}{} [{}{}]: {}\n  target: {}",
             decider,
             rule,
             if self.severity.is_empty() {

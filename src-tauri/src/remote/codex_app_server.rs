@@ -26,7 +26,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -426,7 +426,13 @@ impl CodexAppServerClient {
         cmd.args(&config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            // Over ssh it carries what the host says of a start it refused
+            // ([`Self::take_stderr`]).
+            .stderr(if config.confine_ssh_env {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         crate::engine::process::look_on_path_alone(&mut cmd);
         for name in &config.env_remove {
             cmd.env_remove(name);
@@ -767,6 +773,16 @@ impl CodexAppServerClient {
             }
         });
         self.send_json(&response).await
+    }
+
+    /// The stderr of a child that runs over ssh, once. It is for the caller to
+    /// read: left alone, it would fill up and hold the child.
+    pub(crate) fn take_stderr(&self) -> Option<ChildStderr> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|(child, _)| child.stderr.take())
     }
 
     /// The child's pid, which is also its process group, while it is unreaped.

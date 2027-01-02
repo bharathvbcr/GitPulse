@@ -177,16 +177,23 @@ export async function setPullRequestFileViewed(
 /**
  * Asks the host whether this pull request may be opened, and sends nothing.
  * Rejects with the refusal. Asked before its branch is pushed: a refusal after
- * the push would leave the branch published. `basePushed` is for a base that is
- * pushed in the same go, as in a stack.
+ * the push would leave the branch published. In a stack, `base` says where the
+ * base branch is pushed in the same go, and whether it is one of the stack's: it
+ * has to be in `repository` too. An edit is asked about for its new base alone.
  */
 export async function checkPullRequestCreate(
   repoPath: string,
   repository: string,
-  action: Extract<PrAction, { kind: "create" }>,
-  basePushed = false,
+  action: Extract<PrAction, { kind: "create" | "edit" }>,
+  base: { remote?: string; inStack?: boolean } = {},
 ): Promise<void> {
-  await invoke<void>("cmd_github_pr_create_check", { repoPath, action, repository, baseIsPushed: basePushed });
+  await invoke<void>("cmd_github_pr_create_check", {
+    repoPath,
+    action,
+    repository,
+    baseRemote: base.remote,
+    baseInStack: base.inStack ?? false,
+  });
 }
 
 /**
