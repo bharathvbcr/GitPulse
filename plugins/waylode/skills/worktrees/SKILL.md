@@ -37,7 +37,7 @@ Use Waylode's worktree tools instead of raw `git worktree` / `git rebase` plumbi
 | `waylode_campaign_list` | read | List persisted Campaign DAGs and their aggregate status |
 | `waylode_campaign_status` | read | Inspect a Campaign DAG's topology, per-node status, and commits |
 | `waylode_campaign_create` | write | Validate and persist a new Campaign DAG (execution remains human-consented) |
-| `waylode_campaign_cancel` | write | Cancel a Campaign DAG that no process is running or landing |
+| `waylode_campaign_cancel` | write, destructive | Cancel a Campaign DAG that no process is running or landing; it cannot be resumed or landed after |
 
 ## 1. Create, isolate, and switch worktrees
 

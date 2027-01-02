@@ -41,8 +41,8 @@
         "type": "integer"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -99,8 +99,8 @@
         "type": "array"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -240,8 +240,8 @@
         "type": "boolean"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_nodes": {
@@ -250,8 +250,8 @@
         "type": "integer"
       },
       "min_similarity": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "path": {
@@ -349,8 +349,8 @@
         "type": "array"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "path": {
@@ -408,8 +408,8 @@
         "type": "integer"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -558,8 +558,8 @@
         "type": "integer"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -662,8 +662,8 @@
         "type": "boolean"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -720,8 +720,8 @@
         "type": "integer"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -771,8 +771,8 @@
         "type": "string"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "repo_path": {
@@ -942,8 +942,8 @@
         "type": "string"
       },
       "min_confidence": {
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -2175,19 +2175,19 @@
     "additionalProperties": false,
     "properties": {
       "campaign_id": {
-        "description": "Campaign DAG identifier to cancel",
+        "description": "Campaign DAG identifier to cancel (at most 128 characters)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },
       "node_id": {
-        "description": "Optional single step ID to cancel (omit to cancel the whole campaign)",
+        "description": "Optional single step ID to cancel (omit to cancel the whole campaign) (at most 128 characters)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },
       "reason": {
-        "description": "Optional cancellation reason",
+        "description": "Optional cancellation reason (at most 512 characters)",
         "maxLength": 512,
         "minLength": 1,
         "type": "string"
@@ -2209,8 +2209,8 @@
     "additionalProperties": false,
     "properties": {
       "max_parallel": {
-        "description": "Maximum parallel steps per wave (1..=16, default 2)",
-        "maximum": 16,
+        "description": "Maximum parallel steps per wave (1..=128, default 2; fleet_limits.max_campaign_concurrency may set a lower maximum)",
+        "maximum": 128,
         "minimum": 1,
         "type": "integer"
       },
@@ -2220,24 +2220,22 @@
           "additionalProperties": false,
           "properties": {
             "depends_on": {
-              "description": "Upstream step IDs that must pass before this step runs",
+              "description": "Upstream step IDs that must pass before this step runs (each item at most 128 characters)",
               "items": {
                 "maxLength": 128,
-                "minLength": 0,
                 "type": "string"
               },
-              "maxItems": 32,
-              "minItems": 0,
+              "maxItems": 8,
               "type": "array"
             },
             "id": {
-              "description": "Unique step identifier within the campaign DAG",
+              "description": "Unique step identifier within the campaign DAG (at most 128 characters)",
               "maxLength": 128,
               "minLength": 1,
               "type": "string"
             },
             "launcher": {
-              "description": "Agent launcher name (e.g. 'claude' or 'codex')",
+              "description": "Agent launcher name (e.g. 'claude' or 'codex') (at most 64 characters)",
               "maxLength": 64,
               "minLength": 1,
               "type": "string"
@@ -2248,16 +2246,17 @@
                 "author",
                 "verifier"
               ],
+              "maxLength": 32,
               "type": "string"
             },
             "task_id": {
-              "description": "Optional task-board task identifier",
+              "description": "Optional task-board task identifier (at most 128 characters)",
               "maxLength": 128,
               "minLength": 1,
               "type": "string"
             },
             "title": {
-              "description": "Human-readable step title / prompt summary",
+              "description": "Human-readable step title / prompt summary (at most 512 characters)",
               "maxLength": 512,
               "minLength": 1,
               "type": "string"
@@ -2271,7 +2270,7 @@
           ],
           "type": "object"
         },
-        "maxItems": 32,
+        "maxItems": 8,
         "minItems": 2,
         "type": "array"
       },
@@ -2282,7 +2281,7 @@
         "type": "string"
       },
       "title": {
-        "description": "Human-readable campaign title",
+        "description": "Human-readable campaign title (at most 256 characters)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2314,7 +2313,7 @@
     "additionalProperties": false,
     "properties": {
       "campaign_id": {
-        "description": "Campaign DAG identifier",
+        "description": "Campaign DAG identifier (at most 128 characters)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
@@ -3582,7 +3581,7 @@
       },
       "cursor": {
         "description": "Where to continue. Oldest first (the default): return events with an id greater than this; 0 (the default) starts at the beginning of history. With order \"desc\": return events with an id less than this; omit it to start at the newest event.",
-        "maximum": 9223372036854776000,
+        "maximum": 9223372036854775807,
         "minimum": 0,
         "type": "integer"
       },

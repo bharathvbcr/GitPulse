@@ -227,7 +227,8 @@ flowchart TD
     `REPOSITORY_TRUST_REQUIRED`: the agent-to-agent reads (`waylode_agent_peers`,
     `waylode_agent_peek`, `waylode_agent_status`, one agent reading another's
     screen and run state), the best-of-n reads (`waylode_best_of_n_list`,
-    `waylode_best_of_n_compare`) and the pull request reads (`waylode_pr_list`,
+    `waylode_best_of_n_compare`), the campaign reads (`waylode_campaign_list`,
+    `waylode_campaign_status`) and the pull request reads (`waylode_pr_list`,
     `waylode_pr_view`, `waylode_pr_checks`, `waylode_pr_order`), which run
     `gh`. `waylode_stack_info` answers: it is Git reads plus
     one bounded plain read of the stack metadata file, and runs no repository

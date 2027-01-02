@@ -269,6 +269,8 @@ const LIST: Record<string, Row[]> = {
     ["waylode_inbox_withdraw", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
     ["waylode_inbox_answer", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
     ["waylode_kickoff_agent", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
+    ["waylode_campaign_create", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
+    ["waylode_campaign_cancel", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
     ["waylode_worktree_overlay_sync", "guard_command", 1, "own", "git status."],
     ["waylode_pr_create", "guard_command", 1, "unrouted", "An agent's gh pr create."],
     ["waylode_pr_create", "guard_command_with_ticket", 1, "unrouted", "The same, with the approval ticket the agent was given."],
