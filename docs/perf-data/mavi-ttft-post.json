@@ -1,0 +1,276 @@
+{
+  "arch": "x86_64",
+  "bench": "mavi_ttft",
+  "commit": "328e331bb79e747d06f278f0f918ac855864218d",
+  "cpu_count": 4,
+  "dirty": true,
+  "host": {
+    "end": {
+      "battery_charging": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "battery_pct": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "battery_present": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "compressed_bytes": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "compressor": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "compressor_segments": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "cores": {
+        "status": "value",
+        "value": {
+          "levels": 0,
+          "logical": 4,
+          "perf0": 4,
+          "perf1": 0
+        }
+      },
+      "cpu_usage": {
+        "status": "unavailable",
+        "value": "not_yet"
+      },
+      "free_disk": {
+        "status": "value",
+        "value": 53878697984
+      },
+      "gpu": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "instant_watts": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "load": {
+        "status": "value",
+        "value": [
+          1.91,
+          1.83,
+          2.01
+        ]
+      },
+      "max_files": {
+        "status": "value",
+        "value": 9223372036854775807
+      },
+      "memory": {
+        "status": "value",
+        "value": {
+          "app_bytes": null,
+          "cached_bytes": 4187590656,
+          "compressed_bytes": null,
+          "used_bytes": 2295894016,
+          "wired_bytes": null
+        }
+      },
+      "memsize": {
+        "status": "value",
+        "value": 8345223168
+      },
+      "open_files": {
+        "status": "value",
+        "value": 217
+      },
+      "power": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "pressure": {
+        "status": "value",
+        "value": "normal"
+      },
+      "swap_total": {
+        "status": "value",
+        "value": 8589930496
+      },
+      "swap_used": {
+        "status": "value",
+        "value": 45326336
+      },
+      "thermal": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "thermal_temp_c": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "total_disk": {
+        "status": "value",
+        "value": 105089261568
+      }
+    },
+    "start": {
+      "battery_charging": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "battery_pct": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "battery_present": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "compressed_bytes": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "compressor": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "compressor_segments": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "cores": {
+        "status": "value",
+        "value": {
+          "levels": 0,
+          "logical": 4,
+          "perf0": 4,
+          "perf1": 0
+        }
+      },
+      "cpu_usage": {
+        "status": "unavailable",
+        "value": "not_yet"
+      },
+      "free_disk": {
+        "status": "value",
+        "value": 53878697984
+      },
+      "gpu": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "instant_watts": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "load": {
+        "status": "value",
+        "value": [
+          1.91,
+          1.83,
+          2.01
+        ]
+      },
+      "max_files": {
+        "status": "value",
+        "value": 9223372036854775807
+      },
+      "memory": {
+        "status": "value",
+        "value": {
+          "app_bytes": null,
+          "cached_bytes": 4187566080,
+          "compressed_bytes": null,
+          "used_bytes": 2296168448,
+          "wired_bytes": null
+        }
+      },
+      "memsize": {
+        "status": "value",
+        "value": 8345223168
+      },
+      "open_files": {
+        "status": "value",
+        "value": 217
+      },
+      "power": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "pressure": {
+        "status": "value",
+        "value": "normal"
+      },
+      "swap_total": {
+        "status": "value",
+        "value": 8589930496
+      },
+      "swap_used": {
+        "status": "value",
+        "value": 45326336
+      },
+      "thermal": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "thermal_temp_c": {
+        "status": "unavailable",
+        "value": "unsupported"
+      },
+      "total_disk": {
+        "status": "value",
+        "value": 105089261568
+      }
+    }
+  },
+  "notes": [],
+  "os": "linux",
+  "rows": {
+    "burst_coalescing_32_deltas": {
+      "counters": {
+        "tokens": 32
+      },
+      "max_ns": 40629859,
+      "metric_ranges": {
+        "batches": [
+          2.0,
+          2.0
+        ],
+        "first_batch_ms": [
+          0.062076000000000006,
+          0.160731
+        ]
+      },
+      "metrics": {
+        "batches": 2.0,
+        "first_batch_ms": 0.08021099999999999
+      },
+      "min_ns": 40421885,
+      "n": 7,
+      "p50_ns": 40511979,
+      "p95_ns": 40629859,
+      "spread_ns": 207974,
+      "time_gated": false
+    },
+    "first_token_flush_latency": {
+      "counters": {
+        "tokens": 1,
+        "turns": 1
+      },
+      "max_ns": 143928,
+      "metric_ranges": {},
+      "metrics": {},
+      "min_ns": 63004,
+      "n": 7,
+      "p50_ns": 83728,
+      "p95_ns": 143928,
+      "spread_ns": 80924,
+      "time_gated": true
+    }
+  },
+  "runner_class": "local-linux-x86_64",
+  "schema": 1,
+  "smoke": false,
+  "wall_seconds": 0.499648325
+}
