@@ -936,7 +936,7 @@ impl TerminalPaneState {
         let mut raw = String::new();
         for line_idx in start_line..=end_line {
             let row = &term.grid()[Line(line_idx)];
-            let col_start = if line_idx == start_line {
+            let mut col_start = if line_idx == start_line {
                 range.start.col.min(cols.saturating_sub(1))
             } else {
                 0
@@ -946,6 +946,15 @@ impl TerminalPaneState {
             } else {
                 cols.saturating_sub(1)
             };
+
+            if col_start > 0
+                && row[Column(col_start)]
+                    .flags
+                    .contains(Flags::WIDE_CHAR_SPACER)
+                && row[Column(col_start - 1)].flags.contains(Flags::WIDE_CHAR)
+            {
+                col_start -= 1;
+            }
 
             let mut row_text = String::new();
             for col in col_start..=col_end {
@@ -2081,5 +2090,41 @@ mod tests {
             snap.a11y.visible_text.lines().next(),
             Some("a => 👨‍👩‍👧‍👦 != 世 -> ❤️ === 🇺🇸")
         );
+    }
+
+    #[test]
+    fn extract_selection_expands_left_when_starting_on_wide_char_spacer() {
+        let mut pane = TerminalPaneState::new(4, 20, false, Some(200));
+        // Row 0: "a🚀b" -> 'a' at 0, '🚀' at 1 (WIDE_CHAR) + 2 (WIDE_CHAR_SPACER), 'b' at 3.
+        pane.feed("a🚀b\r\n".as_bytes());
+        // Row 1: "世界x" -> '世' at 0..=1, '界' at 2..=3, 'x' at 4.
+        pane.feed("世界x\r\n".as_bytes());
+        // Row 2: "z👨‍👩‍👧‍👦!" -> 'z' at 0, ZWJ emoji at 1 (WIDE_CHAR + zerowidth) + 2 (WIDE_CHAR_SPACER), '!' at 3.
+        pane.feed("z👨‍👩‍👧‍👦!\r\n".as_bytes());
+
+        // Single-cell selection on '🚀' spacer (col 2) must copy the full emoji.
+        let single_emoji =
+            SelectionRange::ordered(GridPoint { line: 0, col: 2 }, GridPoint { line: 0, col: 2 });
+        assert_eq!(pane.extract_selection(single_emoji), "🚀");
+
+        // Multi-cell selection starting on '🚀' spacer (col 2..=3) must copy "🚀b".
+        let multi_emoji =
+            SelectionRange::ordered(GridPoint { line: 0, col: 2 }, GridPoint { line: 0, col: 3 });
+        assert_eq!(pane.extract_selection(multi_emoji), "🚀b");
+
+        // Selection starting on '世' spacer (col 1) across '界' and 'x' (col 1..=4) must copy "世界x".
+        let cjk_spacer =
+            SelectionRange::ordered(GridPoint { line: 1, col: 1 }, GridPoint { line: 1, col: 4 });
+        assert_eq!(pane.extract_selection(cjk_spacer), "世界x");
+
+        // Single-cell selection on ZWJ emoji spacer (col 2) must preserve all zerowidth code points.
+        let zwj_spacer =
+            SelectionRange::ordered(GridPoint { line: 2, col: 2 }, GridPoint { line: 2, col: 2 });
+        assert_eq!(pane.extract_selection(zwj_spacer), "👨‍👩‍👧‍👦");
+
+        // Selection starting at column 0 does not underflow and extracts normally.
+        let col_zero =
+            SelectionRange::ordered(GridPoint { line: 1, col: 0 }, GridPoint { line: 1, col: 1 });
+        assert_eq!(pane.extract_selection(col_zero), "世");
     }
 }

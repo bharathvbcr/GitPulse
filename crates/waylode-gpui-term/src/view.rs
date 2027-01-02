@@ -1197,6 +1197,7 @@ fn dispatch_key_down(
             state.find_bar.close();
         } else {
             state.find_bar.open();
+            state.run_search();
         }
         return KeyDispatchAction::Consumed { notify: true };
     }
@@ -3089,6 +3090,108 @@ mod tests {
             KeyDispatchAction::Consumed { notify: true }
         );
         assert!(!state.find_bar.open);
+    }
+
+    #[test]
+    fn dispatch_key_down_reopening_find_bar_reruns_search_and_handles_empty_or_stale_queries() {
+        let cmd_f = KeyModifiersSnapshot {
+            platform: true,
+            ..Default::default()
+        };
+        let ctrl_shift_f = KeyModifiersSnapshot {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // 1. Retained query recomputes matches, active_index, and viewport highlights on reopen.
+        let mut state = TerminalPaneState::new(6, 40, false, Some(100));
+        state.feed(b"needle one\r\nother line\r\nneedle two\r\n");
+
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", Some("f"), cmd_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        state.find_bar.set_query("needle");
+        assert_eq!(state.run_search(), 2);
+        assert_eq!(state.find_bar.active_index, Some(0));
+
+        // Close with Escape -> matches cleared, query retained.
+        assert_eq!(
+            dispatch_key_down(&mut state, "escape", None, KeyModifiersSnapshot::default()),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(!state.find_bar.open);
+        assert_eq!(state.find_bar.query, "needle");
+        assert!(state.find_bar.matches.is_empty());
+        assert_eq!(state.find_bar.active_index, None);
+
+        // Reopen with Cmd+F -> matches and highlights are immediately restored.
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", Some("f"), cmd_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(state.find_bar.matches.len(), 2);
+        assert_eq!(state.find_bar.active_index, Some(0));
+        let snap = state.styled_viewport_snapshot();
+        assert!(snap
+            .highlights
+            .iter()
+            .any(|h| h.kind == HighlightKind::ActiveSearchMatch));
+        assert!(snap
+            .highlights
+            .iter()
+            .any(|h| h.kind == HighlightKind::SearchMatch));
+
+        // Close and reopen with Ctrl+Shift+F -> matches are also restored.
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", None, ctrl_shift_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(!state.find_bar.open);
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", None, ctrl_shift_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(state.find_bar.matches.len(), 2);
+        assert_eq!(state.find_bar.active_index, Some(0));
+
+        // 2. Stale query whose matches scrolled out of scrollback shows (0/0) cleanly.
+        assert_eq!(
+            dispatch_key_down(&mut state, "escape", None, KeyModifiersSnapshot::default()),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        for i in 0..130 {
+            state.feed(format!("filler-{i:03}\r\n").as_bytes());
+        }
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", Some("f"), cmd_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(state.find_bar.query, "needle");
+        assert!(state.find_bar.matches.is_empty());
+        assert_eq!(state.find_bar.active_index, None);
+
+        // 3. Reopening with an empty query is a no-op and does not scroll display_offset.
+        let mut empty_state = TerminalPaneState::new(4, 30, false, Some(100));
+        for i in 0..20 {
+            empty_state.feed(format!("row-{i:02}\r\n").as_bytes());
+        }
+        empty_state.scroll_lines(5);
+        assert_eq!(empty_state.display_offset(), 5);
+        assert_eq!(
+            dispatch_key_down(&mut empty_state, "f", Some("f"), cmd_f),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(empty_state.find_bar.open);
+        assert!(empty_state.find_bar.query.is_empty());
+        assert!(empty_state.find_bar.matches.is_empty());
+        assert_eq!(empty_state.find_bar.active_index, None);
+        assert_eq!(empty_state.display_offset(), 5);
     }
 
     #[test]
