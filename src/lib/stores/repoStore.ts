@@ -67,6 +67,12 @@ import {
   type IdentityScope,
 } from "../repos/gitPreflight";
 import {
+  parseLfsLocksReport,
+  parseLfsStatusReport,
+  type LfsLocksReport,
+  type LfsStatusReport,
+} from "../repos/lfs";
+import {
   AUTO_FETCH_TICK_MS,
   createAutoFetchScheduler,
   loadAutoFetchPrefs,
@@ -1567,6 +1573,61 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         `submodule-${change.kind}`,
         ("path" in change && change.path) || "all submodules",
         (path) => invokeFn("cmd_submodule_change", { repoPath: path, change }),
+      ),
+    lfsStatus: async (): Promise<LfsStatusReport> => {
+      const session = activeSession();
+      if (!session) {
+        return {
+          installed: false,
+          version: null,
+          rules: [],
+          files: [],
+          files_truncated: false,
+          total_files: 0,
+        };
+      }
+      const raw = await invokeFn<unknown>("cmd_lfs_status", { repoPath: session.path });
+      return parseLfsStatusReport(raw);
+    },
+    lfsTrack: async (pattern: string, lockable = false) =>
+      runMutating("lfs-track", pattern, (path) =>
+        invokeFn("cmd_lfs_track", { repoPath: path, pattern, lockable }),
+      ),
+    lfsUntrack: async (pattern: string) =>
+      runMutating("lfs-untrack", pattern, (path) =>
+        invokeFn("cmd_lfs_untrack", { repoPath: path, pattern }),
+      ),
+    lfsListLocks: async (filterPath?: string): Promise<LfsLocksReport> => {
+      const session = activeSession();
+      if (!session) {
+        return {
+          installed: false,
+          locks: [],
+          truncated: false,
+          total: 0,
+        };
+      }
+      const raw = await invokeFn<unknown>("cmd_lfs_list_locks", {
+        repoPath: session.path,
+        ...(filterPath ? { path: filterPath } : {}),
+      });
+      return parseLfsLocksReport(raw);
+    },
+    lfsLock: async (filePath: string) =>
+      runMutating("lfs-lock", filePath, (path) =>
+        invokeFn("cmd_lfs_lock", { repoPath: path, path: filePath }),
+      ),
+    lfsUnlock: async (options: { path?: string; id?: string; force?: boolean }) =>
+      runMutating(
+        options.force ? "lfs-force-unlock" : "lfs-unlock",
+        options.path ?? options.id ?? "lock",
+        (path) =>
+          invokeFn("cmd_lfs_unlock", {
+            repoPath: path,
+            path: options.path ?? null,
+            id: options.id ?? null,
+            force: options.force ?? false,
+          }),
       ),
     createTag: async (
       tagName: string,

@@ -572,7 +572,14 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 670 with cmd_export_archive (git archive, to a path the native panel picks).
     expect(found.has("cmd_export_archive")).toBe(true);
     // 672 with cmd_list_index_flagged_files and cmd_set_index_flag.
-    expect(found.size).toBe(672);
+    // 678 with Git LFS status, tracking and locking.
+    expect(found.size).toBe(678);
+    expect(found.has("cmd_lfs_status")).toBe(true);
+    expect(found.has("cmd_lfs_track")).toBe(true);
+    expect(found.has("cmd_lfs_untrack")).toBe(true);
+    expect(found.has("cmd_lfs_list_locks")).toBe(true);
+    expect(found.has("cmd_lfs_lock")).toBe(true);
+    expect(found.has("cmd_lfs_unlock")).toBe(true);
     expect(found.has("cmd_list_index_flagged_files")).toBe(true);
     expect(found.has("cmd_set_index_flag")).toBe(true);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);

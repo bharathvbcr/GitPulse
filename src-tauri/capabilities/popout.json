@@ -545,6 +545,12 @@
     "allow-cmd-sparse-checkout-status",
     "allow-cmd-sparse-checkout-set",
     "allow-cmd-sparse-checkout-add",
-    "allow-cmd-sparse-checkout-disable"
+    "allow-cmd-sparse-checkout-disable",
+    "allow-cmd-lfs-status",
+    "allow-cmd-lfs-track",
+    "allow-cmd-lfs-untrack",
+    "allow-cmd-lfs-list-locks",
+    "allow-cmd-lfs-lock",
+    "allow-cmd-lfs-unlock"
   ]
 }

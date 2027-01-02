@@ -132,7 +132,7 @@ export const CONTRACTS = Object.freeze([
   // contributes, and the consent state the person enables it by.
   { label: "vscode-contributions", rustPath: rust("..", "crates", "waylode-explorer", "src", "vscode", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionContributions", "ExtensionTheme", "ExtensionSnippet", "ExtensionLanguage"] },
   { label: "vscode-extensions", rustPath: rust("vscode_ext", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionsSnapshot", "InstalledExtensionView"] },
-  { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent"] },
+  { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent", "LfsTrackRule", "LfsTrackedFile", "LfsLock", "LfsStatusReport", "LfsLocksReport"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "auto-verify", rustPath: rust("workbench", "auto_verify.rs"), tsPath: ts("workbench", "autoVerify.ts"), structs: ["AutoVerifyView"] },
   { label: "manvi-pr-review", rustPath: rust("github", "manvi_review.rs"), tsPath: ts("github", "manviReview.ts"), structs: ["ManviReviewTarget", "ManviReviewFinding", "ManviReviewOmission", "ManviReview"] },
